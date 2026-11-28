@@ -45,7 +45,10 @@ Any other `/...` text goes to the model.
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/agents`, `/stop`, `/profiles`,
 `/dashboard`, `/btw`, `/status`, `/accounts`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
-queues; Esc aborts; Shift+Tab cycles thinking.
+queues; Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
+terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
+`$EDITOR`, else nano) through pi's own `editInExternalEditor`; the saved text replaces the prompt,
+and an editor that fails or exits non-zero leaves it unchanged with a warning.
 
 Warnings and errors (skills that failed to load, a missing model, failed commands) are counted
 in the footer as `⚠ n` and `✖ n` instead of filling the space above the editor; `/notices`

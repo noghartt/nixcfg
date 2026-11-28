@@ -10,6 +10,8 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: Ctrl+G (pi's `app.editor.external`) opens the prompt in the
+  external editor (`externalEditor` setting, else `$VISUAL`/`$EDITOR`) and puts the saved text back.
 - **home/noghartt/pi-durable**: sbx sandboxes. A sandbox `ExecutionEnv` on the sbx library (one
   round trip per operation, binary-safe, remote cancellation and timeouts, spill files on the VM;
   passes Durable's env conformance suite) runs read/write/edit/bash in a VM. `isolation:

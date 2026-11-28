@@ -52,6 +52,7 @@ import {
 } from "#pi/index.js";
 import { branchTree } from "./branches.ts";
 import { KeybindingsManager } from "#pi/core/keybindings.js";
+import { editInExternalEditor } from "#pi/modes/interactive/external-editor.js";
 import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { formatTokens } from "#pi/modes/interactive/components/footer.js";
 import { type StatusIndicator, WorkingStatusIndicator } from "#pi/modes/interactive/components/status-indicator.js";
@@ -250,6 +251,9 @@ interface Handlers {
 	exit(): void;
 	selectModel(): void;
 	cycleThinking(): void;
+	/** The external editor command: pi's `externalEditor` setting, else $VISUAL / $EDITOR. */
+	editorCommand(): string;
+	warn(message: string): void;
 }
 
 class DurableTui {
@@ -317,6 +321,7 @@ class DurableTui {
 			for (const component of [...this.#cards, ...this.#summaries]) component.setExpanded(this.#expanded);
 			this.#ui.requestRender();
 		});
+		this.#editor.onAction("app.editor.external", () => void this.#editExternally(handlers));
 		this.#editor.onAction("app.message.followUp", () => {
 			const text = this.#editor.getText().trim();
 			if (!text) return;
@@ -363,6 +368,20 @@ class DurableTui {
 
 	get ui(): TuiAltScreen {
 		return this.#ui;
+	}
+
+	/** pi's app.editor.external: hand the terminal to the editor on the prompt, and take its text back on a clean exit. */
+	async #editExternally(handlers: Handlers): Promise<void> {
+		const content = this.#editor.getExpandedText();
+		this.#ui.stop();
+		try {
+			const result = await editInExternalEditor({ command: handlers.editorCommand(), content });
+			if (result.status === "complete") this.#editor.setText(result.content);
+			else handlers.warn(result.message);
+		} finally {
+			this.#ui.start();
+			this.#ui.requestRender(true);
+		}
 	}
 
 	start(): void {
@@ -1438,6 +1457,8 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 		exit,
 		selectModel,
 		cycleThinking: () => void controller.cycleThinking(),
+		editorCommand: () => settings.getExternalEditorCommand(),
+		warn: (message) => controller.notify("warning", message),
 	});
 	view.setCommands(commands(), references);
 
