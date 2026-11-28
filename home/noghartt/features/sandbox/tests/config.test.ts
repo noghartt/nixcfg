@@ -30,7 +30,6 @@ test("parses kinds with defaults", () => {
     memory: 4,
     disk: undefined,
     integrations: ["llm"],
-    tags: ["agents"],
     setup: undefined,
     image: undefined,
     env: {},

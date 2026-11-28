@@ -1,7 +1,10 @@
 // A stand-in for exe.dev: each VM is a temporary directory used as $HOME, and
 // `ssh` runs the command with the local sh. Like the SDK, aborting `ssh`
 // rejects the call but leaves the command running, so the provider's own
-// cancellation is what stops it.
+// cancellation is what stops it. It enforces what live exe.dev enforces on
+// sbx's token, scoped to the tag `sbx`: `new` may pass that tag only, `tag` is
+// refused, and comments hold no HTML metacharacters and at most 200 bytes.
+// `plant` puts VMs the token could never make (foreign, legacy, half-made).
 import { spawn } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +19,10 @@ interface FakeVM extends ExeVM {
 export interface FakeExe extends ExeClient {
   vms: Map<string, FakeVM>;
   calls: string[];
+  /** Refused, as for a tag-scoped token: sbx must never call it. */
+  tag(vm: string, tags: readonly string[], remove?: boolean): Promise<void>;
+  /** Adds a VM directly, bypassing the token's rules. */
+  plant(vm: { name: string; tags?: string[]; comment?: string; egress?: ExeVM["egress"] }): Promise<ExeVM>;
   failCopy: boolean;
   /** Fail this many `rm` calls (after removing, when `removeAnyway`). */
   failRemoves: number;
@@ -53,6 +60,13 @@ function sh(command: string, vm: FakeVM, options: { signal?: AbortSignal; onStdo
       resolve({ exitCode: code ?? 128 + (signal === "SIGKILL" ? 9 : 15), stdout, stderr });
     });
   });
+}
+
+const unprocessable = (message: string) => Object.assign(new Error(message), { status: 422 });
+
+function checkComment(text: string) {
+  if (/[<>&"'`]/.test(text)) throw unprocessable("comment must not contain HTML metacharacters");
+  if (Buffer.byteLength(text) > 200) throw unprocessable("comment too long");
 }
 
 export async function fakeExe(): Promise<FakeExe> {
@@ -93,8 +107,29 @@ export async function fakeExe(): Promise<FakeExe> {
       calls.push("ls");
       return [...vms.values()].map(record);
     },
+    async plant(o) {
+      const dir = join(root, o.name);
+      await mkdir(dir);
+      const v: FakeVM = {
+        name: o.name,
+        tags: o.tags ?? ["sbx"],
+        sshDest: `${o.name}.exe.xyz`,
+        httpsUrl: `https://${o.name}.exe.xyz`,
+        status: "running",
+        comment: o.comment,
+        createdAt: new Date().toISOString(),
+        egress: "egress" in o ? o.egress : "all",
+        dir,
+        env: {},
+      };
+      vms.set(o.name, v);
+      return record(v);
+    },
     async create(o) {
       calls.push(`new ${o.name} egress=${o.egress}`);
+      if (o.tags.length !== 1 || o.tags[0] !== "sbx")
+        throw unprocessable(`--tag SSH key scoped to tag "sbx" can only use --tag=sbx`);
+      if (o.comment !== undefined) checkComment(o.comment);
       if (vms.has(o.name)) throw new Error(`VM name ${o.name} is taken`);
       const dir = join(root, o.name);
       await mkdir(dir);
@@ -156,12 +191,11 @@ export async function fakeExe(): Promise<FakeExe> {
     },
     async tag(name, tags, remove) {
       calls.push(`tag ${remove ? "-d " : ""}${name} ${tags.join(" ")}`);
-      const v = vm(name);
-      v.tags = remove ? v.tags.filter((t) => !tags.includes(t)) : [...new Set([...v.tags, ...tags])];
+      throw unprocessable(`SSH key scoped to tag "sbx" cannot modify tags`);
     },
     async comment(name, text) {
       calls.push(`comment ${name}`);
-      if (Buffer.byteLength(text) > 200) throw new Error("comment too long");
+      checkComment(text);
       vm(name).comment = text;
     },
     async pause(name) {

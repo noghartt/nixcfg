@@ -12,8 +12,11 @@ import { promisify } from "node:util";
 import { configHome } from "../config.ts";
 import { TAG } from "../names.ts";
 
-/** The exe.dev commands sbx runs; tokens can run nothing else. */
-export const TOKEN_COMMANDS = ["new", "ls", "cp", "rm", "ssh", "tag", "comment", "pause", "resume"] as const;
+/**
+ * The exe.dev commands sbx runs; tokens can run nothing else. No `tag`: a
+ * tag-scoped token may not change tags, so sbx keeps its metadata in comments.
+ */
+export const TOKEN_COMMANDS = ["new", "ls", "cp", "rm", "ssh", "comment", "pause", "resume"] as const;
 
 export const TOKEN_LIFETIME_S = 3600;
 

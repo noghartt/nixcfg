@@ -52,12 +52,12 @@ test("auth setup stores a piped token and prints the integration commands", () =
   const path = join(dir, "sbx", "exe_token");
   assert.equal(readFileSync(path, "utf8"), "exe1.piped\n");
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.match(r.stdout, /ssh exe\.dev integrations attach llm tag:sbx-kind-agent/);
+  assert.match(r.stdout, /ssh exe\.dev integrations attach llm tag:sbx\b/);
   assert.equal(sbx(["auth", "setup"], "garbage").status, 1);
 });
 
 test("github add prints a tag-scoped integration command", () => {
   const r = sbx(["github", "add", "owner/repo", "--readonly"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /ssh exe\.dev integrations add github --name=gh-owner-repo-[0-9a-f]{6} --repository=owner\/repo --attach=tag:sbx-gh --readonly/);
+  assert.match(r.stdout, /ssh exe\.dev integrations add github --name=gh-owner-repo-[0-9a-f]{6} --repository=owner\/repo --attach=tag:sbx --readonly/);
 });

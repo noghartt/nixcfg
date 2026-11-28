@@ -45,8 +45,6 @@ export interface KindSpec {
   disk?: number;
   /** Secret integrations to attach by name. */
   integrations: readonly string[];
-  /** Extra provider tags, so integrations attached to a tag reach the kind. */
-  tags: readonly string[];
   /** Shell script run once as the sandbox's first boot. */
   setup?: string;
   image?: string;
@@ -194,9 +192,12 @@ export interface Templates {
  * credentials, to attach integrations to sandboxes by tag.
  */
 export interface Integrations {
-  /** Give sandboxes of kinds tagged for it access to a GitHub repository, with no token on them. */
+  /** Give sandboxes access to a GitHub repository, with no token on them. */
   githubCommands(repo: string, options?: { readonly?: boolean }): string[];
-  /** Attach a kind's integrations to every sandbox of the kind. */
+  /**
+   * Attach a kind's integrations to the kind's sandboxes; a provider that cannot
+   * single out a kind (exe.dev: one tag for all) attaches them to every sandbox.
+   */
   kindCommands(kind: KindSpec): string[];
 }
 

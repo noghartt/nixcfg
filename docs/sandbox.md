@@ -40,17 +40,20 @@ the real SDK adapter against a stubbed `fetch` and pins the exact exe.dev comman
 
 Kinds are VM kinds: network policy and size belong to the kind, not to the call. Nix writes
 them to `~/.config/sbx/config.json`; a kind names its provider, egress (`all` or
-`integrations`), cpu, memory and disk in GB, integrations, extra tags, a setup script, an
-image and environment variables. The defaults:
+`integrations`), cpu, memory and disk in GB, integrations, a setup script, an image and
+environment variables. There is no per-kind tag: on exe.dev every sandbox carries the one tag
+`sbx` (see Auth), so integrations reach every kind alike. The defaults:
 
-- `dev` (default): internet, 2 vCPU / 4 GB, a setup script adding ripgrep, fd and jq;
-  tagged `sbx-gh`, so it can push through the GitHub integrations.
-- `agent`: no public internet (egress `integrations`), 2 vCPU / 4 GB, tagged `sbx-gh`. It
-  reaches only exe.dev integrations: the account's `llm` (attached to every VM) and the
-  GitHub repositories attached to `sbx-gh`. A restricted kind with a setup script can only
-  start from a current template, since the script would have no internet.
-- `job`: internet, 4 vCPU / 8 GB, no GitHub access, for expensive one-off compute through
-  `sbx run`, which removes the VM afterwards unless `--keep`.
+- `dev` (default): internet, 2 vCPU / 4 GB, a setup script adding ripgrep, fd and jq.
+- `agent`: no public internet (egress `integrations`), 2 vCPU / 4 GB. It reaches only exe.dev
+  integrations: the account's `llm` (attached to every VM) and the GitHub repositories
+  attached to `tag:sbx`. A restricted kind with a setup script can only start from a current
+  template, since the script would have no internet.
+- `job`: internet, 4 vCPU / 8 GB, for expensive one-off compute through `sbx run`, which
+  removes the VM afterwards unless `--keep`.
+
+Every sandbox, whatever its kind, can push and pull the GitHub repositories attached with
+`sbx github add`: the integrations attach to `tag:sbx`, the only tag a sandbox can carry.
 
 ## exe.dev provider
 
@@ -60,20 +63,32 @@ sbx never asks for standalone (per-second metered) VMs or pool placement; the SD
 asserts no such flag is ever sent.
 
 VM names are global hostnames, so a sandbox called `fix-login` is the VM `fix-login-<6 hex>`.
-Every sbx VM carries the tags `sbx`, `sbx-name-<name>` and `sbx-kind-<kind>` (names and tags
-are reduced to lowercase letters, digits and hyphens); VMs being set up also carry
-`sbx-provisioning`. Only VMs tagged `sbx`, owned by the account (shared ones are skipped) and
-finished are sandboxes. The repository, branch, seed commit and the day of last use live in
-the VM's comment as compact JSON (at most 200 bytes), so every machine sees the same
-sandboxes; the day stamp reads as that day's end, so the reaper never acts early. The only
-local state is a precise last-used time per VM in `~/.local/state/sbx/last-used.json`,
-updated under a lock.
+Every sbx VM carries exactly one tag, `sbx` (the token allows no other; see Auth), and
+everything else sbx knows about it lives in its comment, so every machine sees the same
+sandboxes. The comment is a versioned `key=value` list joined by `;`, for example
+`sbx1;n=fix-login;k=dev;u=2026-11-28;r=noghartt%2Fnixcfg;b=feat%2Fx;s=<sha>`: `n` the sandbox
+name (lowercase letters, digits and hyphens), `k` the kind, `p=1` while provisioning, `keep=1`,
+`t=1` and `h` (fingerprint) on templates, `u` the day of last use, and the checkout's
+repository `r`, branch `b` and seed commit `s`. Values are percent-encoded down to
+`[A-Za-z0-9._~-]` and `%XX`, because exe.dev refuses comments with HTML metacharacters
+(`< > & " ' \``) and the separators must stay unambiguous; a comment holds at most 200 bytes,
+so `s`, then `b`, then `r` give way, and metadata that still does not fit fails before any VM
+is made. A comment in any other format (empty, foreign, older JSON) holds no metadata.
+
+Only VMs tagged `sbx`, owned by the account (shared ones are skipped) and finished are
+sandboxes: finished means not `p`, and either a template (`t`, `sbx-tpl-` name) or a sandbox
+whose VM name is its `n` plus the suffix. A copy (`cp`, of a template or of a forked sandbox)
+keeps its source's comment until sbx writes its own, so it is never mistaken for its source.
+Changes to the comment (`keep`, the use stamp) re-read it first and keep the other fields. The
+day stamp reads as that day's end, so the reaper never acts early. The only local state is a
+precise last-used time per VM in `~/.local/state/sbx/last-used.json`, updated under a lock.
 
 Egress is set when the VM is created (`new --egress`, `cp --egress`), so a restricted VM never
 has a window with internet. `sbx template build <kind>` creates a VM from the kind's setup
-script, with internet because it only runs that trusted script, pauses it and tags it
-`sbx-tpl`; `create` copies the template (with the kind's egress and size, then retags it)
-when its fingerprint of setup, image and env matches. Otherwise it creates a fresh VM and
+script, with internet because it only runs that trusted script, marks it a template in its
+comment (`t=1`, the kind, the fingerprint) and pauses it; `create` copies the template (with
+the kind's egress and size, then writes the copy's own comment) when its fingerprint of setup,
+image and env matches. Otherwise it creates a fresh VM and
 waits for the setup script, unless the kind is restricted (then it fails, asking for the
 template). Templates are never listed, forked or reaped. URLs are `https://<vm>.exe.xyz`,
 and ports 3000-9999 at `https://<vm>.exe.xyz:<port>`, private behind the exe.dev login.
@@ -90,9 +105,14 @@ and retried, and one that still fails names the VM to remove by hand.
 ## Auth
 
 sbx holds a token scoped to the `sbx` tag: it sees and manages only VMs with that tag, and VMs
-it creates get it. `sbx auth setup` prints the command to make it with the user's own exe.dev
-key, `ssh exe.dev ssh-key generate-api-key --label=sbx-<host> --tag=sbx --exp=90d
---cmds=new,ls,cp,rm,ssh,tag,comment,pause,resume --json`, and reads the result from stdin
+it creates get it. exe.dev enforces two more rules on such a token, which shape the provider:
+`new` may pass `--tag=sbx` and no other tag, and the `tag` command is refused outright (`cp`
+keeps the source's tag). So a VM can never carry more than `sbx`, and sbx keeps its metadata
+in the comment instead (see exe.dev provider); `tests/fake-exe-client.ts` enforces the same
+rules, and the comment rules, so tests catch a regression. `sbx auth setup` prints the
+command to make the token with the user's own exe.dev key, `ssh exe.dev ssh-key
+generate-api-key --label=sbx-<host> --tag=sbx --exp=90d
+--cmds=new,ls,cp,rm,ssh,comment,pause,resume --json`, and reads the result from stdin
 (piped, or pasted) into `~/.config/sbx/exe_token` (0600). `EXE_TOKEN` overrides it. As a
 fallback, `sbx auth setup --key` makes `~/.config/sbx/exe_key` for `ssh exe.dev ssh-key add
 --tag=sbx`, and sbx signs one-hour tokens from it locally. The user's own key stays in the
@@ -104,11 +124,13 @@ pool, delete sandboxes, or create metered VMs (the server does not let a token's
 `--standalone`); keep it at 90 days and revoke it with `ssh exe.dev ssh-key list` and `remove`.
 
 Integrations are account grants, so sbx prints them for the user to run once with their own
-key, attached by tag rather than per VM: `sbx auth setup` and `sbx integrations` print
-`integrations attach <name> tag:sbx-kind-<kind>` for kinds that list integrations, and
-`sbx github add owner/repo [--readonly]` prints `integrations add github
---name=gh-<owner>-<repo>-<hash> --repository=owner/repo --attach=tag:sbx-gh` (link the GitHub
-account once on exe.dev's Integrations page).
+key, attached by tag rather than per VM. The only tag there is `sbx`, so every integration
+reaches every sandbox: `sbx auth setup` and `sbx integrations` print `integrations attach
+<name> tag:sbx` for kinds that list integrations, and `sbx github add owner/repo
+[--readonly]` prints `integrations add github --name=gh-<owner>-<repo>-<hash>
+--repository=owner/repo --attach=tag:sbx` (link the GitHub account once on exe.dev's
+Integrations page). Every sandbox, `job` included, can then reach the attached repositories;
+use `--readonly` for repositories sandboxes should not push to.
 
 ## Git
 
@@ -127,12 +149,13 @@ bundling only commits after the seed commit when the local repository has it.
 ## Reaper
 
 `sbx reap [--days 7]` removes sandboxes unused for that many days (last use, else creation);
-templates and sandboxes marked with `sbx keep <name>` (tag `sbx-keep`) are exempt, and so is
+templates and sandboxes marked with `sbx keep <name>` (`keep=1` in the comment) are exempt, and so is
 any sandbox with a wrapped command still running or a login session. Before removing a
 sandbox with a checkout it archives all its branches as a bundle to
 `~/.local/state/sbx/archive/<name>/<stamp>/` (a failed archive keeps the sandbox); archives
-older than 30 days are deleted. It also sweeps VMs left half-made for over an hour (still
-`sbx-provisioning`, or a copy that never got its own tags). It runs hourly:
+older than 30 days are deleted. It also sweeps VMs tagged `sbx` left half-made for over an
+hour: still provisioning (`p=1`), a copy that never got its own comment (it still describes its
+template or the sandbox it forks), or one with no sbx metadata at all. It runs hourly:
 `launchd.agents.sbx-reap` on Darwin, a systemd user timer on Linux, both with
 `--if-configured` so machines without credentials do nothing. `sbx run` cleans up on Ctrl-C,
 SIGTERM, SIGHUP and a closed stdout; a second signal exits at once and names the VM to remove.

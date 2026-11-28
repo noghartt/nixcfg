@@ -50,7 +50,7 @@ test("the reaper skips busy sandboxes, archives branches before removing, and sw
   // A `who` the test controls: the host's own login sessions must not count.
   const bin = mkdtempSync(join(tmpdir(), "sbx-bin-"));
   writeFileSync(join(bin, "who"), '#!/bin/sh\n[ -f "$HOME/logged-in" ] && echo "user pts/0"\nexit 0\n', { mode: 0o755 });
-  const kind: KindSpec = { name: "dev", provider: "exe", egress: "all", integrations: [], tags: [], env: { PATH: `${bin}:${process.env.PATH}` } };
+  const kind: KindSpec = { name: "dev", provider: "exe", egress: "all", integrations: [], env: { PATH: `${bin}:${process.env.PATH}` } };
   let clock = new Date("2025-06-01T10:00:00Z");
   const client = await fakeExe();
   const provider = exeProvider({ client: async () => client, usage: memoryUsage(), now: () => clock, retryDelayMs: 1 });
@@ -63,7 +63,7 @@ test("the reaper skips busy sandboxes, archives branches before removing, and sw
   await login.exec("touch logged-in");
   const kept = await provider.create({ kind, name: "kept" });
   await kept.setKeep(true);
-  await client.create({ name: "leak-1", tags: ["sbx", "sbx-provisioning"], egress: "all" });
+  await client.plant({ name: "leak-1", comment: "sbx1;n=leak;k=dev;p=1" });
   client.vms.get("leak-1")!.createdAt = "2025-06-01T00:00:00Z";
   const job = running.exec("sleep 4");
 

@@ -80,7 +80,6 @@ function kind(name: string, raw: unknown, providers: Record<string, ProviderConf
     memory: positive(k.memory, `${where}.memory`),
     disk: positive(k.disk, `${where}.disk`),
     integrations: strings(k.integrations, `${where}.integrations`),
-    tags: strings(k.tags, `${where}.tags`),
     setup: optionalString(k.setup, `${where}.setup`),
     image: optionalString(k.image, `${where}.image`),
     env: env as Record<string, string>,

@@ -15,6 +15,7 @@ export interface ExeVM {
 
 export interface ExeNewOptions {
   name: string;
+  /** A token scoped to a tag may pass only that one. */
   tags: readonly string[];
   comment?: string;
   cpu?: number;
@@ -51,7 +52,6 @@ export interface ExeClient {
   copy(source: string, options: ExeCopyOptions): Promise<ExeVM>;
   /** False when the VM did not exist. */
   remove(name: string): Promise<boolean>;
-  tag(vm: string, tags: readonly string[], remove?: boolean): Promise<void>;
   comment(vm: string, text: string): Promise<void>;
   pause(vm: string): Promise<void>;
   resume(vm: string): Promise<void>;
@@ -133,9 +133,6 @@ export async function sdkClient(options: {
         if (isNotFound(error)) return false;
         throw error;
       }
-    },
-    async tag(vm, tags, remove) {
-      await (await api()).vm(vm).tag(tags, { d: remove || undefined });
     },
     async comment(vm, text) {
       await (await api()).vm(vm).comment(text);

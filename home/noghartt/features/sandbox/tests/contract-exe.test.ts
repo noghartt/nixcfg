@@ -10,7 +10,6 @@ const kind: KindSpec = {
   cpu: 2,
   memory: 4,
   integrations: [],
-  tags: [],
   env: { SBX_CONTRACT: "kind" },
 };
 

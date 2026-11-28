@@ -26,21 +26,20 @@ let
         egress = "all";
         cpu = 2;
         memory = 4;
-        # GitHub integrations attach to this tag (`sbx github add`), so these VMs can push.
-        tags = [ "sbx-gh" ];
         setup = tools;
       };
       # No public internet. The account's `llm` integration is attached to every VM
-      # (auto:all) and GitHub repositories reach it through the sbx-gh tag, so neither
-      # is listed here. A setup script would need the internet, so extra tooling for
-      # this kind goes in a template (`sbx template build agent`), which is built
-      # with egress and copied without it.
+      # (auto:all), and GitHub integrations attach to `tag:sbx` (`sbx github add`),
+      # the only tag sbx's tag-scoped token can give a VM, so every sandbox (`job`
+      # included) reaches the attached repositories and neither is listed here. A
+      # setup script would need the internet, so extra tooling for this kind goes
+      # in a template (`sbx template build agent`), built with egress and copied
+      # without it.
       agent = {
         provider = "exe";
         egress = "integrations";
         cpu = 2;
         memory = 4;
-        tags = [ "sbx-gh" ];
       };
       # The whole Personal pool, for one-off compute; `sbx run` removes it afterwards.
       job = {

@@ -1,6 +1,7 @@
 // exe.dev provider: sandboxes are VMs in the account's shared pool (never
-// standalone/metered VMs). All metadata is on exe.dev (tags and the comment),
-// so every machine sees the same sandboxes; see docs/sandbox.md.
+// standalone/metered VMs). All metadata is on exe.dev, so every machine sees
+// the same sandboxes: every VM carries only the `sbx` tag (all a token scoped
+// to it may set) and the rest lives in its comment; see docs/sandbox.md.
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { type ProviderConfig, stateHome } from "../config.ts";
@@ -8,21 +9,13 @@ import { githubIntegrationName } from "../git.ts";
 import {
   decodeMeta,
   encodeMeta,
-  GITHUB_TAG,
-  KEEP_TAG,
-  kindTag,
+  isVmNameOf,
   type Meta,
-  nameTag,
-  PROVISIONING_TAG,
   randomName,
-  sandboxTags,
   sanitize,
   suffix,
   TAG,
   TEMPLATE_PREFIX,
-  TEMPLATE_TAG,
-  tagValue,
-  templateTags,
   templateVmName,
   vmName,
   workdir,
@@ -115,10 +108,21 @@ export function integrationUrl(github: string, base = DEFAULT_GITHUB_BASE): stri
   return `${base.replace(/\/+$/, "")}/${github}.git`;
 }
 
-const isTemplate = (vm: ExeVM) => vm.tags.includes(TEMPLATE_TAG) && vm.name.startsWith(TEMPLATE_PREFIX);
-/** Ours and finished: VMs shared with us carry no egress policy. */
+const isTemplate = (vm: ExeVM) => !!decodeMeta(vm.comment).t && vm.name.startsWith(TEMPLATE_PREFIX);
+/** Ours: VMs shared with us carry no egress policy. */
 const owned = (vm: ExeVM) => vm.tags.includes(TAG) && vm.egress !== undefined;
-const ready = (vm: ExeVM) => owned(vm) && !vm.tags.includes(PROVISIONING_TAG);
+/**
+ * Ours and finished: not provisioning, and either a template or a sandbox under
+ * its own name. A copy whose comment is not rewritten yet still describes its
+ * source (a template, or the sandbox it forks), so it is neither.
+ */
+const ready = (vm: ExeVM) => {
+  if (!owned(vm)) return false;
+  const meta = decodeMeta(vm.comment);
+  if (meta.p) return false;
+  if (meta.t) return vm.name.startsWith(TEMPLATE_PREFIX);
+  return !!meta.n && isVmNameOf(vm.name, meta.n);
+};
 
 export function exeProvider(options: ExeProviderOptions): SandboxProvider {
   const id = options.id ?? "exe";
@@ -142,10 +146,10 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       return this.#vm.name;
     }
     get name() {
-      return tagValue(this.#vm.tags, "name") ?? this.#vm.name;
+      return this.#meta.n ?? this.#vm.name;
     }
     get kind() {
-      return tagValue(this.#vm.tags, "kind") ?? "unknown";
+      return this.#meta.k ?? "unknown";
     }
     get status() {
       return status(this.#vm.status);
@@ -166,7 +170,7 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
         commit: this.#meta.s,
         workdir: this.#meta.r ? workdir(this.#meta.r) : undefined,
         url: exeUrl(this.#vm),
-        keep: this.#vm.tags.includes(KEEP_TAG),
+        keep: !!this.#meta.keep,
         egress: this.#vm.egress,
       };
     }
@@ -176,13 +180,26 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       const when = now();
       usage.touch(this.#vm.name, when);
       if (this.#meta.u === day(when)) return;
-      const meta = { ...this.#meta, u: day(when) };
       try {
-        await (await client()).comment(this.#vm.name, encodeMeta(meta));
-        this.#meta = meta;
+        await this.#rewrite({ u: day(when) });
       } catch {
         // Best effort: a missed stamp only makes other machines' view older.
       }
+    }
+
+    /**
+     * Changes some fields of the comment and keeps the rest, read fresh so
+     * another machine's change is not undone; a fresh comment that lost the
+     * sandbox's identity is not trusted over the one this object has.
+     */
+    async #rewrite(change: Meta): Promise<void> {
+      const c = await client();
+      const fresh = decodeMeta((await c.list()).find((vm) => vm.name === this.#vm.name)?.comment);
+      const meta: Meta = { ...(fresh.n ? fresh : this.#meta), ...change };
+      const comment = encodeMeta(meta);
+      await c.comment(this.#vm.name, comment);
+      this.#meta = meta;
+      this.#vm = { ...this.#vm, comment };
     }
 
     async exec(command: string, o: ExecOptions = {}): Promise<ExecResult> {
@@ -235,9 +252,7 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       return exeUrl(this.#vm, port);
     }
     async setKeep(keep: boolean) {
-      await (await client()).tag(this.#vm.name, [KEEP_TAG], !keep);
-      const tags = this.#vm.tags.filter((t) => t !== KEEP_TAG);
-      this.#vm = { ...this.#vm, tags: keep ? [...tags, KEEP_TAG] : tags };
+      await this.#rewrite({ keep: keep || undefined });
     }
   }
 
@@ -280,19 +295,20 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
     throw new Error(`could not remove VM ${name} (${(last as Error).message}); remove it with \`ssh exe.dev rm ${name}\``);
   }
 
-  /** Makes a copy ours: its own name and kind tags, no template or keep tags, its metadata. */
-  async function adopt(c: ExeClient, vm: ExeVM, tags: string[], meta: Meta): Promise<ExeVM> {
-    await c.tag(vm.name, [...tags, PROVISIONING_TAG]);
-    const stale = vm.tags.filter((t) => !tags.includes(t) && t !== TAG);
-    if (stale.length) await c.tag(vm.name, stale, true);
-    const comment = encodeMeta(meta);
+  /**
+   * Finishes a VM by writing its own comment: a copy stops describing its
+   * source (template or forked sandbox), a fresh VM stops provisioning. Until
+   * then it is not a sandbox, and the sweep removes it if it is left so.
+   */
+  async function finish(c: ExeClient, vm: ExeVM, comment: string): Promise<ExeVM> {
     await c.comment(vm.name, comment);
-    await c.tag(vm.name, [PROVISIONING_TAG], true);
-    return { ...vm, tags, comment };
+    return { ...vm, comment };
   }
 
+  const templatesOf = async (kind: string) => (await templateVMs()).filter((vm) => decodeMeta(vm.comment).k === kind);
+
   async function currentTemplate(kind: KindSpec): Promise<{ vm?: ExeVM; stale: boolean }> {
-    const tpl = (await templateVMs()).filter((vm) => vm.tags.includes(kindTag(kind.name)));
+    const tpl = await templatesOf(kind.name);
     const vm = tpl.find((t) => decodeMeta(t.comment).h === fingerprint(kind));
     return { vm, stale: !vm && tpl.length > 0 };
   }
@@ -315,8 +331,17 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
         );
       if (stale) progress(`template for ${kind.name} is stale; run \`sbx template build ${kind.name}\``);
       const c = await client();
-      const tags = sandboxTags(name, kind.name, kind.tags);
-      const meta: Meta = { r: spec.checkout?.repo, b: spec.checkout?.branch, s: spec.checkout?.commit, u: day(now()) };
+      const meta: Meta = {
+        n: name,
+        k: kind.name,
+        u: day(now()),
+        r: spec.checkout?.repo,
+        b: spec.checkout?.branch,
+        s: spec.checkout?.commit,
+      };
+      // Encoded before any VM exists, so metadata that cannot fit leaks nothing.
+      const comment = encodeMeta(meta);
+      const provisioning = encodeMeta({ ...meta, p: true });
       const target = vmName(name);
       let vm: ExeVM | undefined;
       try {
@@ -331,7 +356,7 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
               egress: kind.egress,
               signal: o.signal,
             });
-            vm = await adopt(c, copy, tags, meta);
+            vm = copy;
           } catch (error) {
             if (templateOnly || o.signal?.aborted) throw error;
             progress(`copying the template failed (${(error as Error).message}); creating from scratch`);
@@ -343,8 +368,8 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
           progress(`creating ${target}${kind.setup ? " and running its setup script" : ""}`);
           vm = await c.create({
             name: target,
-            tags: [...tags, PROVISIONING_TAG],
-            comment: encodeMeta(meta),
+            tags: [TAG],
+            comment: provisioning,
             cpu: kind.cpu,
             memory: size(kind.memory),
             disk: size(kind.disk),
@@ -354,11 +379,10 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
             setupScript: kind.setup,
             signal: o.signal,
           });
-          await c.tag(target, [PROVISIONING_TAG], true);
-          vm = { ...vm, tags };
         }
         // Commands read the kind's env from here, so copies of templates get it too.
         if (Object.keys(kind.env).length) await c.writeFile(target, ENV_FILE, envFile(kind.env), { signal: o.signal });
+        vm = await finish(c, vm, comment);
         usage.touch(target, now());
         return new ExeSandbox(vm);
       } catch (error) {
@@ -379,11 +403,12 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       const target = vmName(name);
       o.onProgress?.(`copying ${src.id} to ${target}`);
       const srcVM = (await all()).find((vm) => vm.name === src.id)!;
+      // The source's checkout, under the fork's own name, and not kept.
+      const meta: Meta = { ...decodeMeta(srcVM.comment), n: name, k: src.kind, u: day(now()), keep: undefined };
+      const comment = encodeMeta(meta);
       try {
         const copy = await c.copy(src.id, { name: target, signal: o.signal });
-        const extra = srcVM.tags.filter((t) => t !== KEEP_TAG && t !== nameTag(src.name) && !t.startsWith("sbx-name-") && !t.startsWith("sbx-kind-"));
-        const tags = [...new Set([...sandboxTags(name, src.kind), ...extra])];
-        const vm = await adopt(c, copy, tags, { ...decodeMeta(srcVM.comment), u: day(now()) });
+        const vm = await finish(c, copy, comment);
         usage.touch(vm.name, now());
         return new ExeSandbox(vm);
       } catch (error) {
@@ -403,13 +428,11 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
     async sweep({ olderThanMs }) {
       const c = await client();
       const cutoff = now().getTime() - olderThanMs;
-      const leaked = (await all()).filter((vm) => {
-        if (!vm.createdAt || new Date(vm.createdAt).getTime() > cutoff) return false;
-        if (vm.tags.includes(PROVISIONING_TAG)) return true;
-        // A copy that never got its own tags still wears its template's.
-        if (vm.tags.includes(TEMPLATE_TAG)) return !vm.name.startsWith(TEMPLATE_PREFIX);
-        return !tagValue(vm.tags, "name");
-      });
+      // Still provisioning, a copy that never got its own comment (it still
+      // describes its template or fork source), or a VM with no sbx metadata.
+      const leaked = (await all()).filter(
+        (vm) => vm.createdAt && new Date(vm.createdAt).getTime() <= cutoff && !ready(vm),
+      );
       const removed: string[] = [];
       for (const vm of leaked) {
         await removeVM(c, vm.name);
@@ -424,7 +447,8 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
     templates: {
       async build(kind: KindSpec, o: OperationOptions = {}): Promise<TemplateInfo> {
         const c = await client();
-        const old = (await templateVMs()).filter((vm) => vm.tags.includes(kindTag(kind.name)));
+        const old = await templatesOf(kind.name);
+        const meta: Meta = { k: kind.name, t: true, h: fingerprint(kind) };
         const name = templateVmName(kind.name);
         o.onProgress?.(`creating ${name}${kind.setup ? " and running the setup script" : ""}`);
         let vm: ExeVM;
@@ -433,8 +457,8 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
           // restricted kinds; each copy gets the kind's egress when it is made.
           vm = await c.create({
             name,
-            tags: [...templateTags(kind.name), PROVISIONING_TAG],
-            comment: encodeMeta({ h: fingerprint(kind) }),
+            tags: [TAG],
+            comment: encodeMeta({ ...meta, p: true }),
             cpu: kind.cpu,
             memory: size(kind.memory),
             disk: size(kind.disk),
@@ -445,9 +469,9 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
             signal: o.signal,
           });
           if (Object.keys(kind.env).length) await c.writeFile(name, ENV_FILE, envFile(kind.env), { signal: o.signal });
+          vm = await finish(c, vm, encodeMeta(meta));
           o.onProgress?.(`pausing ${name}`);
           await c.pause(name);
-          await c.tag(name, [PROVISIONING_TAG], true);
         } catch (error) {
           await removeVM(c, name).catch((e) => o.onProgress?.((e as Error).message));
           throw error;
@@ -457,8 +481,8 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       },
       async list(kinds: readonly KindSpec[] = []): Promise<TemplateInfo[]> {
         return (await templateVMs()).map((vm) => {
-          const kind = tagValue(vm.tags, "kind") ?? "unknown";
-          const spec = kinds.find((k) => sanitize(k.name) === kind);
+          const kind = decodeMeta(vm.comment).k ?? "unknown";
+          const spec = kinds.find((k) => k.name === kind);
           return {
             kind,
             id: vm.name,
@@ -469,7 +493,7 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
       },
       async remove(kind: string) {
         const c = await client();
-        const tpl = (await templateVMs()).filter((vm) => vm.tags.includes(kindTag(kind)));
+        const tpl = await templatesOf(kind);
         for (const t of tpl) await removeVM(c, t.name);
         return tpl.length > 0;
       },
@@ -480,13 +504,14 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
         const flags = [
           `--name=${githubIntegrationName(repo)}`,
           `--repository=${quote(repo)}`,
-          `--attach=tag:${GITHUB_TAG}`,
+          // A tag-scoped token can give VMs no other tag, so every sandbox reaches the repository.
+          `--attach=tag:${TAG}`,
           ...(o.readonly ? ["--readonly"] : []),
         ];
         return [`ssh exe.dev integrations add github ${flags.join(" ")}`];
       },
       kindCommands(kind: KindSpec) {
-        return kind.integrations.map((i) => `ssh exe.dev integrations attach ${quote(i)} tag:${kindTag(kind.name)}`);
+        return kind.integrations.map((i) => `ssh exe.dev integrations attach ${quote(i)} tag:${TAG}`);
       },
     },
   };

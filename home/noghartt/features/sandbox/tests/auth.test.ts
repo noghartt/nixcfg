@@ -19,7 +19,7 @@ import {
 } from "../src/providers/exe-auth.ts";
 
 test("sbx's token may run only the VM commands it uses", () => {
-  assert.deepEqual([...TOKEN_COMMANDS], ["new", "ls", "cp", "rm", "ssh", "tag", "comment", "pause", "resume"]);
+  assert.deepEqual([...TOKEN_COMMANDS], ["new", "ls", "cp", "rm", "ssh", "comment", "pause", "resume"]);
   const now = Date.UTC(2025, 0, 1);
   assert.equal(tokenPermissions(now).exp, now / 1000 + 3600);
 });
@@ -27,7 +27,7 @@ test("sbx's token may run only the VM commands it uses", () => {
 test("auth setup prints a tag-scoped generate-api-key command", () => {
   assert.equal(
     generateCommand("My-Mac.local"),
-    "ssh exe.dev ssh-key generate-api-key --label=sbx-my-mac --tag=sbx --exp=90d --cmds=new,ls,cp,rm,ssh,tag,comment,pause,resume --json",
+    "ssh exe.dev ssh-key generate-api-key --label=sbx-my-mac --tag=sbx --exp=90d --cmds=new,ls,cp,rm,ssh,comment,pause,resume --json",
   );
   assert.equal(addKeyInstruction("/k"), "ssh exe.dev ssh-key add --tag=sbx < /k.pub");
 });

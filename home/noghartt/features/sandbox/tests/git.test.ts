@@ -62,7 +62,7 @@ test("pull maps sandbox branches under sbx/<name>/ and can be incremental", () =
 });
 
 describe("seeding sandboxes from a local checkout", () => {
-  const kind: KindSpec = { name: "agent", provider: "exe", egress: "integrations", integrations: [], tags: [], env: {} };
+  const kind: KindSpec = { name: "agent", provider: "exe", egress: "integrations", integrations: [], env: {} };
   let base: string;
   let work: string;
   let c1: string;

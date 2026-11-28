@@ -222,6 +222,13 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/sandbox**: `sbx` works against live exe.dev, where every create failed. A token
+  scoped to the tag `sbx` may give VMs only that tag and cannot run `tag`, and comments refuse HTML
+  metacharacters, so VMs now carry just `sbx` and everything the extra tags held (name, kind,
+  provisioning, keep, template) moves into the comment, now a versioned percent-encoded
+  `sbx1;key=value` list instead of JSON. GitHub and kind integrations attach to `tag:sbx`, so every
+  sandbox (`job` included) reaches attached repositories; the kinds' `tags` option and the `sbx-gh`
+  tag are gone, and new tokens no longer ask for `tag`. The fake exe.dev client enforces both rules.
 - **home/noghartt/git-twig**: builds on x86_64-linux (mellon): two upstream tests that need what the
   Linux build sandbox forbids (setgid directory bits, `/bin/cat`) are skipped there, which unblocks
   pi-durable on mellon.
