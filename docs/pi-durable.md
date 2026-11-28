@@ -43,7 +43,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model.
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/agents`, `/stop`, `/profiles`,
-`/dashboard`, `/btw`, `/status`, `/accounts`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/status`, `/trace`, `/accounts`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues; Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -104,6 +104,73 @@ in the panel) is missing from the usage ledger and `/status`.
 - Sessions: totals, projects, open and working, and this session's cost and conversations.
 - Claude fallback (only with more than one account, see Accounts): each account, the active one
   marked, free or limited/skipped until when.
+
+## Trace
+
+A web view of how a session is going (`src/trace.ts`, `src/trace-entries.ts`, `src/trace-server.ts`,
+`src/trace-cli.ts`, the page
+`src/trace.html`), for any session: one agent, subagents, swarms.
+
+- `/trace` starts a server for the open session (the first time; another `/trace` reuses it), opens the URL
+  in the browser (`open`, `xdg-open`; not over SSH) and shows it as a notice. It reads the live Harness and
+  stops when the session closes (`/new`, `/resume`, quit); a `/trace` in the next session starts another.
+- `pi-durable trace [session] [--no-open] [--port <n>]` traces any session, by ID, ID prefix, name or
+  directory (as `sessions` resolves them; default the newest session of the current directory), until
+  Ctrl+C. It opens the database read-only (`withSession`), so it works on a closed session and beside the
+  process that holds one, and follows that process's commits.
+- The server listens on 127.0.0.1 on a random port, and every request needs the random token in the URL
+  (403 without it): the page shows whole transcripts. The page is one file with inline CSS and JS, no
+  framework or CDN, served with a CSP that allows only itself.
+- API: `/api/snapshot` (the trace), `/api/events` (Server-Sent Events: the trace, then updates),
+  `/api/entries?conv=<id>&after=<entry>` (one conversation's entries, previews), `/api/entry?id=<id>`
+  (one entry in full, within a megabyte per text).
+
+**What it shows.** A snapshot is built from Durable, nothing pi-durable records for it:
+
+- Agents: every conversation (main, branches with their fork point, subagents with their Identity, swarm
+  members and coordinator from `pi-durable.swarm`) and the Antigravity members, which have no
+  conversation. Each has a parent (Identity's, the owning call's conversation, the fork's source, or the
+  coordinator), a status (working, waiting on a tool, idle, done, failed, stopped, interrupted) from
+  `pi.live` and the last answer, its model, and cost and tokens from `pi.usage`. While a model request
+  streams, its newest text.
+- Spans, one per task, from `startedAt`/`endedAt` (Durable stamps both): model requests (`pi.generation`;
+  the request itself solid, then its wait on the round's tools faded), tool calls (`pi.tool`, model-issued or
+  nested, with arguments and the running output), subagent calls and reporters, watchers, the swarm
+  monitor, Antigravity runs and compactions. Background anchors are left out: they last as long as their
+  subagent's row does. Status from the task state and outcome; a tool whose result is an error is failed.
+- Interactions, drawn as arrows between rows: a spawn (the owning call's start), a foreground subagent's
+  answer (the call's end), a fork, reports and `agents send` messages (the entry's `conversationId`, or
+  the conversation of the task that wrote it), and swarm posts to each agent they mention (`mentioned()`);
+  the wake inputs posts cause are not drawn twice. Inputs and compactions are marks on their rows.
+- Transcripts, per conversation: inputs, answers (thinking collapsed, each tool call with its arguments,
+  strings raw), tool results, reports and messages, compactions and system prompts, with labels. Texts are
+  previews (2000 characters, arguments 800); "Show all" fetches the entry. The swarm board is a tab.
+
+**Keeping it live.** The model (`TraceModel`) caches what it read: entries are immutable and terminal
+tasks never change, so a refresh reads only entries past each conversation's last one, tasks above the
+highest ID seen, and the tasks it last saw live, plus the small per-conversation documents. The server
+polls while a page listens (every second in process, 1.5 s from the CLI) and refreshes only when
+`session.sqlite`, its WAL or `meta.json` changed size or time; any commit by any process changes one. The
+CLI opens the database afresh for each refresh, so another process's commits show. Whether a process
+holds the session (its lock) is checked every 5 s; without one nothing shows as running: live tasks and
+runs are "interrupted" and stop at the conversation's last entry. Each change goes out as an SSE update
+with the spans that changed and the rest of the snapshot (posts only when they changed); the page merges
+it and re-renders without losing selection, collapsed rows, zoom or the transcript's scroll, and loads
+only new entries of the shown transcript.
+
+**The page.** Header: name (or first message), ID, directory, swarm, status, total cost, and whether it
+is live. Left, the agents' tree (collapse a parent and its children's spans show faded on its row);
+centre, the timeline, one row per tree row, with a time axis, zoom (Ctrl/⌘+wheel, the axis, buttons),
+pan (drag, Shift+wheel), Fit, and Follow, which keeps the newest activity at the right edge; a legend
+under it turns kinds of arrows on and off (a busy swarm's posts hide the rest). Right, a resizable
+detail pane: an agent's facts and transcript, or a span's task, timing, cost and tokens, its calls and
+the entries that asked for it and hold its result. Entries without a time take the previous one's
+(marked `~`), so order by ID holds.
+
+Tests (`tests/trace.test.ts`) run a Harness with the faux model through main and a subagent and check
+the rows, the parent edge, the call's span, links, marks and entries; the server's token check, snapshot,
+entries and full entry, an SSE update carrying only new spans after another turn; and the same session
+read back from its closed database.
 
 ## Accounts
 
@@ -577,7 +644,8 @@ session-start context as a `rex` prompt section (`src/rex.ts`). See `docs/rex.md
 TypeScript, bare imports resolve through Pi's `node_modules`, `#pi/*` (package.json
 `imports`) through Pi's `dist` and `#sbx/*` through the sbx package's `lib/sbx` (its vendored SDK
 included), all by symlink. There is no npm build, and Durable is always
-the copy shipped with `pi`. The install check runs `--version` and imports every module,
+the copy shipped with `pi`. Besides `src/*.ts`, the install copies `src/*.html` (the trace page, read
+next to `trace-server.ts`). The install check runs `--version` and imports every module,
 which links each import against Pi's exports, then runs `tests/*.test.ts` with `node --test` beside
 the installed modules (linked, so they resolve Pi the same way) on a throwaway agent dir. Tests are
 not installed.

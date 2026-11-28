@@ -1,0 +1,802 @@
+<!doctype html>
+<!-- pi-durable's trace viewer (docs/pi-durable.md, Trace). Self-contained: no framework, no CDN, no build step.
+     The server (trace-server.ts) serves it with the session's token in the URL, which every API call repeats. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-durable trace</title>
+<style>
+:root {
+	--bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --line: #2a303b; --text: #d7dce4; --dim: #8a93a3; --faint: #5b6372;
+	--accent: #6ea8ff; --model: #4c8dff; --tool: #2bb5a0; --agent: #a77bff; --watch: #3fb6d8; --agy: #e7a93b;
+	--compact: #d4c34a; --other: #7f8794; --fail: #ff5d6c; --warn: #ffb547; --ok: #4fd18b; --post: #ff7ac6; --msg: #ff9f43;
+	--row: 28px;
+	font: 13px/1.45 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 5px; padding: 2px 8px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.on { background: #24395c; border-color: var(--accent); }
+a { color: var(--accent); }
+code, pre, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+pre { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
+#app { display: grid; grid-template-rows: auto 1fr; height: 100vh; }
+header { display: flex; align-items: center; gap: 14px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; }
+header .title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 32vw; }
+header .meta { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.pill { padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); white-space: nowrap; }
+.pill.working { color: var(--ok); border-color: #2c6b4b; }
+.pill.idle { color: var(--dim); }
+.pill.closed { color: var(--warn); border-color: #6b5328; }
+.live { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--dim); }
+.live i { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); display: inline-block; }
+.live.on i { background: var(--ok); box-shadow: 0 0 6px var(--ok); animation: pulse 1.6s infinite; }
+.live.off i { background: var(--fail); }
+@keyframes pulse { 50% { opacity: .4; } }
+main { display: grid; grid-template-columns: 300px 1fr 6px var(--detail, 460px); min-height: 0; }
+#treeCol { display: grid; grid-template-rows: 34px 1fr; border-right: 1px solid var(--line); min-height: 0; background: var(--panel); }
+#treeHead, #axisWrap { border-bottom: 1px solid var(--line); display: flex; align-items: center; padding: 0 10px; gap: 6px; height: 34px; }
+#treeHead { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+#tree { overflow-y: auto; overflow-x: hidden; min-height: 0; }
+.row { height: var(--row); display: flex; align-items: center; gap: 6px; padding-right: 8px; cursor: pointer; white-space: nowrap; border-bottom: 1px solid #1a1f27; }
+.row:hover { background: #1b2230; }
+.row.sel { background: #22314a; }
+.row .caret { width: 14px; color: var(--dim); text-align: center; flex: none; }
+.row .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--faint); }
+.dot.working { background: var(--ok); box-shadow: 0 0 5px var(--ok); }
+.dot.waiting { background: var(--watch); }
+.dot.idle { background: var(--faint); }
+.dot.done { background: #3d7a5a; }
+.dot.failed { background: var(--fail); }
+.dot.stopped, .dot.interrupted { background: var(--warn); }
+.row .name { overflow: hidden; text-overflow: ellipsis; flex: 0 0 auto; max-width: 150px; }
+.row .kind { color: var(--faint); font-size: 11px; flex: 0 2 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.row .right { margin-left: auto; color: var(--dim); font-size: 11px; display: flex; gap: 6px; flex: 0 1 auto; overflow: hidden; min-width: 0; }
+#center { display: grid; grid-template-rows: 34px 1fr auto; min-width: 0; min-height: 0; }
+#axisWrap { padding: 0; position: relative; background: var(--panel); }
+#axis { width: 100%; height: 34px; display: block; cursor: ew-resize; }
+#controls { position: absolute; right: 0; top: 0; bottom: 1px; display: flex; gap: 4px; align-items: center; padding: 0 6px 0 10px; background: linear-gradient(to right, transparent, var(--panel) 10px); }
+#canvasWrap { position: relative; min-height: 0; overflow: hidden; }
+#legendBar { display: flex; flex-wrap: wrap; gap: 2px 4px; padding: 3px 8px; border-top: 1px solid var(--line); background: var(--panel); font-size: 11px; color: var(--dim); align-items: center; }
+#legendBar .chip { cursor: default; padding: 0 5px; border-radius: 4px; user-select: none; }
+#legendBar .chip.toggle { cursor: pointer; }
+#legendBar .chip.toggle:hover { background: var(--panel2); }
+#legendBar .chip.off { opacity: .35; text-decoration: line-through; }
+#legendBar .chip::before { content: ""; display: inline-block; width: 10px; height: 4px; border-radius: 2px; margin-right: 4px; vertical-align: middle; background: var(--c); }
+#timeline { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+#timeline.dragging { cursor: grabbing; }
+#tip { position: fixed; pointer-events: none; background: #0b0d11ee; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; max-width: 420px; display: none; z-index: 10; }
+#tip b { color: #fff; }
+#resizer { cursor: col-resize; background: var(--line); }
+#resizer:hover { background: var(--accent); }
+#detail { display: grid; grid-template-rows: auto auto 1fr; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+#detailHead { padding: 10px 12px 6px; border-bottom: 1px solid var(--line); }
+#detailHead h2 { margin: 0 0 4px; font-size: 14px; }
+#detailHead .facts { color: var(--dim); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+#tabs { display: flex; gap: 4px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+#body { overflow-y: auto; padding: 8px 12px 40px; min-height: 0; }
+.entry { border: 1px solid var(--line); border-radius: 7px; margin: 8px 0; background: var(--panel2); overflow: hidden; }
+.entry > .eh { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; background: #20262f; font-size: 12px; color: var(--dim); }
+.entry > .eh b { color: var(--text); }
+.entry > .eh .t { margin-left: auto; font-size: 11px; }
+.entry > .eb { padding: 4px 9px 6px; }
+.entry.user > .eh { background: #23304a; }
+.entry.report > .eh, .entry.message > .eh { background: #3a2d1f; }
+.entry.toolResult.err > .eh { background: #4a1f26; }
+.entry.flash { outline: 2px solid var(--accent); }
+details > summary { cursor: pointer; color: var(--dim); font-size: 12px; }
+details.call { border-left: 3px solid var(--tool); padding-left: 8px; margin: 6px 0; }
+details.think { border-left: 3px solid #555d6b; padding-left: 8px; margin: 4px 0; }
+.badge { font-size: 11px; padding: 0 6px; border-radius: 8px; background: #2c3442; color: var(--text); }
+.label { background: #5a4a1a; }
+.more { margin: 4px 0; font-size: 12px; }
+.empty { color: var(--faint); padding: 18px 4px; }
+.kv { display: grid; grid-template-columns: 110px 1fr; gap: 3px 10px; font-size: 12px; margin: 6px 0 10px; }
+.kv div:nth-child(odd) { color: var(--dim); }
+.post { border-left: 3px solid var(--post); padding: 4px 8px; margin: 8px 0; background: var(--panel2); border-radius: 0 6px 6px 0; }
+.post .ph { font-size: 12px; color: var(--dim); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--dim); padding: 2px 0 6px; }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 4px; border-radius: 2px; margin-right: 4px; vertical-align: middle; background: var(--c); }
+#problem { color: var(--fail); font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="app">
+	<header>
+		<span class="title" id="title">pi-durable trace</span>
+		<span class="pill idle" id="status">…</span>
+		<span class="meta" id="meta"></span>
+		<span id="problem"></span>
+		<span class="mono" id="cost"></span>
+		<span class="live" id="live"><i></i><span>connecting</span></span>
+	</header>
+	<main>
+		<section id="treeCol">
+			<div id="treeHead">Agents <span id="agentCount"></span><span style="margin-left:auto"><button id="expandAll" title="Expand all">+</button> <button id="collapseAll" title="Collapse all">−</button></span></div>
+			<div id="tree"></div>
+		</section>
+		<section id="center">
+			<div id="axisWrap"><canvas id="axis"></canvas>
+				<div id="controls">
+					<button id="zoomOut" title="Zoom out (Ctrl/⌘+wheel)">−</button>
+					<button id="zoomIn" title="Zoom in (Ctrl/⌘+wheel)">+</button>
+					<button id="fit" title="Fit the whole session">Fit</button>
+					<button id="follow" title="Keep the newest activity in view">Follow</button>
+				</div>
+			</div>
+			<div id="canvasWrap"><canvas id="timeline"></canvas></div>
+			<div id="legendBar"></div>
+		</section>
+		<div id="resizer"></div>
+		<aside id="detail">
+			<div id="detailHead"><h2>Select an agent or a span</h2><div class="facts"></div></div>
+			<div id="tabs"></div>
+			<div id="body"><div class="empty">The tree lists every conversation of the session; the timeline shows model requests (top lane), tool calls and other tasks (bottom lane), and the interactions between agents as arrows. Wheel scrolls, Ctrl/⌘+wheel zooms, drag or Shift+wheel pans.</div></div>
+		</aside>
+	</main>
+</div>
+<div id="tip"></div>
+<script>
+"use strict";
+const token = new URLSearchParams(location.search).get("token") || "";
+const api = (path, params = {}) => {
+	const query = new URLSearchParams({ ...params, token });
+	return `${path}?${query}`;
+};
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...children) {
+	const node = document.createElement(tag);
+	for (const [key, value] of Object.entries(attrs || {})) {
+		if (value === undefined || value === null || value === false) continue;
+		if (key === "class") node.className = value;
+		else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+		else if (key === "style") node.style.cssText = value;
+		else node.setAttribute(key, value === true ? "" : value);
+	}
+	for (const child of children.flat()) if (child !== undefined && child !== null && child !== false) node.append(child instanceof Node ? child : String(child));
+	return node;
+}
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let data = null;                    // the newest snapshot, spans kept in `spans`
+const spans = new Map();            // id → span
+let byAgent = new Map();            // agent id → spans, by start
+let agentsById = new Map();
+let children = new Map();
+let rows = [];                      // visible agents in tree order: { agent, depth }
+const collapsed = new Set();
+const hiddenLinks = new Set();      // arrow kinds switched off in the legend
+let selected = { agent: null, span: null };
+let tab = "transcript";
+let offset = 0;                     // server clock minus ours
+const view = { t0: 0, t1: 1, fitted: false };
+let follow = true;
+let connected = false;
+
+const now = () => Date.now() + offset;
+const ROW = 28;
+
+const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
+function fmtDur(ms) {
+	if (ms === undefined || ms === null || !isFinite(ms)) return "–";
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
+	const s = Math.round(ms / 1000);
+	if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+	return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+const fmtCost = (c) => !c ? "" : c >= 1 ? `$${c.toFixed(2)}` : c >= 0.01 ? `$${c.toFixed(3)}` : `$${c.toFixed(4)}`;
+const fmtTokens = (n) => !n ? "0" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n);
+const running = (span) => span.end === undefined && ["running", "pending", "waiting", "sleeping"].includes(span.status);
+
+// ─── Data ────────────────────────────────────────────────────────────────────
+function apply(snapshot, full) {
+	offset = snapshot.now - Date.now();
+	if (full) spans.clear();
+	for (const span of snapshot.spans || []) spans.set(span.id, span);
+	const posts = snapshot.posts ?? data?.posts ?? [];
+	data = { ...snapshot, posts, spans: undefined };
+	agentsById = new Map(data.agents.map((agent) => [agent.id, agent]));
+	byAgent = new Map();
+	for (const span of spans.values()) {
+		if (!byAgent.has(span.agent)) byAgent.set(span.agent, []);
+		byAgent.get(span.agent).push(span);
+	}
+	for (const list of byAgent.values()) list.sort((a, b) => a.start - b.start);
+	children = new Map();
+	for (const agent of data.agents) {
+		const parent = agent.parent && agentsById.has(agent.parent) ? agent.parent : "";
+		if (!children.has(parent)) children.set(parent, []);
+		children.get(parent).push(agent);
+	}
+	const order = (a, b) => (a.kind === "main" ? -1 : b.kind === "main" ? 1 : 0) || (a.firstTime ?? Infinity) - (b.firstTime ?? Infinity) || (a.conversationId ?? 1e12) - (b.conversationId ?? 1e12);
+	for (const list of children.values()) list.sort(order);
+	if (!view.fitted) fit();
+	renderHeader();
+	renderTree();
+	refreshDetail();
+	draw();
+}
+
+function bounds() {
+	let lo = Infinity, hi = -Infinity;
+	for (const span of spans.values()) { lo = Math.min(lo, span.start); hi = Math.max(hi, span.end ?? span.start); }
+	for (const agent of data?.agents ?? []) {
+		if (agent.firstTime) lo = Math.min(lo, agent.firstTime);
+		if (agent.lastTime) hi = Math.max(hi, agent.lastTime);
+	}
+	if (data?.session.held && data.status === "working") hi = Math.max(hi, now());
+	if (!isFinite(lo)) { lo = now() - 60_000; hi = now(); }
+	if (hi - lo < 10_000) hi = lo + 10_000;
+	return [lo, hi];
+}
+function fit() {
+	const [lo, hi] = bounds();
+	const pad = (hi - lo) * 0.03;
+	view.t0 = lo - pad; view.t1 = hi + pad; view.fitted = true;
+}
+
+// ─── Live connection ─────────────────────────────────────────────────────────
+function connect() {
+	const source = new EventSource(api("/api/events"));
+	source.addEventListener("snapshot", (event) => { connected = true; apply(JSON.parse(event.data), true); });
+	source.addEventListener("update", (event) => apply(JSON.parse(event.data), false));
+	source.addEventListener("problem", (event) => { $("problem").textContent = JSON.parse(event.data).message; });
+	source.onopen = () => { connected = true; $("problem").textContent = ""; renderHeader(); };
+	source.onerror = () => { connected = false; renderHeader(); };
+}
+
+// ─── Header ──────────────────────────────────────────────────────────────────
+function renderHeader() {
+	if (!data) return;
+	const s = data.session;
+	const title = s.name || (s.firstMessage ? s.firstMessage.replace(/\s+/g, " ").slice(0, 80) : s.id);
+	$("title").textContent = title;
+	$("title").title = s.firstMessage ?? "";
+	document.title = `trace · ${title}`;
+	const swarm = data.swarm ? ` · swarm ${data.swarm.title ?? "(untitled)"} (${data.swarm.status})` : "";
+	$("meta").textContent = `${s.id} · ${s.cwd ?? ""}${swarm}`;
+	$("meta").title = s.directory;
+	const status = $("status");
+	status.className = `pill ${data.status}`;
+	status.textContent = data.status;
+	$("cost").textContent = fmtCost(data.cost) || "$0";
+	$("agentCount").textContent = `(${data.agents.length})`;
+	const live = $("live");
+	const on = connected && s.held;
+	live.className = `live ${connected ? (on ? "on" : "") : "off"}`;
+	live.lastChild.textContent = !connected ? "disconnected" : !s.held ? "not running" : s.inProcess ? "live" : "live (read-only)";
+	live.title = s.inProcess ? "Served by the process that runs the session" : "Read from the session's database, re-read when it changes";
+}
+
+// ─── Tree ────────────────────────────────────────────────────────────────────
+function walk(parent, depth, out) {
+	for (const agent of children.get(parent) ?? []) {
+		out.push({ agent, depth });
+		if (!collapsed.has(agent.id)) walk(agent.id, depth + 1, out);
+	}
+	return out;
+}
+function descendants(id) {
+	let count = 0;
+	for (const child of children.get(id) ?? []) count += 1 + descendants(child.id);
+	return count;
+}
+function kindLabel(agent) {
+	if (agent.coordinator) return "coordinator";
+	if (agent.kind === "member") return "swarm member";
+	if (agent.kind === "agy") return "antigravity";
+	if (agent.kind === "subagent") return agent.background ? "background" : "subagent";
+	return agent.kind;
+}
+/** The tree's short form: the full one is in the row's tooltip and the detail pane. */
+function shortKind(agent) {
+	if (agent.coordinator) return "coord";
+	return { main: "", branch: "branch", subagent: agent.background ? "bg" : "sub", member: "", agy: "agy" }[agent.kind] ?? agent.kind;
+}
+function renderTree() {
+	rows = walk("", 0, []);
+	const tree = $("tree");
+	const scroll = tree.scrollTop;
+	tree.replaceChildren(...rows.map(({ agent, depth }) => {
+		const kids = (children.get(agent.id) ?? []).length;
+		const caret = kids === 0 ? "" : collapsed.has(agent.id) ? "▸" : "▾";
+		const hidden = collapsed.has(agent.id) ? descendants(agent.id) : 0;
+		return el("div", {
+			class: `row${selected.agent === agent.id ? " sel" : ""}`,
+			style: `padding-left:${6 + depth * 14}px`,
+			title: [agent.label, kindLabel(agent), agent.status, agent.activity, agent.model, agent.title].filter(Boolean).join("\n"),
+			onclick: () => select(agent.id, null),
+		},
+			el("span", { class: "caret", onclick: (event) => { event.stopPropagation(); toggle(agent.id); } }, caret),
+			el("span", { class: `dot ${agent.status}` }),
+			el("span", { class: "name" }, agent.label),
+			el("span", { class: "kind" }, [shortKind(agent), hidden ? `+${hidden}` : ""].filter(Boolean).join(" ")),
+			el("span", { class: "right" },
+				agent.model ? el("span", { class: "mono" }, agent.model.split("/").pop().replace(/^claude-/, "")) : null,
+				agent.cost ? el("span", { class: "mono" }, fmtCost(agent.cost)) : null),
+		);
+	}));
+	tree.scrollTop = scroll;
+}
+function toggle(id) {
+	if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
+	renderTree(); draw();
+}
+$("expandAll").onclick = () => { collapsed.clear(); renderTree(); draw(); };
+$("collapseAll").onclick = () => { for (const agent of data?.agents ?? []) if ((children.get(agent.id) ?? []).length) collapsed.add(agent.id); renderTree(); draw(); };
+$("tree").addEventListener("scroll", () => draw());
+
+// ─── Timeline ────────────────────────────────────────────────────────────────
+const canvas = $("timeline"), axis = $("axis");
+const ctx = canvas.getContext("2d"), actx = axis.getContext("2d");
+const colors = {};
+function palette() {
+	for (const name of ["model", "tool", "agent", "watch", "agy", "compact", "other", "fail", "warn", "ok", "post", "msg", "text", "dim", "faint", "line", "accent"]) colors[name] = css(`--${name}`);
+}
+const KIND_COLOR = { model: "model", tool: "tool", agent: "agent", watcher: "watch", monitor: "watch", agy: "agy", compaction: "compact", other: "other" };
+const LINK_COLOR = { spawn: "agent", return: "ok", report: "tool", message: "msg", post: "post", fork: "dim" };
+
+function size(c) {
+	const ratio = window.devicePixelRatio || 1;
+	const { width, height } = c.getBoundingClientRect();
+	if (c.width !== Math.round(width * ratio) || c.height !== Math.round(height * ratio)) {
+		c.width = Math.round(width * ratio); c.height = Math.round(height * ratio);
+	}
+	const g = c.getContext("2d");
+	g.setTransform(ratio, 0, 0, ratio, 0, 0);
+	return { width, height };
+}
+const xOf = (t, width) => ((t - view.t0) / (view.t1 - view.t0)) * width;
+const tOf = (x, width) => view.t0 + (x / width) * (view.t1 - view.t0);
+
+const STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 15e3, 3e4, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 144e5, 216e5, 432e5, 864e5];
+function drawAxis(width) {
+	const { height } = size(axis);
+	actx.clearRect(0, 0, width, height);
+	const span = view.t1 - view.t0;
+	const step = STEPS.find((s) => (s / span) * width >= 90) ?? STEPS.at(-1);
+	actx.font = "11px ui-monospace, Menlo, monospace";
+	actx.textBaseline = "middle";
+	const first = Math.ceil(view.t0 / step) * step;
+	for (let t = first; t <= view.t1; t += step) {
+		const x = xOf(t, width);
+		actx.fillStyle = colors.line; actx.fillRect(Math.round(x), height - 8, 1, 8);
+		actx.fillStyle = colors.dim;
+		const label = step < 1000 ? `${fmtTime(t)}.${String(t % 1000).padStart(3, "0")}` : fmtTime(t);
+		actx.fillText(label, x + 3, height / 2 - 2);
+	}
+	actx.fillStyle = colors.faint;
+	actx.fillText(`${fmtDur(span)} shown`, 8, height - 7);
+}
+
+function rowIndex(agentId) {
+	// An agent hidden under a collapsed ancestor shows on that ancestor's row.
+	let id = agentId;
+	while (id) {
+		const index = rows.findIndex((row) => row.agent.id === id);
+		if (index !== -1) return index;
+		id = agentsById.get(id)?.parent;
+	}
+	return -1;
+}
+let hits = [];
+function draw() {
+	if (!data) return;
+	if (!colors.model) palette();
+	const { width, height } = size(canvas);
+	const t = now();
+	const live = data.session.held && connected;
+	if (follow) {
+		// The newest activity at the right edge: the clock while something runs, else the last thing that happened.
+		const head = live && data.status === "working" ? t : bounds()[1];
+		const span = view.t1 - view.t0;
+		view.t1 = head + span * 0.04; view.t0 = view.t1 - span;
+	}
+	drawAxis(width);
+	ctx.clearRect(0, 0, width, height);
+	const top = $("tree").scrollTop;
+	const first = Math.max(0, Math.floor(top / ROW)), last = Math.min(rows.length, Math.ceil((top + height) / ROW) + 1);
+	hits = [];
+	// Rows.
+	for (let i = first; i < last; i++) {
+		const y = i * ROW - top;
+		const agent = rows[i].agent;
+		if (agent.id === selected.agent) { ctx.fillStyle = "#22314a66"; ctx.fillRect(0, y, width, ROW); }
+		ctx.fillStyle = "#1a1f27"; ctx.fillRect(0, y + ROW - 1, width, 1);
+	}
+	// Spans.
+	for (let i = first; i < last; i++) {
+		const y = i * ROW - top;
+		const agent = rows[i].agent;
+		const own = [agent.id];
+		if (collapsed.has(agent.id)) collectHidden(agent.id, own);
+		for (const id of own) for (const span of byAgent.get(id) ?? []) drawSpan(span, y, width, t, id !== agent.id);
+	}
+	// Marks: inputs and compactions.
+	for (const mark of data.marks) {
+		const index = rows.findIndex((row) => row.agent.id === mark.agent);
+		if (index < first || index >= last) continue;
+		const x = xOf(mark.time, width), y = index * ROW - top;
+		if (x < -5 || x > width + 5) continue;
+		ctx.fillStyle = mark.type === "user" ? colors.text : colors.compact;
+		ctx.beginPath(); ctx.moveTo(x - 4, y + 1); ctx.lineTo(x + 4, y + 1); ctx.lineTo(x, y + 6); ctx.fill();
+		hits.push({ x0: x - 5, x1: x + 5, y0: y, y1: y + 8, mark });
+	}
+	// Interactions.
+	for (const link of data.links) {
+		if (hiddenLinks.has(link.kind)) continue;
+		const a = rowIndex(link.from), b = rowIndex(link.to);
+		if (a === -1 || b === -1 || a === b) continue;
+		if ((a < first && b < first) || (a >= last && b >= last)) continue;
+		const x = xOf(link.time, width);
+		if (x < -20 || x > width + 20) continue;
+		const y0 = a * ROW - top + ROW / 2, y1 = b * ROW - top + ROW / 2;
+		ctx.strokeStyle = colors[LINK_COLOR[link.kind]] || colors.dim;
+		ctx.fillStyle = ctx.strokeStyle;
+		ctx.lineWidth = 1.3;
+		ctx.setLineDash(link.kind === "fork" ? [3, 3] : []);
+		ctx.globalAlpha = link.kind === "post" ? 0.55 : 0.9;
+		const bend = Math.min(40, Math.abs(y1 - y0) / 3);
+		ctx.beginPath(); ctx.moveTo(x, y0); ctx.bezierCurveTo(x + bend, y0, x + bend, y1, x, y1 - Math.sign(y1 - y0) * 2); ctx.stroke();
+		const dir = Math.sign(y1 - y0);
+		ctx.beginPath(); ctx.moveTo(x, y1); ctx.lineTo(x - 3.5, y1 - dir * 6); ctx.lineTo(x + 3.5, y1 - dir * 6); ctx.fill();
+		ctx.beginPath(); ctx.arc(x, y0, 2.2, 0, Math.PI * 2); ctx.fill();
+		ctx.globalAlpha = 1; ctx.setLineDash([]);
+		hits.push({ x0: x - 4, x1: x + bend / 2 + 4, y0: Math.min(y0, y1), y1: Math.max(y0, y1), link, weak: true });
+	}
+	// Now.
+	if (data.session.held) {
+		const x = xOf(t, width);
+		if (x >= 0 && x <= width) {
+			ctx.fillStyle = colors.fail; ctx.globalAlpha = 0.8; ctx.fillRect(Math.round(x), 0, 1, height); ctx.globalAlpha = 1;
+		}
+	}
+}
+function collectHidden(id, out) {
+	for (const child of children.get(id) ?? []) { out.push(child.id); collectHidden(child.id, out); }
+}
+function drawSpan(span, rowY, width, t, ghost) {
+	const end = span.end ?? (span.status === "interrupted" ? span.start : t);
+	let x0 = xOf(span.start, width), x1 = xOf(end, width);
+	if (x1 < 0 || x0 > width) return;
+	x1 = Math.max(x1, x0 + 2);
+	const color = colors[KIND_COLOR[span.kind]] || colors.other;
+	const lane = span.kind === "model" ? 0 : 1;
+	const nested = span.kind !== "model" && span.parent !== undefined && spans.get(span.parent)?.kind !== "model" && spans.has(span.parent);
+	const y = rowY + (lane === 0 ? 4 : 15) + (nested ? 3 : 0);
+	const h = nested ? 6 : 9;
+	const faded = span.background || span.kind === "monitor" || span.status === "sleeping";
+	ctx.globalAlpha = ghost ? 0.35 : faded ? 0.5 : 1;
+	if (span.kind === "model" && span.answered !== undefined) {
+		const xa = Math.max(x0 + 1, Math.min(x1, xOf(span.answered, width)));
+		ctx.fillStyle = color; ctx.fillRect(x0, y, xa - x0, h);
+		ctx.globalAlpha *= 0.3; ctx.fillRect(xa, y, x1 - xa, h); ctx.globalAlpha = ghost ? 0.35 : 1;
+	} else {
+		ctx.fillStyle = color; ctx.fillRect(x0, y, x1 - x0, h);
+	}
+	if (span.status === "failed" || span.status === "aborted" || span.status === "interrupted") {
+		ctx.strokeStyle = span.status === "failed" ? colors.fail : colors.warn;
+		ctx.lineWidth = 1.2; ctx.setLineDash(span.status === "interrupted" ? [2, 2] : []);
+		ctx.strokeRect(x0 + 0.5, y + 0.5, x1 - x0 - 1, h - 1); ctx.setLineDash([]);
+	}
+	if (running(span)) {
+		ctx.fillStyle = "#fff"; ctx.globalAlpha = 0.5 + 0.5 * Math.sin(t / 250);
+		ctx.fillRect(Math.min(x1, width) - 2, y, 2, h);
+	}
+	if (selected.span === span.id) { ctx.globalAlpha = 1; ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x0 - 1, y - 1, x1 - x0 + 2, h + 2); }
+	ctx.globalAlpha = 1;
+	if (x1 - x0 > 40 && h >= 9) {
+		ctx.save(); ctx.beginPath(); ctx.rect(x0, y, x1 - x0, h); ctx.clip();
+		ctx.fillStyle = "#0b0d11"; ctx.font = "9px ui-sans-serif, system-ui"; ctx.textBaseline = "middle";
+		ctx.fillText(span.label, Math.max(x0, 0) + 3, y + h / 2 + 0.5); ctx.restore();
+	}
+	if (!ghost) hits.push({ x0: x0 - 1, x1: x1 + 1, y0: y - 1, y1: y + h + 1, span });
+}
+
+function hitAt(x, y) {
+	let found = null;
+	for (const hit of hits) {
+		if (x < hit.x0 || x > hit.x1 || y < hit.y0 || y > hit.y1) continue;
+		if (!found || (found.weak && !hit.weak) || (!hit.weak && hit.x1 - hit.x0 < found.x1 - found.x0)) found = hit;
+	}
+	return found;
+}
+
+// Pointer: hover tips, click to select, drag to pan.
+let drag = null;
+canvas.addEventListener("mousedown", (event) => { drag = { x: event.clientX, t0: view.t0, t1: view.t1, moved: false }; });
+window.addEventListener("mouseup", (event) => {
+	if (!drag) return;
+	const wasDrag = drag.moved; drag = null; canvas.classList.remove("dragging");
+	if (wasDrag || event.target !== canvas) return;
+	const rect = canvas.getBoundingClientRect();
+	const x = event.clientX - rect.left, y = event.clientY - rect.top;
+	const hit = hitAt(x, y);
+	if (hit?.span) return select(hit.span.agent, hit.span.id);
+	if (hit?.mark) { select(hit.mark.agent, null); return jumpTo(hit.mark.entry); }
+	if (hit?.link) { select(hit.link.to, null); if (hit.link.entry) jumpTo(hit.link.entry); return; }
+	const index = Math.floor((y + $("tree").scrollTop) / ROW);
+	if (rows[index]) select(rows[index].agent.id, null);
+});
+window.addEventListener("mousemove", (event) => {
+	const rect = canvas.getBoundingClientRect();
+	if (drag) {
+		const dx = event.clientX - drag.x;
+		if (Math.abs(dx) > 3) { drag.moved = true; follow = false; syncFollow(); canvas.classList.add("dragging"); }
+		const shift = (dx / rect.width) * (drag.t1 - drag.t0);
+		view.t0 = drag.t0 - shift; view.t1 = drag.t1 - shift; draw();
+		return;
+	}
+	const x = event.clientX - rect.left, y = event.clientY - rect.top;
+	const tip = $("tip");
+	if (x < 0 || y < 0 || x > rect.width || y > rect.height) { tip.style.display = "none"; return; }
+	const hit = hitAt(x, y);
+	if (!hit) { tip.style.display = "none"; return; }
+	tip.replaceChildren(...tipFor(hit));
+	tip.style.display = "block";
+	tip.style.left = `${Math.min(event.clientX + 14, window.innerWidth - 430)}px`;
+	tip.style.top = `${event.clientY + 14}px`;
+});
+canvas.addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
+function tipFor(hit) {
+	if (hit.span) {
+		const s = hit.span;
+		const end = s.end ?? now();
+		return [el("b", {}, s.label), el("div", {}, `${s.kind} · ${s.status} · ${fmtDur(end - s.start)}${s.end === undefined ? " so far" : ""}`),
+			s.answered ? el("div", {}, `model ${fmtDur(s.answered - s.start)}, then tools ${fmtDur(end - s.answered)}`) : null,
+			s.cost ? el("div", {}, `${fmtCost(s.cost)} · ${fmtTokens(s.tokens?.output)} out`) : null,
+			s.args ? el("pre", {}, s.args.slice(0, 300)) : null,
+			s.error ? el("div", { style: "color:var(--fail)" }, s.error) : null];
+	}
+	if (hit.mark) return [el("b", {}, hit.mark.type === "user" ? "input" : "compaction"), el("div", {}, fmtTime(hit.mark.time)), el("div", {}, hit.mark.label)];
+	const l = hit.link;
+	return [el("b", {}, `${l.kind}: ${agentsById.get(l.from)?.label ?? l.from} → ${agentsById.get(l.to)?.label ?? l.to}`), el("div", {}, `${fmtTime(l.time)}${l.label ? ` · ${l.label}` : ""}`)];
+}
+
+function zoom(factor, at) {
+	const width = canvas.getBoundingClientRect().width;
+	const pivot = at === undefined ? (follow ? view.t1 : (view.t0 + view.t1) / 2) : tOf(at, width);
+	const span = Math.max(50, Math.min((view.t1 - view.t0) * factor, 1000 * 86400 * 30));
+	const ratio = (pivot - view.t0) / (view.t1 - view.t0);
+	view.t0 = pivot - ratio * span; view.t1 = view.t0 + span; draw();
+}
+function pan(dx) {
+	const width = canvas.getBoundingClientRect().width;
+	const shift = (dx / width) * (view.t1 - view.t0);
+	view.t0 += shift; view.t1 += shift; follow = false; syncFollow(); draw();
+}
+for (const target of [canvas, axis]) {
+	target.addEventListener("wheel", (event) => {
+		event.preventDefault();
+		const rect = target.getBoundingClientRect();
+		if (event.ctrlKey || event.metaKey || target === axis) zoom(Math.exp(event.deltaY * 0.002), event.clientX - rect.left);
+		else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) pan(event.shiftKey ? event.deltaY : event.deltaX);
+		else $("tree").scrollTop += event.deltaY;
+	}, { passive: false });
+}
+$("zoomIn").onclick = () => zoom(0.6);
+$("zoomOut").onclick = () => zoom(1 / 0.6);
+$("fit").onclick = () => { fit(); follow = false; syncFollow(); draw(); };
+$("follow").onclick = () => { follow = !follow; syncFollow(); draw(); };
+function syncFollow() { $("follow").classList.toggle("on", follow); }
+syncFollow();
+palette();
+renderLegend();
+window.addEventListener("resize", () => draw());
+// The now line and running spans move without new data.
+setInterval(() => { if (data?.session.held && (data.status === "working" || follow)) draw(); }, 250);
+
+// ─── Detail ──────────────────────────────────────────────────────────────────
+const transcript = { agent: null, last: 0, entries: [] };
+function select(agentId, spanId) {
+	const changed = selected.agent !== agentId;
+	selected = { agent: agentId, span: spanId };
+	if (spanId !== null) tab = "span";
+	else if (changed || tab === "span") tab = agentsById.get(agentId)?.kind === "agy" ? "board" : "transcript";
+	renderTree(); draw(); renderDetail(true);
+}
+function refreshDetail() {
+	if (selected.agent) renderDetail(false);
+}
+// Span colours, and arrow kinds that toggle (a busy swarm's posts can hide everything else).
+function renderLegend() {
+	const spansPart = [["model request", "model"], ["tool", "tool"], ["agent tools", "agent"], ["watcher", "watch"], ["antigravity", "agy"], ["compaction", "compact"]]
+		.map(([label, color]) => el("span", { class: "chip", style: `--c:var(--${color})` }, label));
+	const linksPart = [["spawn", "spawn"], ["return", "answer"], ["report", "report"], ["message", "message"], ["post", "swarm post"], ["fork", "fork"]]
+		.map(([kind, label]) => el("span", { class: `chip toggle${hiddenLinks.has(kind) ? " off" : ""}`, style: `--c:${colors[LINK_COLOR[kind]] || "#888"}`, title: "Show or hide these arrows",
+			onclick: () => { if (hiddenLinks.has(kind)) hiddenLinks.delete(kind); else hiddenLinks.add(kind); renderLegend(); draw(); } }, label));
+	$("legendBar").replaceChildren(el("span", {}, "spans:"), ...spansPart, el("span", { style: "margin-left:10px" }, "arrows:"), ...linksPart,
+		el("span", { style: "margin-left:auto;color:var(--faint)" }, "▾ input  ▾ compaction (yellow) · wheel scrolls · Ctrl/⌘+wheel zooms · drag pans"));
+}
+
+function facts(agent) {
+	return [kindLabel(agent), agent.status + (agent.activity ? `: ${agent.activity}` : ""), agent.model && `${agent.model}${agent.thinking ? `:${agent.thinking}` : ""}`,
+		agent.profile && `profile ${agent.profile}`, agent.cost ? `${fmtCost(agent.cost)} · ${fmtTokens(agent.tokens)} tokens` : null,
+		agent.worktree && `branch ${agent.worktree}`, agent.sandbox && `sandbox ${agent.sandbox}`, agent.conversationId && `#${agent.conversationId}`,
+		agent.parent && `from ${agentsById.get(agent.parent)?.label ?? agent.parent}`].filter(Boolean);
+}
+function renderDetail(reset) {
+	const agent = agentsById.get(selected.agent);
+	if (!agent) return;
+	const head = $("detailHead");
+	head.replaceChildren(el("h2", {}, agent.label), el("div", { class: "facts" }, ...facts(agent).map((fact) => el("span", {}, fact))));
+	const tabs = [["transcript", "Transcript"], selected.span !== null ? ["span", "Span"] : null, data.posts.length ? ["board", "Board"] : null].filter(Boolean);
+	if (agent.kind === "agy" && tab === "transcript") tab = "board";
+	$("tabs").replaceChildren(...tabs.map(([id, label]) => el("button", { class: tab === id ? "on" : "", onclick: () => { tab = id; renderDetail(true); } }, label)));
+	if (tab === "span") return reset ? renderSpan() : updateSpan();
+	if (tab === "board") return renderBoard(agent, reset);
+	renderTranscript(agent, reset);
+}
+
+// Transcript: loaded once per agent, then only entries newer than the last one shown.
+let pending = null;
+async function renderTranscript(agent, reset) {
+	const body = $("body");
+	if (agent.kind === "agy") { body.replaceChildren(el("div", { class: "empty" }, "Antigravity members have no conversation; see the Board tab.")); return; }
+	if (reset || transcript.agent !== agent.id) {
+		transcript.agent = agent.id; transcript.last = 0;
+		body.replaceChildren(el("div", { class: "empty", id: "loading" }, "Loading…"));
+	}
+	if (agent.lastEntry <= transcript.last && !reset) return updateStreaming(agent);
+	const after = transcript.last;
+	const key = `${agent.id}:${after}`;
+	if (pending === key) return;
+	pending = key;
+	fetch(api("/api/entries", { conv: agent.conversationId, after })).then((r) => r.json()).then((entries) => {
+		if (pending !== key || transcript.agent !== agent.id || transcript.last !== after) return;
+		const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+		$("loading")?.remove();
+		if (after === 0 && entries.length === 0) body.append(el("div", { class: "empty" }, "No entries yet."));
+		body.querySelector("#streaming")?.remove();
+		for (const entry of entries) body.append(renderEntry(entry));
+		if (entries.length) transcript.last = entries.at(-1).id;
+		updateStreaming(agentsById.get(agent.id) ?? agent);
+		if (after === 0 || atBottom) body.scrollTop = body.scrollHeight;
+	}).catch((error) => body.append(el("div", { class: "empty" }, `Could not load: ${error}`))).finally(() => { if (pending === key) pending = null; });
+}
+function updateStreaming(agent) {
+	const body = $("body");
+	const old = body.querySelector("#streaming");
+	if (!agent.streaming && !(agent.status === "working" && agent.activity)) { old?.remove(); return; }
+	const node = el("div", { class: "entry", id: "streaming" }, el("div", { class: "eh" }, el("b", {}, agent.streaming ? "streaming…" : "working"), el("span", {}, agent.activity ?? "")),
+		agent.streaming ? el("div", { class: "eb" }, el("pre", {}, agent.streaming)) : null);
+	if (old) old.replaceWith(node); else body.append(node);
+}
+function header(entry, title, ...extra) {
+	const label = data.labels?.[String(entry.id)];
+	return el("div", { class: "eh" }, el("b", {}, title), ...extra, label ? el("span", { class: "badge label" }, `🏷 ${label}`) : null,
+		el("span", { class: "t", title: entry.guessed ? "time carried from the previous entry" : "" }, `${entry.time ? fmtTime(entry.time) : ""}${entry.guessed ? "~" : ""} · ${entry.id}`));
+}
+function showAll(entry, node) {
+	if (!entry.truncated) return null;
+	return el("button", { class: "more", onclick: async (event) => {
+		event.target.textContent = "Loading…";
+		const full = await fetch(api("/api/entry", { id: entry.id })).then((r) => r.json());
+		node.replaceWith(renderEntry({ ...full, time: entry.time, guessed: entry.guessed }, true));
+	} }, "Show all");
+}
+function renderEntry(entry, open) {
+	const node = el("div", { class: `entry ${entry.type}${entry.isError ? " err" : ""}`, id: `e-${entry.id}` });
+	const body = el("div", { class: "eb" });
+	switch (entry.type) {
+		case "user":
+			node.append(header(entry, "user")); body.append(el("pre", {}, entry.text ?? "")); break;
+		case "assistant": {
+			const usage = entry.usage;
+			node.append(header(entry, "assistant", el("span", { class: "mono" }, entry.model ?? ""), usage ? el("span", {}, `${fmtCost(usage.cost)} · ${fmtTokens(usage.input + usage.cacheRead + usage.cacheWrite)} in / ${fmtTokens(usage.output)} out`) : null,
+				entry.stop && entry.stop !== "stop" && entry.stop !== "toolUse" ? el("span", { class: "badge" }, entry.stop) : null));
+			if (entry.thinking) body.append(el("details", { class: "think", open: open && entry.thinking.length < 2000 }, el("summary", {}, "thinking"), el("pre", {}, entry.thinking)));
+			if (entry.text) body.append(el("pre", {}, entry.text));
+			if (entry.error) body.append(el("pre", { style: "color:var(--fail)" }, entry.error));
+			for (const call of entry.calls ?? []) {
+				body.append(el("details", { class: "call", open: true }, el("summary", {}, el("b", {}, `→ ${call.name}`), el("span", { class: "mono", style: "color:var(--faint)" }, ` ${call.id}`)), el("pre", {}, call.args)));
+			}
+			break;
+		}
+		case "toolResult": {
+			node.append(header(entry, `← ${entry.tool ?? "tool"}${entry.isError ? " (error)" : ""}`, entry.durationMs !== undefined ? el("span", {}, fmtDur(entry.durationMs)) : null));
+			const text = entry.text ?? "";
+			const long = text.length > 600 || text.split("\n").length > 12;
+			body.append(long && !open ? el("details", {}, el("summary", {}, `${text.split("\n").length} lines, ${text.length} chars`), el("pre", {}, text)) : el("pre", {}, text));
+			break;
+		}
+		case "report": case "message":
+			node.append(header(entry, `${entry.type} from ${entry.from ?? "?"}`)); body.append(el("pre", {}, entry.text ?? "")); break;
+		case "compaction":
+			node.append(header(entry, "compaction summary")); body.append(el("details", { open }, el("summary", {}, "summary of earlier context"), el("pre", {}, entry.text ?? ""))); break;
+		case "system":
+			node.append(header(entry, "system prompt")); body.append(el("details", { open }, el("summary", {}, "sections"), el("pre", {}, entry.text ?? ""))); break;
+		default:
+			node.append(header(entry, entry.kind)); if (entry.text) body.append(el("details", { open }, el("summary", {}, "data"), el("pre", {}, entry.text)));
+	}
+	const more = showAll(entry, node);
+	if (more) body.append(more);
+	node.append(body);
+	return node;
+}
+function jumpTo(entryId) {
+	tab = "transcript";
+	renderDetail(false);
+	const tryJump = (attempts) => {
+		const node = document.getElementById(`e-${entryId}`);
+		if (node) { node.scrollIntoView({ block: "center" }); node.classList.add("flash"); setTimeout(() => node.classList.remove("flash"), 1500); return; }
+		if (attempts > 0) setTimeout(() => tryJump(attempts - 1), 150);
+	};
+	tryJump(20);
+}
+
+// Span: its task's facts, and the entries that called it and hold its result, in full.
+function spanFacts(span) {
+	const end = span.end ?? now();
+	const rowsOut = [["task", `#${span.id} ${span.taskKind}`], ["kind", span.kind], ["status", span.status], ["started", fmtTime(span.start)],
+		["ended", span.end ? fmtTime(span.end) : "—"], ["duration", `${fmtDur(end - span.start)}${span.end === undefined ? " so far" : ""}`]];
+	if (span.answered) rowsOut.push(["model", fmtDur(span.answered - span.start)]);
+	if (span.answered && end - span.answered > 0) rowsOut.push(["tools after", fmtDur(end - span.answered)]);
+	if (span.cost !== undefined) rowsOut.push(["cost", fmtCost(span.cost) || "$0"]);
+	if (span.tokens) rowsOut.push(["tokens", `${fmtTokens(span.tokens.input)} in · ${fmtTokens(span.tokens.cacheRead)} cache read · ${fmtTokens(span.tokens.cacheWrite)} cache write · ${fmtTokens(span.tokens.output)} out`]);
+	if (span.parent) rowsOut.push(["parent task", `#${span.parent}${spans.get(span.parent) ? ` ${spans.get(span.parent).label}` : ""}`]);
+	if (span.child) rowsOut.push(["agent", agentsById.get(span.child)?.label ?? span.child]);
+	if (span.background) rowsOut.push(["background", "yes"]);
+	if (span.error) rowsOut.push(["error", span.error]);
+	return el("div", { class: "kv" }, ...rowsOut.flatMap(([key, value]) => [el("div", {}, key), el("div", {}, value)]));
+}
+async function renderSpan() {
+	const span = spans.get(selected.span);
+	const body = $("body");
+	if (!span) { body.replaceChildren(el("div", { class: "empty" }, "That span is gone.")); return; }
+	const sub = [...spans.values()].filter((other) => other.parent === span.id).sort((a, b) => a.start - b.start);
+	body.replaceChildren(...[el("div", { id: "spanFacts" }, spanFacts(span)),
+		span.child ? el("button", { onclick: () => select(span.child, null) }, `Open ${agentsById.get(span.child)?.label ?? span.child}`) : null,
+		span.output ? el("div", { class: "entry", id: "spanOutput" }, el("div", { class: "eh" }, el("b", {}, "output so far")), el("div", { class: "eb" }, el("pre", {}, span.output))) : null,
+		sub.length ? el("div", {}, el("div", { class: "kv" }, el("div", {}, "calls"), el("div", {}, ...sub.map((other) => el("div", {}, el("a", { href: "#", onclick: (event) => { event.preventDefault(); select(other.agent, other.id); } }, `${other.label}`), ` · ${other.status} · ${fmtDur((other.end ?? now()) - other.start)}`))))) : null,
+		el("div", { id: "spanEntries" })].filter(Boolean));
+	const holder = $("spanEntries");
+	for (const id of [span.entry, span.result].filter(Boolean)) {
+		const entry = await fetch(api("/api/entry", { id })).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+		if (!entry || selected.span !== span.id) return;
+		const node = renderEntry(entry, true);
+		if (span.kind === "tool" || span.kind === "agent") {
+			// Only this call of a round of several.
+			const call = span.args === undefined ? null : entry.calls?.find((candidate) => candidate.name === span.label && candidate.args.startsWith(span.args.replace(/…$/u, "").slice(0, 200)));
+			if (call && entry.calls.length > 1) node.querySelectorAll("details.call").forEach((d) => { if (!d.textContent.includes(call.id)) d.open = false; });
+		}
+		node.append(el("div", { class: "eb" }, el("a", { href: "#", onclick: (event) => { event.preventDefault(); select(span.agent, null); jumpTo(id); } }, "show in transcript")));
+		holder.append(node);
+	}
+}
+function updateSpan() {
+	const span = spans.get(selected.span);
+	if (!span) return;
+	$("spanFacts")?.replaceChildren(spanFacts(span));
+	const out = $("spanOutput");
+	if (out && span.output) out.querySelector("pre").textContent = span.output;
+}
+
+// Board: the swarm's posts, those of an Antigravity member or mentioning it when one is selected.
+function renderBoard(agent, reset) {
+	const body = $("body");
+	const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+	const name = agent.kind === "agy" || agent.kind === "member" ? agent.label : agent.coordinator ? "coordinator" : null;
+	const posts = name === null ? data.posts : data.posts.filter((post) => post.from === name || post.to.includes(name));
+	const scope = name === null ? "all posts" : `posts by or to ${name}`;
+	body.replaceChildren(el("div", { class: "legend" }, `${scope}: ${posts.length}`),
+		...posts.map((post) => el("div", { class: "post" }, el("div", { class: "ph" }, el("b", {}, `#${post.seq} ${post.from}`), post.to.length ? ` → ${post.to.join(", ")}` : "", ` · ${fmtTime(post.time)}`), el("pre", {}, post.text + (post.truncated ? "" : "")))));
+	if (reset || atBottom) body.scrollTop = body.scrollHeight;
+}
+
+// Resizable detail pane.
+$("resizer").addEventListener("mousedown", (event) => {
+	event.preventDefault();
+	const move = (e) => { document.documentElement.style.setProperty("--detail", `${Math.max(280, Math.min(window.innerWidth - 500, window.innerWidth - e.clientX))}px`); draw(); };
+	const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
+	window.addEventListener("mousemove", move); window.addEventListener("mouseup", up);
+});
+
+connect();
+</script>
+</body>
+</html>

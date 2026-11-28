@@ -55,6 +55,10 @@ let
     "sandbox"
     "sandbox-env"
     "sandbox-tools"
+    "trace"
+    "trace-entries"
+    "trace-server"
+    "trace-cli"
   ];
 in
 stdenvNoCC.mkDerivation {
@@ -69,7 +73,8 @@ stdenvNoCC.mkDerivation {
 
     lib="$out/lib/pi-durable"
     mkdir -p "$lib" "$out/bin"
-    cp ./*.ts package.json "$lib/"
+    # The trace viewer's page ships beside the modules that serve it.
+    cp ./*.ts ./*.html package.json "$lib/"
     # /status reads subscription limits through the statusline's fetcher and its shared cache.
     cp ${../pi/extensions/statusline/limits.ts} "$lib/limits.ts"
     rm -f "$lib"/*.d.ts

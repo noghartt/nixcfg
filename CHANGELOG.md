@@ -12,6 +12,14 @@ whenever it feels like a checkpoint.
 
 - **home/noghartt/pi-durable**: Ctrl+G (pi's `app.editor.external`) opens the prompt in the
   external editor (`externalEditor` setting, else `$VISUAL`/`$EDITOR`) and puts the saved text back.
+- **home/noghartt/pi-durable**: a web trace viewer. `/trace` (from a session) and `pi-durable trace
+  [session]` (any session, read-only, also one another process holds or nobody has open) serve a page on
+  127.0.0.1 with a random token: a tree of agents (main, branches, subagents, swarm coordinator and
+  members, Antigravity members) with status, model and cost; a zoomable timeline of model requests, tool
+  calls, watchers and swarm runs per agent with a live "now" line and arrows for spawns, answers,
+  reports, messages and swarm posts; and a detail pane with each agent's transcript (thinking, tool calls
+  with arguments, results, full text on demand) and each span's facts. Live over Server-Sent Events,
+  sending only changed spans (`docs/pi-durable.md` Trace).
 - **home/noghartt/pi-durable**: sbx sandboxes. A sandbox `ExecutionEnv` on the sbx library (one
   round trip per operation, binary-safe, remote cancellation and timeouts, spill files on the VM;
   passes Durable's env conformance suite) runs read/write/edit/bash in a VM. `isolation:

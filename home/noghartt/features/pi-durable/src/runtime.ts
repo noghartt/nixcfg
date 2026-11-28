@@ -82,6 +82,7 @@ import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
+import { liveBackend, startTraceServer, type TraceServer } from "./trace-server.ts";
 import { createWatchExtension } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -247,6 +248,8 @@ export interface DurableController {
 	sandbox(argument: string): Promise<void>;
 	/** sbx kinds, for completion. */
 	sandboxKinds(): readonly string[];
+	/** The URL of this session's trace viewer (/trace), started on first use. */
+	trace(): Promise<string>;
 }
 
 export type LoginTarget =
@@ -501,6 +504,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// Set once the task graph is watched; activity reads it. Close stops the refreshes.
 		let taskWatch: TaskGraphWatch | undefined;
 		let closing: Promise<void> | undefined;
+		/** The /trace server, started by the first /trace and stopped with the session. */
+		let traceServer: Promise<TraceServer> | undefined;
 		const watchConversation = (watch: ConversationWatch): void =>
 			follow<ConversationView>(watch, (value) => {
 				if (watch !== conversation) return;
@@ -1041,6 +1046,16 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					);
 				}).then(() => {}),
 			sandboxKinds: () => sandboxes.kinds(),
+			trace: async () => {
+				if (closing !== undefined) throw new Error("The session is closing");
+				traceServer ??= startTraceServer({ directory: location.directory, backend: liveBackend(opened) });
+				try {
+					return (await traceServer).url;
+				} catch (error) {
+					traceServer = undefined;
+					throw error;
+				}
+			},
 		};
 
 		const savedModel = agentOf(state.conversation).model;
@@ -1098,6 +1113,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			close() {
 				closing ??= (async () => {
 					stopInbox();
+					// The page loses its source with the Harness; a /trace in the next session starts a new one.
+					await traceServer?.then((server) => server.close()).catch(() => {});
 					if (activityPoll !== undefined) clearTimeout(activityPoll);
 					await conversation.stop();
 					await graphWatch.stop();

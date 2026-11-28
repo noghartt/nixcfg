@@ -84,6 +84,7 @@ import {
 } from "./runtime.ts";
 import { listAllSessions, listSessions, type SessionTarget, writeMeta } from "./sessions.ts";
 import { MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
+import { openBrowser } from "./trace-server.ts";
 
 const THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
@@ -1297,6 +1298,7 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 			argumentHint: "<question>",
 		},
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
+		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
 		{
 			name: "accounts",
 			description: "Logins by provider; add or remove Claude fallback accounts, sign in to a provider",
@@ -1400,6 +1402,13 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 				return showBtw(args);
 			case "status":
 				return showStatus();
+			case "trace":
+				return void controller
+					.trace()
+					.then((url) =>
+						controller.notify("info", `${openBrowser(url) ? "Trace opened in the browser" : "Trace"}: ${url} (live until the session closes)`),
+					)
+					.catch((error: unknown) => controller.notify("error", `Trace failed: ${error instanceof Error ? error.message : String(error)}`));
 			case "accounts":
 				return accountsCommand(args);
 			case "swarm":
