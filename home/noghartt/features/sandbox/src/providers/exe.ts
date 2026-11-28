@@ -159,9 +159,10 @@ export function exeProvider(options: ExeProviderOptions): SandboxProvider {
     }
     get info(): SandboxInfo {
       const local = usage.get(this.#vm.name);
-      // The stamp is a day; read it as that day's end so the reaper never acts early.
+      // The stamp is a day; read it as that day's end so the reaper never acts early,
+      // unless this machine's precise time already falls on or after that day.
       const remote = this.#meta.u ? new Date(`${this.#meta.u}T23:59:59.999Z`) : undefined;
-      const lastUsed = local && remote ? (local > remote ? local : remote) : (local ?? remote);
+      const lastUsed = local && (!this.#meta.u || local.toISOString().slice(0, 10) >= this.#meta.u) ? local : remote;
       return {
         created: this.#vm.createdAt ? new Date(this.#vm.createdAt) : undefined,
         lastUsed,

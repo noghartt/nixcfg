@@ -168,7 +168,7 @@ test("the sweep removes half-made VMs once they are old enough", async () => {
   await client.cleanup();
 });
 
-test("use is stamped on exe.dev once a day and read as the day's end", async () => {
+test("use is stamped on exe.dev once a day and read as the day's end elsewhere", async () => {
   let clock = new Date("2025-06-01T10:00:00Z");
   const { client, provider } = await setup(() => clock);
   const box = await provider.create({ kind: dev, name: "worker" });
@@ -183,6 +183,8 @@ test("use is stamped on exe.dev once a day and read as the day's end", async () 
   await box.touch();
   await box.touch();
   assert.equal(comments(), 1);
+  // This machine knows the precise time, so it never reports use in the future.
+  assert.equal((await provider.get("worker"))!.info.lastUsed?.toISOString(), "2025-06-03T10:00:00.000Z");
   const elsewhere = exeProvider({ client: async () => client, usage: memoryUsage() });
   assert.equal((await elsewhere.get("worker"))!.info.lastUsed?.toISOString(), "2025-06-03T23:59:59.999Z");
   await client.cleanup();
