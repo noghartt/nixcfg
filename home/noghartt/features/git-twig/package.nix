@@ -43,6 +43,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
       "adopt::inspection_and_preparation_preserve_existing_dirty_staged_worktrees"
       "adopt_compact::offline_compaction_preserves_target_metadata_and_dirty_staged_bytes"
       "staging_cleanup::inherited_acl_entries_match_git"
+      # unlinkat's AT_NODELETEBUSY is macOS 26+; older builder kernels return
+      # EINVAL, not EBUSY. At runtime compaction's probe refuses cleanly there.
+      "compact::tests::closed_probe_files_are_retired_once_a_brief_opener_closes"
+      "adopt_compact::an_open_original_is_not_retired_and_recovery_keeps_its_late_writes"
     ]
     # The Linux sandbox's seccomp filter refuses setgid mode bits (EPERM), and
     # it has no /bin/cat, which this test runs by absolute path.

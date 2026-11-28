@@ -229,6 +229,9 @@ whenever it feels like a checkpoint.
   `sbx1;key=value` list instead of JSON. GitHub and kind integrations attach to `tag:sbx`, so every
   sandbox (`job` included) reaches attached repositories; the kinds' `tags` option and the `sbx-gh`
   tag are gone, and new tokens no longer ask for `tag`. The fake exe.dev client enforces both rules.
+- **home/noghartt/git-twig**: builds on macOS 15 (mithril): the two upstream tests that expect
+  `unlinkat`'s `AT_NODELETEBUSY` (macOS 26+) to work get `EINVAL` there and are skipped;
+  compaction already refuses at its capability probe on such kernels.
 - **home/noghartt/git-twig**: builds on x86_64-linux (mellon): two upstream tests that need what the
   Linux build sandbox forbids (setgid directory bits, `/bin/cat`) are skipped there, which unblocks
   pi-durable on mellon.

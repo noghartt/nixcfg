@@ -10,7 +10,9 @@ why it fell back (`stock Git: ...`). One fallback to avoid: twig uses stock Git 
 destination's parent directory does not exist, so every caller below creates it first.
 
 It is built from source at a release tag (`package.nix`). Five upstream tests are skipped
-because they call macOS-only tools that the sandbox's coreutils replace; two more are skipped on
+because they call macOS-only tools that the sandbox's coreutils replace, and two because they
+expect `unlinkat`'s `AT_NODELETEBUSY` (macOS 26+), which macOS 15 builders reject with
+`EINVAL`; there compaction refuses at its capability probe. Two more are skipped on
 Linux, where the build sandbox refuses setgid bits and has no `/bin/cat`. The bundled skill
 (`git twig skill`) is linked into Claude Code, Codex and Pi's agent dir, which pi-durable shares.
 
