@@ -101,16 +101,14 @@ export const ALWAYS_OFFERED: ReadonlySet<string> = new Set([
 const MCP_INFRASTRUCTURE: ReadonlySet<string> = new Set(["mcp", "codemode", "tool-search"]);
 
 /**
- * Tools only other tools call, by the tools that own them: a nested call of one passes only under its owner, so a code
- * mode script cannot reach a subagent's agy run (which may write without asking). Code mode's internal tools
- * (`pi.codemode.*`, a script's `models.classify()`) are its own.
+ * Tools only other tools call, by the tools that own them: a nested call of one passes only under its owner. Code
+ * mode's internal tools (`pi.codemode.*`, a script's `models.classify()`) are its own.
  */
-const TOOLS_ONLY_OWNERS: ReadonlyMap<string, readonly string[]> = new Map([["antigravity-subagent", ["subagent"]]]);
 const CODEMODE_INTERNAL = "pi.codemode.";
 
 /** The tools that may call a tools-only tool; undefined for one nobody claims, which follows the `tools` rule. */
 export function toolsOnlyOwners(name: string): readonly string[] | undefined {
-	return name.startsWith(CODEMODE_INTERNAL) ? ["codemode"] : TOOLS_ONLY_OWNERS.get(name);
+	return name.startsWith(CODEMODE_INTERNAL) ? ["codemode"] : undefined;
 }
 
 /** An MCP tool as `src/mcp.ts` registered it, by its Durable tool name. */
@@ -193,7 +191,7 @@ export function allowsToolName(profile: ResolvedProfile, name: string): boolean 
 /**
  * Whether a registered tool is offered under a profile. MCP tools follow `mcp`, never `tools`; code mode and tool search
  * need some MCP server and the `tools` rule, the resource tools only a server; tools only other tools call that a tool
- * owns (a subagent's agy run, code mode's internals) are not filtered, since their owner is what the profile decides
+ * owns (code mode's internals) are not filtered, since their owner is what the profile decides
  * on, and the hook refuses them under any other caller (`src/capabilities.ts`).
  */
 export function allowsTool(

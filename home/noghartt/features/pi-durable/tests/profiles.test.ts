@@ -173,7 +173,7 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 	assert.ok(!allowsTool(underMain, tool("bash"), "coding"));
 	assert.deepEqual(intersect(parent, parent).layers.length, 1, "repeated layers are kept once");
 
-	// MCP tools follow mcp, never tools; tools only other tools call pass; code mode follows MCP.
+	// MCP tools follow mcp, never tools; code mode follows MCP.
 	MCP_TOOLS.set("mcp__linear__list_issues", { server: "linear", tool: "list_issues", readOnly: true });
 	MCP_TOOLS.set("mcp__linear__create_issue", { server: "linear", tool: "create_issue", readOnly: false });
 	MCP_TOOLS.set("mcp__github__get_pr", { server: "github", tool: "get_pr", readOnly: true });
@@ -184,7 +184,6 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 		{ extension: { name: "mcp:linear" }, tool: tool("mcp__linear__create_issue") },
 		{ extension: { name: "mcp:github" }, tool: tool("mcp__github__get_pr") },
 		{ extension: { name: "codemode" }, tool: tool("codemode") },
-		{ extension: { name: "antigravity" }, tool: { name: "antigravity-subagent", callers: ["tools"] } },
 		{ extension: { name: "messaging" }, tool: tool("conversations") },
 	];
 	assert.deepEqual(deniedTools(UNRESTRICTED, installed), []);
@@ -538,7 +537,7 @@ test("MCP: a server must survive every layer; code mode and tool search follow t
 	assert.equal(allowsTool(withCode, tool("codemode"), "codemode"), true);
 	assert.equal(allowsTool(both, tool("codemode"), "codemode"), false, "no server survives");
 	// Tools-only tools: kept when a tool owns them (the hook checks the caller); an unclaimed one follows the tools rule.
-	assert.equal(allowsTool(readOnly, tool("antigravity-subagent", ["tools"]), "antigravity"), true);
+	assert.equal(allowsTool(withCode, tool("pi.codemode.classify", ["tools"]), "codemode"), true);
 	assert.equal(allowsTool(readOnly, tool("someone-elses", ["tools"]), "other"), false);
 });
 
@@ -585,8 +584,7 @@ test("the hook: a tools-only tool runs only under its owner, and nested calls fo
 				}),
 			),
 		});
-	registry.install(tools("antigravity", [{ name: "antigravity-subagent", callers: ["tools"] }]));
-	registry.install(tools("codemode", [{ name: "codemode", callers: ["model"] }]));
+	registry.install(tools("codemode", [{ name: "codemode", callers: ["model"] }, { name: "pi.codemode.classify", callers: ["tools"] }]));
 	registry.install(tools("orchestration", [{ name: "subagent" }]));
 	const beforeTool = beforeToolOf(registry);
 	// A codemode call (task 10) and, nested in a parallel call, a subagent call (task 11).
@@ -594,13 +592,12 @@ test("the hook: a tools-only tool runs only under its owner, and nested calls fo
 		tools: [{ callId: "a", name: "codemode", status: "running", taskId: 10 }],
 		nestedTools: [{ callId: "b/t0", name: "subagent", status: "running", taskId: 11, parentTaskId: 12, parentCallId: "b", arguments: {} }],
 	};
-	// Unrestricted, still: from a script it would write without the approval `antigravity` asks for.
-	const fromScript = await beforeTool({ name: "antigravity-subagent", parent: 10 }, { live });
-	assert.match(fromScript?.block ?? "", /antigravity-subagent is called only by subagent, not by codemode/u);
-	assert.equal(await beforeTool({ name: "antigravity-subagent", parent: 11 }, { live }), undefined, "the subagent tool's own call");
-	assert.ok((await beforeTool({ name: "antigravity-subagent", parent: 99 }, { live }))?.block, "an unknown caller is refused");
+	// Unrestricted, still: only its owner may call it.
+	const fromSubagent = await beforeTool({ name: "pi.codemode.classify", parent: 11 }, { live });
+	assert.match(fromSubagent?.block ?? "", /pi\.codemode\.classify is called only by codemode, not by subagent/u);
+	assert.equal(await beforeTool({ name: "pi.codemode.classify", parent: 10 }, { live }), undefined, "code mode's own call");
+	assert.ok((await beforeTool({ name: "pi.codemode.classify", parent: 99 }, { live }))?.block, "an unknown caller is refused");
 	const reader = { current: { name: "reader", layers: [parseCapabilities({ tools: ["read", "codemode"], mcp: "*" })] } };
-	assert.ok((await beforeTool({ name: "antigravity-subagent", parent: 10 }, { live, profile: reader }))?.block);
 	// A script's nested calls follow the tools rule like the model's own.
 	assert.match((await beforeTool({ name: "write", parent: 10 }, { live, profile: reader }))?.block ?? "", /not in this conversation's profile \(reader\)/u);
 	assert.equal(await beforeTool({ name: "read", parent: 10 }, { live, profile: reader }), undefined);

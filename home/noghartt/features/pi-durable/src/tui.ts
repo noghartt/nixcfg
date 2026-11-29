@@ -1499,7 +1499,7 @@ export async function runDurableTui(
 	});
 	view.setCommands(commands(), references);
 
-	// Tools that must ask the user (antigravity's allowWrites) get a yes/no list in place of the editor.
+	// Tools that must ask the user get a yes/no list in place of the editor.
 	const unhandle = approvals.handle(
 		(request, signal) =>
 			new Promise<boolean>((resolve) => {

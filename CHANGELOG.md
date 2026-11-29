@@ -124,6 +124,10 @@ whenever it feels like a checkpoint.
 
 ### Removed
 
+- **home/noghartt/pi-durable**: the Antigravity (`agy`) integration, as Google bans accounts used through
+  third-party harnesses: the `antigravity` tool, `runner: antigravity` agents (`gemini`, `gemini-worker`, and the
+  tools-only `antigravity-subagent`), and Antigravity swarm members. Agent files that set `runner` other than `pi`
+  now fail to load. Bare `pi`'s `antigravity` extension is untouched.
 - **mellon**: agentbox (systemd-nspawn sandboxes, root daemon, net profiles, `sandbox.internal` DNS
   and tailnet route, opnix sandbox env catalog) and its `checks.x86_64-linux.agentbox` VM test.
 - **home/noghartt**: exebox (exe.dev sandboxes) on Palantir and Mithril, replaced by `sbx`.

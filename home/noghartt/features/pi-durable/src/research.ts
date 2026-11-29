@@ -920,7 +920,7 @@ export function createResearch(defaultCwd: string): Extension {
 			if (exaKey() === undefined && kagiKey() === undefined) {
 				throw new Error(
 					"No search engine key (EXA_API_KEY, KAGI_API_KEY) in the environment. Use lookup (wikipedia, openalex, arxiv, hn, " +
-						"github), or delegate web search to the gemini profile.",
+						"github) and web_fetch.",
 				);
 			}
 			const exa = () =>

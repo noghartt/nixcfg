@@ -9,7 +9,7 @@
 <style>
 :root {
 	--bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --line: #2a303b; --text: #d7dce4; --dim: #8a93a3; --faint: #5b6372;
-	--accent: #6ea8ff; --model: #4c8dff; --tool: #2bb5a0; --agent: #a77bff; --watch: #3fb6d8; --agy: #e7a93b;
+	--accent: #6ea8ff; --model: #4c8dff; --tool: #2bb5a0; --agent: #a77bff; --watch: #3fb6d8;
 	--compact: #d4c34a; --other: #7f8794; --fail: #ff5d6c; --warn: #ffb547; --ok: #4fd18b; --post: #ff7ac6; --msg: #ff9f43;
 	--row: 28px;
 	font: 13px/1.45 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
@@ -288,14 +288,13 @@ function descendants(id) {
 function kindLabel(agent) {
 	if (agent.coordinator) return "coordinator";
 	if (agent.kind === "member") return "swarm member";
-	if (agent.kind === "agy") return "antigravity";
 	if (agent.kind === "subagent") return agent.background ? "background" : "subagent";
 	return agent.kind;
 }
 /** The tree's short form: the full one is in the row's tooltip and the detail pane. */
 function shortKind(agent) {
 	if (agent.coordinator) return "coord";
-	return { main: "", branch: "branch", subagent: agent.background ? "bg" : "sub", member: "", agy: "agy" }[agent.kind] ?? agent.kind;
+	return { main: "", branch: "branch", subagent: agent.background ? "bg" : "sub", member: "" }[agent.kind] ?? agent.kind;
 }
 function renderTree() {
 	rows = walk("", 0, []);
@@ -335,9 +334,9 @@ const canvas = $("timeline"), axis = $("axis");
 const ctx = canvas.getContext("2d"), actx = axis.getContext("2d");
 const colors = {};
 function palette() {
-	for (const name of ["model", "tool", "agent", "watch", "agy", "compact", "other", "fail", "warn", "ok", "post", "msg", "text", "dim", "faint", "line", "accent"]) colors[name] = css(`--${name}`);
+	for (const name of ["model", "tool", "agent", "watch", "compact", "other", "fail", "warn", "ok", "post", "msg", "text", "dim", "faint", "line", "accent"]) colors[name] = css(`--${name}`);
 }
-const KIND_COLOR = { model: "model", tool: "tool", agent: "agent", watcher: "watch", monitor: "watch", agy: "agy", compaction: "compact", other: "other" };
+const KIND_COLOR = { model: "model", tool: "tool", agent: "agent", watcher: "watch", monitor: "watch", compaction: "compact", other: "other" };
 const LINK_COLOR = { spawn: "agent", return: "ok", report: "tool", message: "msg", post: "post", fork: "dim" };
 
 function size(c) {
@@ -596,7 +595,7 @@ function select(agentId, spanId) {
 	const changed = selected.agent !== agentId;
 	selected = { agent: agentId, span: spanId };
 	if (spanId !== null) tab = "span";
-	else if (changed || tab === "span") tab = agentsById.get(agentId)?.kind === "agy" ? "board" : "transcript";
+	else if (changed || tab === "span") tab = "transcript";
 	renderTree(); draw(); renderDetail(true);
 }
 function refreshDetail() {
@@ -604,7 +603,7 @@ function refreshDetail() {
 }
 // Span colours, and arrow kinds that toggle (a busy swarm's posts can hide everything else).
 function renderLegend() {
-	const spansPart = [["model request", "model"], ["tool", "tool"], ["agent tools", "agent"], ["watcher", "watch"], ["antigravity", "agy"], ["compaction", "compact"]]
+	const spansPart = [["model request", "model"], ["tool", "tool"], ["agent tools", "agent"], ["watcher", "watch"], ["compaction", "compact"]]
 		.map(([label, color]) => el("span", { class: "chip", style: `--c:var(--${color})` }, label));
 	const linksPart = [["spawn", "spawn"], ["return", "answer"], ["report", "report"], ["message", "message"], ["post", "swarm post"], ["fork", "fork"]]
 		.map(([kind, label]) => el("span", { class: `chip toggle${hiddenLinks.has(kind) ? " off" : ""}`, style: `--c:${colors[LINK_COLOR[kind]] || "#888"}`, title: "Show or hide these arrows",
@@ -625,7 +624,6 @@ function renderDetail(reset) {
 	const head = $("detailHead");
 	head.replaceChildren(el("h2", {}, agent.label), el("div", { class: "facts" }, ...facts(agent).map((fact) => el("span", {}, fact))));
 	const tabs = [["transcript", "Transcript"], selected.span !== null ? ["span", "Span"] : null, data.posts.length ? ["board", "Board"] : null].filter(Boolean);
-	if (agent.kind === "agy" && tab === "transcript") tab = "board";
 	$("tabs").replaceChildren(...tabs.map(([id, label]) => el("button", { class: tab === id ? "on" : "", onclick: () => { tab = id; renderDetail(true); } }, label)));
 	if (tab === "span") return reset ? renderSpan() : updateSpan();
 	if (tab === "board") return renderBoard(agent, reset);
@@ -636,7 +634,6 @@ function renderDetail(reset) {
 let pending = null;
 async function renderTranscript(agent, reset) {
 	const body = $("body");
-	if (agent.kind === "agy") { body.replaceChildren(el("div", { class: "empty" }, "Antigravity members have no conversation; see the Board tab.")); return; }
 	if (reset || transcript.agent !== agent.id) {
 		transcript.agent = agent.id; transcript.last = 0;
 		body.replaceChildren(el("div", { class: "empty", id: "loading" }, "Loading…"));
@@ -776,11 +773,11 @@ function updateSpan() {
 	if (out && span.output) out.querySelector("pre").textContent = span.output;
 }
 
-// Board: the swarm's posts, those of an Antigravity member or mentioning it when one is selected.
+// Board: the swarm's posts, those of a member or mentioning it when one is selected.
 function renderBoard(agent, reset) {
 	const body = $("body");
 	const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
-	const name = agent.kind === "agy" || agent.kind === "member" ? agent.label : agent.coordinator ? "coordinator" : null;
+	const name = agent.kind === "member" ? agent.label : agent.coordinator ? "coordinator" : null;
 	const posts = name === null ? data.posts : data.posts.filter((post) => post.from === name || post.to.includes(name));
 	const scope = name === null ? "all posts" : `posts by or to ${name}`;
 	body.replaceChildren(el("div", { class: "legend" }, `${scope}: ${posts.length}`),

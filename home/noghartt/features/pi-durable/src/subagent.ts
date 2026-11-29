@@ -25,8 +25,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
-import { AGY_SUBAGENT_TOOL } from "./antigravity.ts";
-import { type AgentDefinition, agentProfile, DEFAULT_AGENT } from "./agents.ts";
+import { agentProfile, DEFAULT_AGENT } from "./agents.ts";
 import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
 import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
@@ -489,14 +488,6 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			// A bad isolation fails before anything is made.
 			if (args.isolation !== undefined) parseIsolation(args.isolation);
 			const agent = host.agents.get(args.agent);
-			if (agent.runner === "antigravity") {
-				if (args.background === true) {
-					throw new Error(
-						`Agent ${agent.name} runs on Antigravity, which has no background mode; call it in the foreground or through parallel.`,
-					);
-				}
-				return runAntigravity(api, agent, args, context);
-			}
 			const name = args.name?.trim() || (await uniqueName(api, agent.name, args.background === true, context));
 			const spec: ChildSpec = {
 				name,
@@ -541,66 +532,6 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			return { sleep: { signals: [SubmissionSettled.key("answered")] } };
 		},
 	});
-
-	/**
-	 * An agent with `runner: antigravity`: one agy run as a nested call, in its own worktree when isolated. Profiles do
-	 * not apply: agy has its own tools. Replay-safe like the rest of the tool: a rerun finds the worktree (same key) and
-	 * the nested call (same key and arguments).
-	 */
-	async function runAntigravity(
-		api: ToolExecutionApi,
-		profile: AgentDefinition,
-		args: { task: string; name?: string; isolation?: string },
-		context: Context,
-	) {
-		const name = args.name?.trim() || profile.name;
-		const isolation = args.isolation ?? profile.isolation;
-		// agy runs on this machine; it has no way into a sandbox.
-		if (parseIsolation(isolation).mode === "sandbox") {
-			throw new Error(`Agent ${profile.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
-		}
-		let cwd = (await api.agent(context)).cwd ?? host.cwd;
-		let worktree: IdentityState["worktree"];
-		if (isolation === "worktree") {
-			({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, `t${api.taskId}`));
-		}
-		// Writes only ever land in its own worktree: an isolation "none" override makes it read-only.
-		const allowWrites = profile.allowWrites === true && worktree !== undefined;
-		const task = [
-			profile.instructions || undefined,
-			worktree === undefined
-				? undefined
-				: `You work in your own git worktree at ${worktree.path}, on branch ${worktree.branch}. Change files only ` +
-					"inside it, and commit your work on that branch before you answer: your caller reviews and merges it.",
-			`Task:\n${args.task}`,
-		]
-			.filter(Boolean)
-			.join("\n\n");
-		const call = await api.executeTool(
-			AGY_SUBAGENT_TOOL,
-			{ task, cwd, allowWrites, ...(profile.model === undefined ? {} : { model: profile.model }) },
-			context,
-			{ key: "agy", wait: false },
-		);
-		await api.details({ name, agent: profile.name, runner: "antigravity" }, context);
-		const status = (await api.getTask(call.taskId, context))?.state.status;
-		if (status !== undefined && status !== "terminal") return { wait: { on: [call.taskId], policy: "any" as const } };
-		const result = await call.result(context);
-		const text =
-			typeof result.structuredOutput === "string"
-				? result.structuredOutput
-				: result.diagnostics.map((d) => d.message).join("\n") || "(agy returned nothing)";
-		const summary = worktree === undefined ? undefined : await summarizeWorktree(worktree, true);
-		return {
-			output: [
-				{
-					type: "text" as const,
-					text: [text, summary, `[subagent ${name} (agent ${profile.name}, Antigravity)]`].filter(Boolean).join("\n\n"),
-				},
-			],
-			isError: result.isError,
-		};
-	}
 
 	/** A name not taken among this conversation's background subagents. */
 	async function uniqueName(
@@ -731,9 +662,6 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const spawn: SpawnAgent = async (from, agentName, task, context) => {
 		const harness = requireHarness(host);
 		const agent = host.agents.get(agentName);
-		if (agent.runner === "antigravity") {
-			throw new Error(`Agent ${agent.name} runs on Antigravity, which has no background mode; ask the agent to call it instead.`);
-		}
 		const taken = (await harness.snapshot(Background, from, context))?.agents ?? {};
 		let name = agent.name;
 		for (let index = 1; Object.hasOwn(taken, name); index++) name = `${agent.name}-${index}`;

@@ -111,8 +111,8 @@ export function profileLines(profile: Profile, current: ResolvedProfile): string
 /** One list row per agent. */
 export function agentRow(agent: AgentDefinition): { label: string; description: string } {
 	const traits = [
-		agent.runner === "antigravity" ? `agy ${agent.model ?? "default"}` : agent.model,
-		agent.runner === "antigravity" ? undefined : agent.profile === undefined ? undefined : `profile ${agent.profile}`,
+		agent.model,
+		agent.profile === undefined ? undefined : `profile ${agent.profile}`,
 		agent.isolation === "none" ? undefined : agent.isolation,
 		agent.source === "built-in" ? "built-in" : undefined,
 	].filter(Boolean);
@@ -121,15 +121,14 @@ export function agentRow(agent: AgentDefinition): { label: string; description: 
 
 /** `/agents show`: everything an agent file sets. */
 export function agentLines(agent: AgentDefinition): string[] {
-	const agy = agent.runner === "antigravity";
 	const narrowing = describeCapabilities(agent.narrowing).filter((line) => !line.endsWith(": all"));
 	return [
 		`${agent.name}${agent.description ? ` — ${agent.description}` : ""}`,
 		`source: ${agent.source}`,
-		`runner: ${agy ? "Antigravity (agy; profiles do not apply)" : "pi"}`,
 		`model: ${agent.model ?? "the parent's"}${agent.thinking === undefined ? "" : `, thinking ${agent.thinking}`}`,
-		...(agy ? [] : [`profile: ${agent.profile ?? "the parent's"}`, `narrows: ${narrowing.length === 0 ? "nothing" : narrowing.join("; ")}`]),
-		`isolation: ${agent.isolation}${agent.keepSandbox === true ? " (sandbox kept)" : ""}${agent.allowWrites === true ? ", may write" : ""}`,
+		`profile: ${agent.profile ?? "the parent's"}`,
+		`narrows: ${narrowing.length === 0 ? "nothing" : narrowing.join("; ")}`,
+		`isolation: ${agent.isolation}${agent.keepSandbox === true ? " (sandbox kept)" : ""}`,
 		...(agent.maxTurns === undefined ? [] : [`maxTurns: ${agent.maxTurns}`]),
 		"",
 		agent.instructions || "(no instructions: a copy of the parent)",

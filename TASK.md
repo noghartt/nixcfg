@@ -119,8 +119,9 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Rex: open a pi-durable subagent or the orchestrator's workers in Rex panes (`rex split`), as Herdr placement did
 - [x] `pi-durable` `/swarm` (agy-style coordinator, workers, mention-woken board, stall monitor, `/swarm board`)
 - [ ] Verify `/swarm` with real models after the next switch: a worktree author plus a verifier, merged by the coordinator
-- [x] `/swarm` members on other models than the coordinator (required profile, model-picking guide) and Antigravity members (agy runs per mention)
-- [ ] Verify a mixed `/swarm` for real: Fable coordinator, Sonnet/Codex authors, a Codex or Opus verifier, a Gemini member through agy
+- [x] `/swarm` members on other models than the coordinator (required profile, model-picking guide)
+- [x] Remove Antigravity from `pi-durable` (tool, `runner: antigravity` agents, swarm members): Google bans accounts used through third-party harnesses
+- [ ] Verify a mixed `/swarm` for real: Fable coordinator, Sonnet/Codex authors, a Codex or Opus verifier
 - [ ] `/swarm` follow-ups: board channels, forked workers, uncommitted changes in worktrees, workers adding helpers
 - [x] `pi-durable` `/goal` (evaluator-judged completion condition, continued through an `afterRun` hook task, stall guard, footer indicator) and `/queue` (prompts that run once the conversation finished everything) (`docs/pi-durable.md` Goals and the queue)
 - [ ] Try `pi-durable` `/goal` with a real model: a condition met after a few turns, `PI_DURABLE_GOAL_MODEL` on a cheaper model, Esc mid-loop and resume, a background subagent deferring evaluation

@@ -878,7 +878,7 @@ class SandboxDirReader implements DirReader {
 
 /**
  * The environment's directory when it is on this machine; undefined for a sandbox. Tools that run local programs (watch,
- * antigravity, research files) fall back to the conversation's own local cwd instead of a path on another machine.
+ * research files) fall back to the conversation's own local cwd instead of a path on another machine.
  */
 export function localEnvCwd(env: ExecutionEnv | undefined): string | undefined {
 	return env === undefined || env instanceof SandboxExecutionEnv ? undefined : env.cwd;

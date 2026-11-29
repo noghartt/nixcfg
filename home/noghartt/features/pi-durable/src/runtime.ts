@@ -44,7 +44,6 @@ import {
 	removeAccount,
 } from "./accounts.ts";
 import { type LoginProvider, loadAccounts, type ProviderAccountsView } from "./accounts-view.ts";
-import { createAntigravity } from "./antigravity.ts";
 import { type BtwProgress, runBtw } from "./btw.ts";
 import { createBtwTools } from "./btw-tools.ts";
 import { inRex } from "./rex.ts";
@@ -442,9 +441,6 @@ export function resolveStartup(options: OpenDurableOptions, agents: Agents, prof
 	const failure = agents.failure(options.agent);
 	if (failure !== undefined) throw new Error(`--agent ${options.agent}: its file did not load: ${failure}`);
 	const agent = agents.get(options.agent);
-	if (agent.runner === "antigravity") {
-		throw new Error(`--agent ${agent.name} runs on Antigravity, which has no conversation to be`);
-	}
 	if (agent.profile !== undefined && !profiles.has(agent.profile)) {
 		throw new Error(
 			`--agent ${agent.name}: its profile "${agent.profile}" does not exist or did not load` +
@@ -501,7 +497,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		registry.install(createResearch(location.cwd));
 		const approvals = new Approvals();
 		registry.install(createSandboxTools(host, approvals));
-		registry.install(createAntigravity(approvals));
 		// MCP servers connect in the background from here; their notices wait for the view.
 		const pendingNotices: [Notice["level"], string][] = [];
 		let mcpNotice = (level: Notice["level"], message: string): void => void pendingNotices.push([level, message]);

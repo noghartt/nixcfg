@@ -27,7 +27,7 @@ export type EnvBuilder = (
  * An `afterTool` hook that writes the complete text of a result the Harness is about to truncate to a temp file in the
  * conversation's execution environment, and names it in a `full_output` diagnostic, as Durable's bash does with its
  * spill file. The Harness only bounds results; a tool that returns explicit output (subagent, parallel, conversations read,
- * antigravity, ...) would otherwise lose the rest for good. Going through the environment, not node:fs, keeps the path
+ * ...) would otherwise lose the rest for good. Going through the environment, not node:fs, keeps the path
  * readable by the model's own `read` once the environment is remote. Install it last so it sees the final text.
  */
 export function createSpillExtension(env: EnvBuilder): Extension {

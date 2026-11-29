@@ -40,7 +40,7 @@ export type AgentStatus = "working" | "waiting" | "idle" | "done" | "failed" | "
 export type TraceAgent = {
 	id: string;
 	conversationId?: number;
-	kind: "main" | "branch" | "subagent" | "member" | "agy";
+	kind: "main" | "branch" | "subagent" | "member";
 	label: string;
 	name?: string;
 	/** Its agent's name (the field is older than capability profiles). */
@@ -69,7 +69,7 @@ export type TraceAgent = {
 export type TraceSpan = {
 	id: number;
 	agent: string;
-	kind: "model" | "tool" | "agent" | "watcher" | "monitor" | "agy" | "compaction" | "other";
+	kind: "model" | "tool" | "agent" | "watcher" | "monitor" | "compaction" | "other";
 	taskKind: string;
 	label: string;
 	status: SpanStatus;
@@ -164,7 +164,7 @@ type ToolInput =
 	| { kind: "model"; assistant: number; callId: string }
 	| { kind: "nested"; parent: number; call: { name: string; arguments?: unknown } };
 
-const AGENT_TOOLS = new Set(["subagent", "parallel", "conversations", "agents", "sessions", "antigravity-subagent", "swarm", "post_message"]);
+const AGENT_TOOLS = new Set(["subagent", "parallel", "conversations", "agents", "sessions", "swarm", "post_message"]);
 
 // ─── The model ───────────────────────────────────────────────────────────────
 
@@ -295,29 +295,9 @@ export class TraceModel {
 			if (member.conversationId !== undefined) memberOf.set(member.conversationId, name);
 		}
 
-		// Agents: one per conversation, plus Antigravity swarm members, which have none.
+		// Agents: one per conversation.
 		for (const cache of this.#conversations.values()) {
 			agents.set(conversationAgent(cache.record.id), this.#agent(cache, swarm, memberOf.get(cache.record.id), held));
-		}
-		for (const [name, member] of Object.entries(swarm?.members ?? {})) {
-			if (member.agy === undefined) continue;
-			const run = member.agy.run === undefined ? undefined : this.#tasks.get(member.agy.run);
-			const running = run !== undefined && run.state.status !== "terminal";
-			agents.set(`agy:${name}`, {
-				id: `agy:${name}`,
-				kind: "agy",
-				label: name,
-				name,
-				profile: member.profile,
-				parent: conversationAgent(swarm!.coordinator!),
-				model: `agy ${member.agy.model}`,
-				cost: 0,
-				tokens: 0,
-				status: member.killed === true ? "done" : running ? (held ? "working" : "interrupted") : "idle",
-				...(running ? { activity: "running agy" } : {}),
-				entries: 0,
-				lastEntry: 0,
-			});
 		}
 
 		// Spans: every task but the background anchors subagents hang off (their lifetime is the child's).
@@ -577,14 +557,13 @@ export class TraceModel {
 			const kinds: Record<string, [TraceSpan["kind"], string]> = {
 				"pi-durable.watcher": ["watcher", `watch ${input.name ?? ""}`],
 				"pi-durable.swarm-monitor": ["monitor", "swarm monitor"],
-				"pi-durable.swarm-agy": ["agy", `agy run`],
 				"pi-durable.subagent-reporter": ["agent", `→ ${input.name ?? "subagent"}`],
 				"pi.compaction": ["compaction", `compaction${input.reason ? ` (${input.reason})` : ""}`],
 			};
 			const [kind, label] = kinds[task.kind] ?? ["other", task.kind];
 			span = {
 				...base,
-				agent: task.kind === "pi-durable.swarm-agy" && input.name !== undefined ? `agy:${input.name}` : agent,
+				agent,
 				kind,
 				label,
 				start: start ?? 0,
@@ -644,7 +623,7 @@ export class TraceModel {
 				if (name === COORDINATOR) return conversationAgent(swarm.coordinator!);
 				const member = swarm.members[name];
 				if (member === undefined) return undefined;
-				return member.conversationId !== undefined ? conversationAgent(member.conversationId) : `agy:${name}`;
+				return member.conversationId === undefined ? undefined : conversationAgent(member.conversationId);
 			};
 			for (const post of swarm.posts.slice(-POSTS_KEPT)) {
 				const from = agentOf(post.from);

@@ -17,7 +17,7 @@ import {
 	type ProfileSources,
 	type ResolvedProfile,
 } from "./profiles.ts";
-import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
+import { type Isolation, isIsolation } from "./sandbox.ts";
 
 /**
  * An agent is a persona: instructions, a model, how it is isolated. What it may use is its profile's (`src/profiles.ts`)
@@ -37,10 +37,6 @@ import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
  *   maxTurns: 40
  *   ---
  *   You review changes. ...
- *
- * `runner: antigravity` runs the task on the Antigravity CLI (`agy`) instead of a Pi conversation: `model` is then an
- * agy model ID (default gemini-4-neon-high), profiles, `thinking` and `maxTurns` do not apply (agy has its own tools),
- * and `allowWrites: true` lets it change files (and run any command), only ever inside its own worktree.
  */
 export interface AgentDefinition {
 	readonly name: string;
@@ -55,10 +51,6 @@ export interface AgentDefinition {
 	/** Sandbox isolation: keep the sandbox after its work is pulled back. */
 	readonly keepSandbox?: boolean;
 	readonly maxTurns?: number;
-	/** Where the task runs: a Pi conversation, or an `agy` run. */
-	readonly runner: "pi" | "antigravity";
-	/** Antigravity only: agy may write files; needs `isolation: worktree`. */
-	readonly allowWrites?: boolean;
 	readonly instructions: string;
 	/** The file it came from, or "built-in". */
 	readonly source: string;
@@ -83,7 +75,6 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		description: "A copy of the main agent: same model and tools, works in the same directory",
 		narrowing: {},
 		isolation: "none",
-		runner: "pi",
 		instructions: "",
 		source: "built-in",
 	},
@@ -92,7 +83,6 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		description: "Read-only research: finds files, reads code, answers questions; never edits",
 		narrowing: READ_ONLY,
 		isolation: "none",
-		runner: "pi",
 		instructions:
 			"You research and report; you never change files. Use bash only for read-only commands (rg, fd, ls, git log, " +
 			"git show, cat). Answer with the facts found, the paths and line numbers that show them, and what stays unknown.",
@@ -103,7 +93,6 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		description: "Reviews code or a diff for bugs, risky changes and missed cases; never edits",
 		narrowing: READ_ONLY,
 		isolation: "none",
-		runner: "pi",
 		instructions:
 			"You review; you never change files. Look for bugs, regressions, missed edge cases, and changes that do not do " +
 			"what they claim. Rank findings by severity, cite paths and lines, and say what you checked and found fine.",
@@ -114,7 +103,6 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		description: "Implements a change in its own git worktree and branch, so parallel workers never collide",
 		narrowing: {},
 		isolation: "worktree",
-		runner: "pi",
 		instructions:
 			"You implement the task completely, run the relevant checks, and commit your work on your branch with a clear " +
 			"message before you answer. Answer with what changed, what you verified, and anything left open.",
@@ -154,16 +142,9 @@ function readAgent(path: string): AgentDefinition | string {
 	if (maxTurns !== undefined && !(typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns >= 1)) {
 		return `${path}: maxTurns must be a positive integer`;
 	}
+	// Antigravity agents are gone; such a file would otherwise run as a Pi agent on a model id Pi cannot resolve.
 	const runner = stringField(meta, "runner") ?? "pi";
-	if (runner !== "pi" && runner !== "antigravity") return `${path}: runner must be pi or antigravity`;
-	// agy runs on this machine; it has no way into a sandbox.
-	if (runner === "antigravity" && parseIsolation(isolation).mode === "sandbox") {
-		return `${path}: runner antigravity cannot use sandbox isolation`;
-	}
-	const allowWrites = booleanField(meta, "allowWrites");
-	if (allowWrites === true && (runner !== "antigravity" || isolation !== "worktree")) {
-		return `${path}: allowWrites needs runner antigravity and isolation worktree`;
-	}
+	if (runner !== "pi") return `${path}: runner must be pi (the antigravity runner was removed)`;
 	const parsedNarrowing = parseCapabilities(meta);
 	// As before profiles: an agent that lists its tools has those and no MCP, unless it says which MCP it has.
 	const narrowing: Capabilities =
@@ -183,8 +164,6 @@ function readAgent(path: string): AgentDefinition | string {
 		isolation,
 		...(keepSandbox === undefined ? {} : { keepSandbox }),
 		...(maxTurns === undefined ? {} : { maxTurns: maxTurns as number }),
-		runner,
-		...(allowWrites === undefined ? {} : { allowWrites }),
 		instructions: parsed.body.trim(),
 		source: path,
 	};
@@ -285,7 +264,6 @@ export class Agents {
 
 	/** The model an agent asks for, resolved like `pi --model`; undefined keeps the parent's. */
 	resolveModel(agent: AgentDefinition): { model?: ModelRef; thinkingLevel?: ModelThinkingLevel } {
-		if (agent.runner === "antigravity") return {};
 		const thinking = agent.thinking === undefined ? {} : { thinkingLevel: agent.thinking };
 		if (agent.model === undefined) return thinking;
 		const resolved = resolveCliModel({ cliModel: agent.model, modelRuntime: this.#models });
@@ -303,13 +281,9 @@ export class Agents {
 	describe(): string {
 		return this.all
 			.map((agent) => {
-				const agy = agent.runner === "antigravity";
 				const traits = [
-					agy ? `Antigravity agy, model ${agent.model ?? "default"}` : undefined,
-					!agy && agent.model !== undefined ? `model ${agent.model}` : undefined,
-					...(agy ? [] : capabilityTraits(agent)),
-					agy ? (agent.allowWrites === true ? "may write files" : "read-only") : undefined,
-					agy ? "no background subagent; joins swarms" : undefined,
+					agent.model !== undefined ? `model ${agent.model}` : undefined,
+					...capabilityTraits(agent),
 					agent.isolation === "worktree" ? "own git worktree" : undefined,
 					agent.isolation.startsWith("sandbox")
 						? `own sandbox VM${agent.isolation.includes(":") ? ` (kind ${agent.isolation.slice(8)})` : ""}`

@@ -38,7 +38,6 @@ let
     "subagent"
     "watch"
     "messaging"
-    "antigravity"
     "approvals"
     "prompt"
     "harness-setup"
