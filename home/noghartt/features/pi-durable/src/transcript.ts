@@ -17,6 +17,7 @@ import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import { isInput, userText } from "./runtime.ts";
+import { SHELL_KIND, type ShellData, shellCard } from "./shell.ts";
 import {
 	GOAL_KIND,
 	GOAL_RESULT_KIND,
@@ -152,7 +153,7 @@ export class Transcript {
 	readonly #cards: ToolExecutionComponent[] = [];
 	/** Call IDs whose cards the streaming answer created; its entry takes them over. */
 	readonly #streamingCalls = new Set<string>();
-	readonly #summaries: Array<CompactionComponent | SkillInvocationMessageComponent | NoteComponent> = [];
+	readonly #summaries: Array<{ setExpanded(expanded: boolean): void }> = [];
 	/** Tool output and summaries shown in full; toggled like pi. */
 	#expanded = false;
 	#renderedEntryIds: number[] = [];
@@ -254,6 +255,10 @@ export class Transcript {
 			// A switch is a marker, not something the user typed.
 			const data = entry.data as ProfileSwitchData;
 			this.#addText(`[profile: ${data.from} → ${data.to}]`);
+		} else if (entry.kind === SHELL_KIND && entry.data !== undefined) {
+			const card = shellCard(entry.data as ShellData, this.#ui, this.#expanded);
+			this.#summaries.push(card);
+			this.chat.addChild(card);
 		} else if (isInput(entry) && message?.role === "user") {
 			this.#addInput(userText(message.content));
 		} else if (entry.kind === "pi.assistant" && message?.role === "assistant") {

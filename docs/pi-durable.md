@@ -40,7 +40,7 @@ Typing `/` lists the commands, then prompt templates, then `/skill:<name>` for e
 skill (unless `enableSkillCommands` is off). `@` completes file paths through `fd`.
 `/skill:name args` and `/template args` expand the way `pi` expands them. A skill invocation
 is shown as Pi's collapsed skill card; the expand key opens it, as it does tool output.
-Any other `/...` text goes to the model.
+Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
 `/dashboard`, `/btw`, `/goal`, `/queue`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
@@ -140,7 +140,8 @@ holding `@session:<id>`, the question and the answer, not sent, for the user to 
 next. Before the answer, the key says to wait; outside Rex, that it needs Rex. spawn_session
 runs `pi-durable --prompt-file <file>` instead, which submits the file's text as the first
 prompt, as a prompt (`controller.submit`, so skills, templates and references expand), never as
-one of the TUI's slash commands: a model wrote it, and `/trust` or `/goal` must not run from it.
+one of the TUI's slash commands or a `!` command: a model wrote it, and `/trust`, `/goal` or a shell command must not
+run from it.
 Both files go to this session's `drafts/` (as /tree's follower drafts do, through
 `writeHandoff`/`takeHandoff` in `src/rex.ts`), mode 0600: the new process deletes its file once
 read, the opener deletes it when Rex could not open the pane, and ones never read are removed
@@ -168,6 +169,52 @@ finished everything.
 - Sessions: totals, projects, open and working, and this session's cost and conversations.
 - Claude fallback (only with more than one account, see Accounts): each account, the active one
   marked, free or limited/skipped until when.
+
+**Shell commands.** As in pi, `!command` runs a command and adds its output to the conversation's context for the
+next model request without starting a run, and `!!command` runs it without adding it (`src/shell.ts`); a bare `!` is a
+prompt. pi's `shellCommandPrefix` setting is joined to the command with a newline (the entry keeps the command as
+typed). It runs through the shown conversation's `ExecutionEnv`, as the model's bash does: in its worktree, in its own
+or the session's sandbox (one still being made is waited for, a failed one runs nothing), else locally with the
+scrubbed environment (Secrets in commands, under Tools). It is the user's own command, so profiles do not filter it;
+pi's `PI_*` session variables are not set for it, as in pi.
+
+- Display: a prompt starting with `!` gets pi's bash-mode border. The output streams into pi's bash card
+  (`BashExecutionComponent`, dim for `!!`) below the transcript, which shows a non-zero exit code, `(cancelled)`, and the
+  full-output path when the output was cut; the expand key toggles it like tool output. Output is bounded as pi bounds
+  it: ANSI and binary garbage stripped, the tail kept within 2000 lines / 50 KB, and past those the environment keeps
+  the complete output in a temp file, as for bash (in a sandbox, on the sandbox).
+- Esc follows pi: while the agent works it aborts the agent; otherwise it kills a running command (its process group,
+  or in a sandbox the remote one); with nothing running it clears a `!` prompt. One command at a time: another `!`
+  while one runs is refused with a warning and stays in the editor. A command that cannot start (no environment, a
+  missing directory) is an error notice and is recorded nowhere, as in pi.
+- Recording: when it ends, the command writes one `pi-durable.shell` entry (the command, the output's tail, exit code,
+  cancelled, truncated, full-output path, `!!`). A `!` entry carries pi's bashExecution text (``Ran `cmd` `` with the
+  output fenced, the exit code or the cancellation, the full-output path) as a user message, a passive write like a
+  profile switch's. Idle, it is placed at once and starts no run. While the agent works, the command still runs at
+  once, but the write waits in the inbox for the next turn boundary (Durable's ordered passive path): the running
+  agent reads it from its next request, where pi holds it until the run ends, and an Esc of the agent keeps it for the
+  next prompt. Its card stays under the transcript meanwhile (after a reopen, a `[shell] $ cmd` line above the editor).
+  A `!!` entry is display-only (kind and data, no message): appended at once, busy or idle, never in the model's
+  context. Both show as cards on reopen and as pi's `[bash]: cmd` nodes in `/tree`. They are not inputs: no title, no
+  message count (a session with only commands is not kept, as in pi), and Enter on one in `/tree` forks after it
+  rather than putting its text in the editor.
+- Crash and close: nothing is written before the command ends, and its entry is written once, with request ID
+  `shell:<id>`. A crash mid-command loses that command (a local process may outlive the crash, in its own process
+  group) and a reopen never runs it again. Closing the session (`/new`, `/resume`, quit) aborts a running command and
+  records it as cancelled first, as pi does on exit.
+- A `pi-durable follow` pane refuses `!` with a notice: the output streams only in the process that runs the command,
+  and an inbox command would run it again after a crash between running it and deleting its file. `/switch` shows the
+  branch in the main pane, which runs it.
+
+Not carried over: pi's `user_bash` event (pi-durable loads no pi extensions) and `shellPath` (the environment resolves
+bash itself, `/bin/bash` then bash on PATH, for `!` as for the model's bash); and `shellCommandPrefix` does not reach
+the model's bash tool, which is Durable's. Tests (`tests/shell.test.ts`): parsing; through a Harness with the faux
+model, `!` output reaching the next request's context and `!!` output not, neither starting a run; the scrubbed
+environment, the conversation's directory and the prefix; a non-zero exit shown and recorded; an aborted command
+reported as cancelled; a command during a run waiting for the turn boundary and read by the run's next request; long
+output's tail and full-output file; a command that cannot start recorded nowhere, and closing recording a running one;
+through `openDurable`, the controller's `!` in the transcript and as a `/tree` node, and Esc killing a running one;
+the cards (a recorded one, a live one streaming and going once its entry shows).
 
 ## Goals and the queue
 
@@ -542,7 +589,7 @@ Not carried over from agy:
 - copying uncommitted changes into worktrees, which are cut from HEAD as for `worker` subagents.
 
 Not there: Pi extensions (Durable has its own extension model, see below), `/login` (`/accounts
-login <provider>` covers OAuth; API keys go through `pi auth login`), `/settings`, `/export`, `/share`, images, `!` shell commands.
+login <provider>` covers OAuth; API keys go through `pi auth login`), `/settings`, `/export`, `/share`, images.
 
 ## Tools
 
@@ -552,10 +599,11 @@ editor, and with no TUI every request is refused.
 
 **Secrets in commands** (`src/shell-env.ts`): pi-durable starts from an interactive zsh that exports API keys
 (`features/cli/secrets-env.nix`), and Durable's local environment hands all of `process.env` to every command. So
-every local command the model triggers starts from a scrubbed environment instead: `bash` (the local environment of
+local commands start from a scrubbed environment instead: the model's `bash` (the local environment of
 `ExecutionEnvs` is a `ScrubbedExecutionEnv`, whose `exec` passes `inheritEnv: false` with the scrubbed `process.env` and
 the call's own `env` on top; a caller that already asks for `inheritEnv: false` built its own and is left alone),
-and `watch` command watchers. It is computed at each call, so a variable set at runtime counts.
+`watch` command watchers, and the user's `!` commands (Shell commands, under TUI). It is computed at each call, so a
+variable set at runtime counts.
 
 - Left out: names matching, case-insensitively, `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSWD*` or
   `*CREDENTIAL*` (Codex's default shell environment policy excludes the first three). What tooling needs matches none
@@ -573,8 +621,8 @@ and `watch` command watchers. It is computed at each call, so a variable set at 
   its `EXE_TOKEN`); MCP stdio servers (their environment is their config's, as in pi); user hooks (the user's own
   configuration); git and `git twig` run by pi-durable itself (worktrees, sandbox seeding) and the fixed programs a
   tool runs (`gh` for `lookup`, the Rex CLI for `/btw`'s `rex`, an argv without a shell).
-- sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool
-  passes none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
+- sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool and
+  `!` pass none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
   credentials here, for its API calls.
 
 The scrub keeps values out of commands' environments, not out of reach: a command can still print a dotfile that holds
