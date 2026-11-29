@@ -75,16 +75,19 @@ import type { Host } from "./host.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
 import { createResearch } from "./research.ts";
-import { agentProfile, Agents } from "./agents.ts";
+import { agentProfile, Agents, switchedProfile } from "./agents.ts";
 import {
 	applyProfile,
 	createCapabilities,
+	defaultProfile,
 	deniedNow,
-	PROFILE_SWITCHING,
+	filterCurrent,
+	hasOldTools,
+	migrateOldTools,
 	profileOf,
 	setToolFilter,
 } from "./capabilities.ts";
-import { allowsCommand, allowsSkill, intersect, Profiles, type ResolvedProfile, UNRESTRICTED } from "./profiles.ts";
+import { allowsCommand, allowsSkill, MAIN_PROFILE, Profiles, type ResolvedProfile } from "./profiles.ts";
 import { PiResources } from "./resources.ts";
 import {
 	type LiveStatus,
@@ -414,6 +417,49 @@ function treeEntry(entry: EntryRecord, id: string, parentId: string | null): Ses
 	return undefined;
 }
 
+/** What `--agent` and `--profile` make of main, resolved in full before anything is written. */
+type Startup = {
+	/** `--agent`: its instructions, model and turns for main's agent, and its profile (inside `--profile`, else main). */
+	agent?: { change: AgentChange; profile: ResolvedProfile };
+	/** `--profile` alone: switched to as `/profiles use` would. */
+	profile?: string;
+};
+
+/**
+ * Resolve `--agent` and `--profile` or throw: an unknown profile, an unknown agent or one whose file did not load, an
+ * agent naming a profile that did not load, a model that does not resolve. A restriction asked for never silently
+ * becomes no restriction.
+ */
+export function resolveStartup(options: OpenDurableOptions, agents: Agents, profiles: Profiles): Startup {
+	const problems = (kind: string, list: readonly string[]) => (list.length === 0 ? "" : `\n${kind}: ${list.join("\n")}`);
+	if (options.profile !== undefined && !profiles.has(options.profile)) {
+		throw new Error(
+			`--profile ${options.profile}: no such profile (available: ${profiles.all.map((p) => p.name).join(", ")})` +
+				problems("profile files that did not load", profiles.diagnostics),
+		);
+	}
+	if (options.agent === undefined) return options.profile === undefined ? {} : { profile: options.profile };
+	const failure = agents.failure(options.agent);
+	if (failure !== undefined) throw new Error(`--agent ${options.agent}: its file did not load: ${failure}`);
+	const agent = agents.get(options.agent);
+	if (agent.runner === "antigravity") {
+		throw new Error(`--agent ${agent.name} runs on Antigravity, which has no conversation to be`);
+	}
+	if (agent.profile !== undefined && !profiles.has(agent.profile)) {
+		throw new Error(
+			`--agent ${agent.name}: its profile "${agent.profile}" does not exist or did not load` +
+				problems("profile files that did not load", profiles.diagnostics),
+		);
+	}
+	const base = profiles.resolve(options.profile ?? MAIN_PROFILE);
+	const change: AgentChange = {
+		...agents.resolveModel(agent),
+		instructions: agent.instructions || null,
+		maxTurns: agent.maxTurns ?? null,
+	};
+	return { agent: { change, profile: agentProfile(agent, base, profiles, "selected") } };
+}
+
 export async function openDurable(options: OpenDurableOptions): Promise<OpenDurableResult> {
 	const location = await selectSession(options.cwd ?? process.cwd(), options.target);
 	const sandboxes = new Sandboxes();
@@ -427,10 +473,12 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		configureHarnessHttp(settingsManager);
 		const settings = createHarnessSettings(settingsManager);
 		const registry = createCodingRegistry(resources);
-		// Before the other tools: its hook refuses what a conversation's profile leaves out (`src/capabilities.ts`).
-		registry.install(createCapabilities(registry));
 		const profiles = new Profiles(resources);
 		const agents = new Agents(resources, modelRuntime);
+		// `--agent` and `--profile` fail closed: one that does not resolve stops the start before the session opens.
+		const startup = resolveStartup(options, agents, profiles);
+		// Before the other tools: its hook refuses what a conversation's profile leaves out (`src/capabilities.ts`).
+		registry.install(createCapabilities(registry, profiles));
 		// Claude requests fall back across the agent dir's accounts; with one, they go straight to modelRuntime.
 		const accounts = openAccounts(modelRuntime);
 		const host: Host = {
@@ -570,7 +618,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 
 		const shownProfile = async (id: ConversationId): Promise<ShownProfile> => {
 			const doc = await opened.snapshot(ProfileDoc, id, context);
-			return { current: doc?.current ?? UNRESTRICTED, ...(doc?.next === undefined ? {} : { next: doc.next }) };
+			return { current: doc?.current ?? defaultProfile(), ...(doc?.next === undefined ? {} : { next: doc.next }) };
 		};
 		let state: DurableView = {
 			profile: await shownProfile(current.id),
@@ -854,15 +902,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 
 		// Profiles (`src/capabilities.ts`). A switch asked for mid-turn waits in `next`; the after-run hook applies it, and
-		// one whose run failed or was aborted (no after-run step) is applied here once the conversation is idle.
+		// one whose run failed or was aborted (no after-run step) is applied here once the conversation is idle, or before
+		// the user's next prompt.
 		const pendingSwitches = new Set<ConversationId>();
-		let switching = false;
-		const setSwitching = (on: boolean): void => {
-			if (on === switching) return;
-			switching = on;
-			if (on) registry.install(PROFILE_SWITCHING);
-			else registry.uninstall(PROFILE_SWITCHING);
-		};
 		/** Apply a waiting switch if the conversation is idle; in one commit with that check, so no run starts between. */
 		const promote = async (id: ConversationId): Promise<void> => {
 			const handle = await opened.conversation(id, context);
@@ -884,70 +926,73 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				const after = await opened.snapshot(ProfileDoc, record.id, context);
 				if (after?.next !== undefined) pendingSwitches.add(record.id);
 				else pendingSwitches.delete(record.id);
-				const profile = after?.current;
-				if (profile === undefined || profile.layers.length === 0) continue;
-				const denied = deniedNow(profile, registry);
-				const stored = (await opened.snapshot(AgentDoc, record.id, context))?.tools;
-				if (JSON.stringify(stored ?? null) !== JSON.stringify(denied.length === 0 ? null : { remove: denied })) {
-					await opened.commit((tx) => setToolFilter(tx, record.id, denied), context);
-				}
+				// Every conversation, also one without layers: a stale filter (a fork's, an older main) is cleared too.
+				const stored = await opened.snapshot(AgentDoc, record.id, context);
+				const denied = deniedNow(after?.current ?? defaultProfile(), registry);
+				if (filterCurrent(stored?.tools, denied) && !hasOldTools(stored?.modelTools)) continue;
+				// Read again in the commit that writes, so a switch committed meanwhile is never overwritten.
+				await opened.commit(async (tx) => {
+					const profile = (await tx.doc(ProfileDoc, record.id)).current ?? defaultProfile();
+					await setToolFilter(tx, record.id, deniedNow(profile, registry));
+					await migrateOldTools(tx, record.id);
+				}, context);
 			}
-			setSwitching(pendingSwitches.size > 0);
 			requestActivity();
 		};
-		let reconciling: Promise<void> | undefined;
-		let reconcileAgain = false;
-		const requestReconcile = (): void => {
-			if (closing !== undefined) return;
-			if (reconciling !== undefined) {
-				reconcileAgain = true;
-				return;
-			}
-			reconciling = reconcileProfiles()
-				.catch((error) => report(error))
-				.finally(() => {
-					reconciling = undefined;
-					if (reconcileAgain) {
-						reconcileAgain = false;
-						requestReconcile();
-					}
-				});
+		// One reconcile at a time; a request while one runs queues one more (only one), which the returned promise awaits.
+		let reconcileChain: Promise<void> = Promise.resolve();
+		let reconcileQueued: Promise<void> | undefined;
+		const requestReconcile = (): Promise<void> => {
+			if (closing !== undefined) return reconcileChain;
+			if (reconcileQueued !== undefined) return reconcileQueued;
+			const run = reconcileChain
+				.then(() => {
+					reconcileQueued = undefined;
+					return closing === undefined ? reconcileProfiles() : undefined;
+				})
+				.catch((error) => report(error));
+			reconcileQueued = run;
+			reconcileChain = run;
+			return run;
 		};
-		const unsubscribeRegistry = registry.subscribe(requestReconcile);
-		/** A conversation's profile as `/profiles use <name>` makes it: inside its parent's, narrowed by its agent. */
+		const unsubscribeRegistry = registry.subscribe(() => void requestReconcile());
+		/**
+		 * A conversation's profile as `/profiles use <name>` makes it: the chosen profile inside its parent's current one,
+		 * with the agent layers its snapshot stored (`switchedProfile`).
+		 */
 		const profileFor = async (id: ConversationId, name: string): Promise<ResolvedProfile> => {
 			const chosen = profiles.resolve(name);
 			const current = await profileOf(opened, id, context);
 			const identity = await opened.snapshot(Identity, id, context);
-			const parent = identity?.parent === undefined ? UNRESTRICTED : await profileOf(opened, identity.parent as ConversationId, context);
-			const agent = current.agent === undefined ? undefined : agents.find(current.agent);
-			if (agent !== undefined) return agentProfile({ ...agent, profile: name }, parent, profiles);
-			const inside = intersect(parent, chosen);
-			return current.agent === undefined ? inside : { ...inside, agent: current.agent };
+			const parent =
+				identity?.parent === undefined ? undefined : await profileOf(opened, identity.parent as ConversationId, context);
+			return switchedProfile(current, chosen, parent);
 		};
 		/** Set a conversation's profile: now when idle, else as `next` for when its run ends. */
-		const switchProfile = async (id: ConversationId, profile: ResolvedProfile): Promise<"now" | "next" | "same"> => {
+		/** `atOnce`: also while busy (startup, before recovered work resumes: a restriction asked for holds from the start). */
+		const switchProfile = async (
+			id: ConversationId,
+			profile: ResolvedProfile,
+			atOnce = false,
+		): Promise<"now" | "next" | "same"> => {
 			const handle = await opened.conversation(id, context);
 			if (handle === undefined) throw new Error(`Conversation ${id} does not exist`);
 			const outcome = await opened.commit(async (tx) => {
 				const doc = await tx.doc(ProfileDoc, id);
 				const busy = (await tx.doc(LiveDoc, id)).run !== undefined;
-				if (JSON.stringify(doc.current ?? UNRESTRICTED) === JSON.stringify(profile)) {
+				if (JSON.stringify(doc.current ?? defaultProfile()) === JSON.stringify(profile)) {
 					// Asking for the profile in effect withdraws a switch still waiting.
 					if (doc.next !== undefined) delete doc.next;
 					return "same" as const;
 				}
-				if (busy) {
+				if (busy && !atOnce) {
 					doc.next = profile;
 					return "next" as const;
 				}
 				await applyProfile(tx, id, profile, (inner, draft) => handle.submit(inner, draft), Date.now());
 				return "now" as const;
 			}, context);
-			if (outcome === "next") {
-				pendingSwitches.add(id);
-				setSwitching(true);
-			}
+			if (outcome === "next") pendingSwitches.add(id);
 			requestActivity();
 			return outcome;
 		};
@@ -961,7 +1006,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			requestActivity();
 			requestDrain();
 			// A waiting switch whose run ended without its after-run step is applied once the conversation is idle.
-			if (pendingSwitches.size > 0) requestReconcile();
+			if (pendingSwitches.size > 0) void requestReconcile();
 			if (showTasks) update({ tasks: value });
 		});
 
@@ -1009,8 +1054,22 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			await writeMeta(location.directory, { current: next.id });
 		};
 		const fork = async (from: Conversation, at: EntryId): Promise<void> => {
-			await show(await from.fork(at, { ownership: { kind: "ownerless" } }, context));
+			const branch = await from.fork(at, { ownership: { kind: "ownerless" } }, context);
+			await settleBranch(branch.id);
+			await show(branch);
 			requestScan();
+		};
+		/**
+		 * A new branch has the profile and `tools` filter of its fork point (both rewind), but the filter was computed
+		 * against what was installed then: recompute it now. A switch that was waiting there was the original's, not this
+		 * branch's.
+		 */
+		const settleBranch = async (id: ConversationId): Promise<void> => {
+			await opened.commit(async (tx) => {
+				const doc = await tx.doc(ProfileDoc, id);
+				if (doc.next !== undefined) delete doc.next;
+				await setToolFilter(tx, id, deniedNow(doc.current ?? defaultProfile(), registry));
+			}, context);
 		};
 
 		// The tree: main and its branches (subagents are listed by /switch). A branch hangs off the node at or before its
@@ -1119,6 +1178,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const ending = [current.id, ...ends.keys()].find((id) => ends.get(id) === target.id);
 			if (ending !== undefined) return withText({ next: (await opened.conversation(ending, context))! });
 			const next = await owner.fork(target.id, { ownership: { kind: "ownerless" } }, context);
+			await settleBranch(next.id);
 			requestScan();
 			return withText({ next });
 		};
@@ -1323,9 +1383,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			reload: () =>
 				command(async () => {
 					await resources.reload();
-					// New spawns and switches see the files as they are now; running conversations keep their snapshots.
+					// New spawns and switches see the files as they are now; running conversations keep their snapshots, but one
+					// that never had a profile set follows `main`, which may have changed: its filter is recomputed.
 					agents.reload();
 					profiles.reload();
+					void requestReconcile();
 					update({ models: models() });
 					warnResources();
 					warnDefinitions();
@@ -1340,6 +1402,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					await resources.trust();
 					agents.reload();
 					profiles.reload();
+					void requestReconcile();
 					warnDefinitions();
 					// The project's .pi/mcp.json is read only once the project is trusted.
 					await servers.reload();
@@ -1597,29 +1660,16 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const problem = sessionSandboxProblem(await opened.snapshot(SessionSandbox, context));
 			if (problem !== undefined) notice("warning", problem);
 		}
-		// `--agent` and `--profile` set up main before recovered work resumes; a switch while it is busy waits for its turn.
-		try {
-			if (options.agent !== undefined) {
-				const agent = agents.get(options.agent);
-				if (agent.runner === "antigravity") {
-					throw new Error(`--agent ${agent.name} runs on Antigravity, which has no conversation to be`);
-				}
-				const change: AgentChange = {
-					...agents.resolveModel(agent),
-					instructions: agent.instructions || null,
-					maxTurns: agent.maxTurns ?? null,
-				};
-				await root.configure(change, context);
-				const base = options.profile === undefined ? UNRESTRICTED : profiles.resolve(options.profile);
-				await switchProfile(root.id, agentProfile(agent, base, profiles));
-			} else if (options.profile !== undefined) {
-				await switchProfile(root.id, await profileFor(root.id, options.profile));
-			}
-		} catch (error) {
-			fail(error);
+		// `--agent` and `--profile` (resolved before the session opened) set up main before recovered work resumes, the
+		// profile first, so instructions never run without it; a switch while main is busy waits for its turn.
+		if (startup.agent !== undefined) {
+			await switchProfile(root.id, startup.agent.profile, true);
+			await root.configure(startup.agent.change, context);
+		} else if (startup.profile !== undefined) {
+			await switchProfile(root.id, await profileFor(root.id, startup.profile), true);
 		}
-		// Switches left waiting by an earlier process, and filters against what is installed now.
-		requestReconcile();
+		// Switches left waiting by an earlier process, and filters against what is installed now, before anything runs.
+		await requestReconcile();
 		// A goal still pursued when the session closed goes on, with its time, turns and spend counted from now.
 		for (const summary of state.conversations) {
 			const goal = await opened.snapshot(Goal, summary.id, context);
@@ -1666,7 +1716,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				closing ??= (async () => {
 					stopInbox();
 					unsubscribeRegistry();
-					await reconciling;
+					await reconcileChain;
 					// The page loses its source with the Harness; a /trace in the next session starts a new one.
 					await traceServer?.then((server) => server.close()).catch(() => {});
 					if (activityPoll !== undefined) clearTimeout(activityPoll);
@@ -1708,6 +1758,10 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		await harness?.close(context).catch(() => {});
 		await mcp?.close().catch(() => {});
 		await location.release().catch(() => {});
+		// A session made for this start that failed to open (a bad `--profile`, say) is not left behind.
+		if (location.created && (await readMeta(location.directory).catch(() => undefined))?.messageCount === undefined) {
+			await removeSession(location.directory).catch(() => {});
+		}
 		throw error;
 	}
 }

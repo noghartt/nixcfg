@@ -32,7 +32,15 @@ import { loadMcpRuntime } from "#pi/extensions/mcp/runtime.lazy.js";
 import { createMcpToolDefinition } from "#pi/extensions/mcp/tools.js";
 import type { McpMenu, McpUi } from "#pi/extensions/mcp/ui.js";
 import type { McpSignInPrompt } from "#pi/extensions/mcp/oauth.js";
-import { MCP_TOOLS } from "./profiles.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { profileOf } from "./capabilities.ts";
+import { allowsMcpServer, MCP_SERVERS, MCP_TOOLS } from "./profiles.ts";
+
+/**
+ * The servers the conversation of the resource tool call in progress may reach (its profile, every layer): pi's resource
+ * tools ask `servers()` with no notion of a caller, so the Durable wrapper runs each call inside this scope.
+ */
+const resourceScope = new AsyncLocalStorage<(server: string) => boolean>();
 
 /** How long the first prompt waits for servers still connecting, as pi's first prompt waits for `direct` ones. */
 const STARTUP_WAIT_MS = 10_000;
@@ -154,7 +162,13 @@ type PiToolDefinition = ReturnType<typeof createMcpToolDefinition>;
  * tools and the codemode section, called by code mode scripts (which find them with `searchTools()`) or declared once
  * `tool_search` loads them. They differ only in which of the two the servers' config installs.
  */
-function durableTool(definition: PiToolDefinition, exposure: McpExposure, readOnly: boolean): ToolRegistration {
+function durableTool(
+	definition: PiToolDefinition,
+	exposure: McpExposure,
+	readOnly: boolean,
+	/** Resource tools: run each call with the servers its conversation's profile allows. */
+	scoped = false,
+): ToolRegistration {
 	const parameters = definition.parameters as object;
 	const output = definition.outputSchema as object | undefined;
 	// A server's output schema Durable cannot compile would fail every call; scripts then get the text instead.
@@ -169,18 +183,25 @@ function durableTool(definition: PiToolDefinition, exposure: McpExposure, readOn
 		// A read-only call cut off by a crash may simply run again; anything else is reported as interrupted.
 		...(readOnly ? { replay: "safe" as const } : {}),
 		async execute(args, api, context) {
-			const result = await definition.execute(
-				api.callId,
-				args as never,
-				context.abortSignal,
-				(update) => {
-					const text = update.content
-						.flatMap((block) => (block.type === "text" ? [block.text] : []))
-						.join("");
-					if (text) api.output(`${text}\n`);
-				},
-				undefined as never,
-			);
+			const call = () =>
+				definition.execute(
+					api.callId,
+					args as never,
+					context.abortSignal,
+					(update) => {
+						const text = update.content
+							.flatMap((block) => (block.type === "text" ? [block.text] : []))
+							.join("");
+						if (text) api.output(`${text}\n`);
+					},
+					undefined as never,
+				);
+			let allowed: ((server: string) => boolean) | undefined;
+			if (scoped) {
+				const profile = await profileOf(api, api.conversationId, context);
+				allowed = (server) => allowsMcpServer(profile, server);
+			}
+			const result = allowed === undefined ? await call() : await resourceScope.run(allowed, call);
 			let value = (result as { structuredContent?: unknown }).structuredContent;
 			// pi never checks results against the server's output schema, and servers break their own: a result whose
 			// `structuredContent` does not match loses it (it is optional), so scripts still get the content.
@@ -506,14 +527,28 @@ export class McpServers {
 		const tools =
 			exposure === undefined
 				? []
-				: createMcpResourceToolDefinitions({ exposure, servers: () => this.#resourceServers() }).map((definition) =>
-						durableTool(definition as PiToolDefinition, exposure, true),
+				: createMcpResourceToolDefinitions({ exposure, servers: () => this.#scopedResourceServers() }).map((definition) =>
+						durableTool(definition as PiToolDefinition, exposure, true, true),
 					);
 		return {
 			name: MCP_EXTENSION,
 			tools,
-			sections: [section(MCP_SERVERS_SECTION, () => renderServersSection(this.#servers as never))],
+			// Only the servers the conversation's profile reaches: the others are not its to know about.
+			sections: [
+				section(MCP_SERVERS_SECTION, async (input, context) => {
+					const profile = await profileOf(input.read, input.conversationId, context);
+					const shown = this.#servers.filter((server) => allowsMcpServer(profile, server.entry.name));
+					return renderServersSection(shown as never);
+				}),
+			],
 		};
+	}
+
+	/** The resource servers, within the calling conversation's profile while a resource tool call runs. */
+	#scopedResourceServers(): McpServerConnection[] {
+		const allowed = resourceScope.getStore();
+		const servers = this.#resourceServers();
+		return allowed === undefined ? servers : servers.filter((server) => allowed(server.name));
 	}
 
 	/** The client of `server` for a call of `tool`, waiting for a reconnect in progress. */
@@ -587,6 +622,9 @@ export class McpServers {
 		if (this.#session.signal.aborted) return;
 		const registry = this.#options.registry;
 		const wanted = new Set<string>([MCP_EXTENSION]);
+		// Which servers there are, for profiles deciding whether any MCP server is reachable at all.
+		MCP_SERVERS.clear();
+		for (const server of this.#servers) if (isEnabled(server)) MCP_SERVERS.add(server.entry.name);
 		const install = (key: string, built: string, make: () => Extension) => {
 			wanted.add(key);
 			if (this.#installed.get(key) === built) return;

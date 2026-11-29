@@ -145,9 +145,18 @@ whenever it feels like a checkpoint.
 - **home/noghartt/pi-durable**: subagent "profiles" are now agents (personas, `src/agents.ts`) with a
   `profile:` field and narrowing `skills`/`mcp`/`commands`/`tools`; the prompt section is `agents`.
   The conversation switcher moved from `/agents` to `/switch`, and the model's `agents` tool is now
-  `conversations`. MCP tools follow the profile instead of being dropped for agents with a `tools` list;
-  the read-only agents (`explore`, `reviewer`, `scout`, the reviewers, the research agents) get only
-  `readOnlyHint` tools (`mcp: readonly`).
+  `conversations` (old subagents' fixed tool lists are mapped on open). An agent with a `tools` list and
+  no `mcp` field still gets no MCP, as before; the read-only agents (`explore`, `reviewer`, `scout`, the
+  reviewers, the research agents) set `mcp: readonly`, get only `readOnlyHint` tools, and list `codemode`
+  and `tool_search`, which now follow a profile's `tools` rule.
+- **home/noghartt/pi-durable**: profiles hardened before release: a code mode script can no longer run
+  `antigravity-subagent` (only the `subagent` tool may), and the hook checks every nested call against the
+  profile; the MCP resource tools and `mcp_servers` section reach only servers the profile allows; a
+  fresh session follows a `main` profile file; `/profiles use` on a subagent keeps its agent's layers
+  from the snapshot; a bad `--profile` or `--agent` stops the start with an error; a switch asked for
+  while the final answer streams applies before a queued follow-up; forks take the profile as of the
+  fork point; malformed profile and agent fields are rejected, never turned into globs
+  (`docs/pi-durable.md` Profiles).
 - **home/noghartt/pi-durable**: `/fork` lists answers as well as user messages (the tree without tool
   results); Enter on an answer forks just after it.
 - **home/noghartt/pi-durable**: the `codex-reviewer` and `research-critic` profiles run on

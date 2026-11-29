@@ -38,7 +38,15 @@ export type ResolvedProfile = {
 	name: string;
 	/** The agent (persona) the conversation runs as, when one was used. */
 	agent?: string;
+	/** Every rule in effect: the selected profile's, the parent's and the agent's. */
 	layers: Capabilities[];
+	/**
+	 * The agent's own part, as it was when the conversation started: the profile its file names and its narrowing
+	 * fields. A switch replaces only the selected profile; these stay, whatever the agent file says by then.
+	 */
+	agentLayers?: Capabilities[];
+	/** The parent's layers when this conversation was made, for a branch of it, which has no parent to read. */
+	inherited?: Capabilities[];
 };
 
 export interface Profile {
@@ -92,11 +100,27 @@ export const ALWAYS_OFFERED: ReadonlySet<string> = new Set([
 /** Extensions whose tools are how MCP tools are reached (resources, code mode, tool search): kept while any MCP is. */
 const MCP_INFRASTRUCTURE: ReadonlySet<string> = new Set(["mcp", "codemode", "tool-search"]);
 
+/**
+ * Tools only other tools call, by the tools that own them: a nested call of one passes only under its owner, so a code
+ * mode script cannot reach a subagent's agy run (which may write without asking). Code mode's internal tools
+ * (`pi.codemode.*`, a script's `models.classify()`) are its own.
+ */
+const TOOLS_ONLY_OWNERS: ReadonlyMap<string, readonly string[]> = new Map([["antigravity-subagent", ["subagent"]]]);
+const CODEMODE_INTERNAL = "pi.codemode.";
+
+/** The tools that may call a tools-only tool; undefined for one nobody claims, which follows the `tools` rule. */
+export function toolsOnlyOwners(name: string): readonly string[] | undefined {
+	return name.startsWith(CODEMODE_INTERNAL) ? ["codemode"] : TOOLS_ONLY_OWNERS.get(name);
+}
+
 /** An MCP tool as `src/mcp.ts` registered it, by its Durable tool name. */
 export type McpToolInfo = { readonly server: string; readonly tool: string; readonly readOnly: boolean };
 
 /** Filled by `src/mcp.ts` as servers' tools are registered, so filters match the server's own tool names. */
 export const MCP_TOOLS = new Map<string, McpToolInfo>();
+
+/** The MCP servers the session has (also ones with only resources), kept by `src/mcp.ts`. */
+export const MCP_SERVERS = new Set<string>();
 
 const globCache = new Map<string, RegExp>();
 
@@ -142,16 +166,35 @@ export function allowsMcpTool(profile: ResolvedProfile, info: McpToolInfo): bool
 	});
 }
 
-/** Whether a profile may reach some MCP server at all, which decides the resource, code mode and search tools. */
-export function allowsAnyMcp(profile: ResolvedProfile): boolean {
-	return profile.layers.every(
-		(layer) => layer.mcp?.servers === undefined || Object.values(layer.mcp.servers).some((tools) => tools.length > 0),
-	);
+/** Whether every layer lets a conversation reach MCP server `server` at all (its resources, some of its tools). */
+export function allowsMcpServer(profile: ResolvedProfile, server: string): boolean {
+	return profile.layers.every((layer) => {
+		const servers = layer.mcp?.servers;
+		if (servers === undefined) return true;
+		return Object.entries(servers).some(([glob, tools]) => tools.length > 0 && globMatch(glob, server));
+	});
 }
 
 /**
- * Whether a registered tool is offered under a profile. MCP tools follow `mcp`, never `tools`; tools only other tools
- * call (a subagent's agy run, say) are never filtered, since the tool calling them is what the profile decides on.
+ * Whether a profile may reach some MCP server at all, which decides the resource, code mode and search tools: some
+ * server the session has must pass every layer (layers that each allow another server leave none).
+ */
+export function allowsAnyMcp(profile: ResolvedProfile, servers?: Iterable<string>): boolean {
+	if (profile.layers.every((layer) => layer.mcp?.servers === undefined)) return true;
+	const known = new Set(servers ?? [...MCP_SERVERS, ...[...MCP_TOOLS.values()].map((info) => info.server)]);
+	return [...known].some((server) => allowsMcpServer(profile, server));
+}
+
+/** The `tools` rule alone, by name. */
+export function allowsToolName(profile: ResolvedProfile, name: string): boolean {
+	return profile.layers.every((layer) => filterAllows(layer.tools, name));
+}
+
+/**
+ * Whether a registered tool is offered under a profile. MCP tools follow `mcp`, never `tools`; code mode and tool search
+ * need some MCP server and the `tools` rule, the resource tools only a server; tools only other tools call that a tool
+ * owns (a subagent's agy run, code mode's internals) are not filtered, since their owner is what the profile decides
+ * on, and the hook refuses them under any other caller (`src/capabilities.ts`).
  */
 export function allowsTool(
 	profile: ResolvedProfile,
@@ -163,9 +206,12 @@ export function allowsTool(
 	if (mcp !== undefined || extension.startsWith("mcp:")) {
 		return mcp !== undefined && allowsMcpTool(profile, mcp);
 	}
-	if (MCP_INFRASTRUCTURE.has(extension)) return allowsAnyMcp(profile);
-	if (tool.callers !== undefined && !tool.callers.includes("model")) return true;
-	return profile.layers.every((layer) => filterAllows(layer.tools, tool.name));
+	const owned = tool.callers !== undefined && !tool.callers.includes("model") && toolsOnlyOwners(tool.name) !== undefined;
+	if (MCP_INFRASTRUCTURE.has(extension)) {
+		return allowsAnyMcp(profile) && (extension === "mcp" || owned || allowsToolName(profile, tool.name));
+	}
+	if (owned) return true;
+	return allowsToolName(profile, tool.name);
 }
 
 /** The installed tools a profile leaves out, for the conversation's `tools` filter; sorted, so equal sets compare equal. */
@@ -189,17 +235,36 @@ export function intersect(outer: ResolvedProfile, inner: ResolvedProfile): Resol
 		seen.add(key);
 		layers.push(layer);
 	}
-	return { name: inner.name, ...(inner.agent === undefined ? {} : { agent: inner.agent }), layers };
+	return {
+		name: inner.name,
+		...(inner.agent === undefined ? {} : { agent: inner.agent }),
+		layers,
+		...(inner.agentLayers === undefined ? {} : { agentLayers: inner.agentLayers }),
+		...(inner.inherited === undefined ? {} : { inherited: inner.inherited }),
+	};
+}
+
+/** Layers kept once each, without empty ones. */
+export function dedupeLayers(layers: readonly Capabilities[]): Capabilities[] {
+	return intersect({ name: "", layers: [...layers] }, { name: "", layers: [] }).layers;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------------------------------------------------
 
+/** A YAML list of strings, or one comma-separated string. Anything else (a number, a mapping in the list) is an error. */
 function names(value: unknown, field: string): string[] {
 	const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : undefined;
-	if (items === undefined) throw new Error(`${field} must be a list of names or globs`);
-	return items.map((item) => String(item).trim()).filter(Boolean);
+	if (items === undefined) throw new Error(`${field} must be a list of names or globs, not ${JSON.stringify(value)}`);
+	return items
+		.map((item, index) => {
+			if (typeof item !== "string") throw new Error(`${field}[${index}] must be a name or glob, not ${JSON.stringify(item)}`);
+			const name = item.trim();
+			if (name === "" && Array.isArray(value)) throw new Error(`${field}[${index}] is empty`);
+			return name;
+		})
+		.filter(Boolean);
 }
 
 /**
@@ -208,8 +273,8 @@ function names(value: unknown, field: string): string[] {
  */
 export function parseGlobFilter(value: unknown, field: string): GlobFilter {
 	if (value === "*" || value === "all") return {};
-	if (value === "none" || value === null) return { allow: [] };
-	if (typeof value === "object" && !Array.isArray(value)) {
+	if (value === "none") return { allow: [] };
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
 		const record = value as Record<string, unknown>;
 		for (const key of Object.keys(record)) {
 			if (key !== "allow" && key !== "deny") throw new Error(`${field} takes allow and deny, not ${key}`);
@@ -225,9 +290,9 @@ export function parseGlobFilter(value: unknown, field: string): GlobFilter {
 /** An mcp field: `"*"`, `none`, `readonly`, or servers mapped to `"*"` or tool globs. */
 export function parseMcpFilter(value: unknown, field = "mcp"): McpFilter {
 	if (value === "*" || value === "all") return {};
-	if (value === "none" || value === null) return { servers: {} };
+	if (value === "none") return { servers: {} };
 	if (value === "readonly" || value === "read-only") return { readOnly: true };
-	if (typeof value !== "object" || Array.isArray(value)) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
 		throw new Error(`${field} must be "*", none, readonly, or servers mapped to "*" or tool globs`);
 	}
 	const servers: Record<string, string[]> = {};
@@ -237,14 +302,26 @@ export function parseMcpFilter(value: unknown, field = "mcp"): McpFilter {
 	return { servers };
 }
 
-/** The capability fields of a profile file or an agent's frontmatter; only those present. */
+/**
+ * The capability fields of a profile file or an agent's frontmatter; only those present. A key without a value
+ * (`tools:`) counts as absent: everything, or what the profile inherits.
+ */
 export function parseCapabilities(meta: Record<string, unknown>): Capabilities {
+	const given = (key: string) => meta[key] !== undefined && meta[key] !== null;
 	return {
-		...(meta.skills === undefined ? {} : { skills: parseGlobFilter(meta.skills, "skills") }),
-		...(meta.commands === undefined ? {} : { commands: parseGlobFilter(meta.commands, "commands") }),
-		...(meta.tools === undefined ? {} : { tools: parseGlobFilter(meta.tools, "tools") }),
-		...(meta.mcp === undefined ? {} : { mcp: parseMcpFilter(meta.mcp) }),
+		...(given("skills") ? { skills: parseGlobFilter(meta.skills, "skills") } : {}),
+		...(given("commands") ? { commands: parseGlobFilter(meta.commands, "commands") } : {}),
+		...(given("tools") ? { tools: parseGlobFilter(meta.tools, "tools") } : {}),
+		...(given("mcp") ? { mcp: parseMcpFilter(meta.mcp) } : {}),
 	};
+}
+
+/** An optional string field (absent or empty: undefined); anything but a string is an error. */
+export function stringField(meta: Record<string, unknown>, key: string): string | undefined {
+	const value = meta[key];
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "string") throw new Error(`${key} must be a string, not ${JSON.stringify(value)}`);
+	return value.trim() || undefined;
 }
 
 type RawProfile = { name: string; description: string; extends?: string; own: Capabilities; source: string };
@@ -260,22 +337,26 @@ function parseProfileFile(path: string): RawProfile | string {
 	} catch (error) {
 		return `${path}: ${error instanceof Error ? error.message : String(error)}`;
 	}
-	const name = String(meta.name ?? basename(path, extname(path))).trim();
-	if (!NAME.test(name)) return `${path}: invalid name "${name}"`;
 	const known = new Set(["name", "description", "extends", "skills", "mcp", "commands", "tools"]);
 	const unknown = Object.keys(meta).filter((key) => !known.has(key));
 	if (unknown.length > 0) return `${path}: unknown field ${unknown.join(", ")}`;
 	let own: Capabilities;
+	let name: string;
+	let description: string | undefined;
+	let extended: string | undefined;
 	try {
+		name = stringField(meta, "name") ?? basename(path, extname(path));
+		description = stringField(meta, "description");
+		extended = stringField(meta, "extends");
 		own = parseCapabilities(meta);
 	} catch (error) {
 		return `${path}: ${error instanceof Error ? error.message : String(error)}`;
 	}
-	const extended = meta.extends === undefined ? undefined : String(meta.extends).trim();
+	if (!NAME.test(name)) return `${path}: invalid name "${name}"`;
 	if (name === MAIN_PROFILE && extended !== undefined) return `${path}: main extends nothing`;
 	return {
 		name,
-		description: String(meta.description ?? "").trim(),
+		description: description ?? "",
 		...(name === MAIN_PROFILE ? {} : { extends: extended ?? MAIN_PROFILE }),
 		own,
 		source: path,

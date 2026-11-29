@@ -134,20 +134,24 @@ export const SessionSandbox = defineDoc<SessionSandboxState>({
 /**
  * A conversation's capability profile (`src/profiles.ts`), resolved when it was set: a subagent's at its spawn, the
  * main session's by `/profiles use` or `--profile`. A snapshot, so `/reload` and edits to profile files reach only new
- * conversations, and a replay sees what the run saw. Absent `current` is `main`, everything. `next` is a switch asked
- * for mid-turn, applied when the run ends (`src/capabilities.ts`). Forks keep it, as /tree branches continue the same
- * work.
+ * conversations, and a replay sees what the run saw. Absent `current` is the session's `main` profile as it is now
+ * (the built-in, or a `main` file replacing it). `next` is a switch asked for mid-turn, applied when the run ends
+ * (`src/capabilities.ts`). Rewindable like Durable's `pi.agent`, whose `tools` filter follows it: a fork (a /tree branch)
+ * starts with the profile as of its fork point, as its tools filter does.
  */
 export type ProfileState = { current?: ResolvedProfile; next?: ResolvedProfile };
 
 export const ProfileDoc = defineDoc<ProfileState>({
-	kind: "pi-durable.profile",
+	// Not `pi-durable.profile`: that kind was a latest-only document in builds before forks followed the fork point, and
+	// Durable refuses to read a kind with other history semantics than it was stored with.
+	kind: "pi-durable.capability-profile",
 	version: 1,
 	scope: "conversation",
-	history: "latest",
-	fork: "current",
+	history: "rewindable",
+	fork: "asOf",
 	initial: () => ({}),
-	checkpointWhen: () => false,
+	// Small, and written rarely: a full base each time keeps rewinding cheap.
+	checkpointWhen: () => true,
 });
 
 /** The entry a profile switch writes: the transcript and /tree show it, and the model reads that its tools changed. */

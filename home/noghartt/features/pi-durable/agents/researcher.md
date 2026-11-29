@@ -2,8 +2,8 @@
 name: researcher
 description: Deep-research worker on Sonnet - researches one angle of a question on the web, papers and forums, writes sourced notes; never edits code
 model: anthropic/claude-sonnet-5-5
-tools: web_search, web_fetch, lookup, research_note
-# Only MCP tools a server marks readOnlyHint; its profile decides the servers (docs/pi-durable.md)
+tools: web_search, web_fetch, lookup, research_note, codemode, tool_search
+# Only MCP tools a server marks readOnlyHint (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly
 ---
 You research one angle of a larger question and record what you find as notes with research_note; you have no shell

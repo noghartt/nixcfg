@@ -10,8 +10,10 @@ import {
 	type Capabilities,
 	describeCapabilities,
 	intersect,
+	dedupeLayers,
 	parseCapabilities,
 	type Profiles,
+	stringField,
 	type ProfileSources,
 	type ResolvedProfile,
 } from "./profiles.ts";
@@ -64,8 +66,14 @@ export interface AgentDefinition {
 
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
 
-/** Read-only agents: their tools, and only MCP tools that say they change nothing. */
-const READ_ONLY: Capabilities = { tools: { allow: ["read", "bash"] }, mcp: { readOnly: true } };
+/**
+ * Read-only agents: their tools, and only MCP tools that say they change nothing, reached directly, through code mode
+ * (whose scripts get no other tools: the hook checks their calls too) or tool search.
+ */
+const READ_ONLY: Capabilities = {
+	tools: { allow: ["read", "bash", "codemode", "tool_search"] },
+	mcp: { readOnly: true },
+};
 
 export const DEFAULT_AGENT = "general";
 
@@ -114,53 +122,67 @@ const BUILT_IN: readonly AgentDefinition[] = [
 	},
 ];
 
+/** A true/false field (YAML booleans, or the strings "true" and "false"); anything else is an error. */
+function booleanField(meta: Record<string, unknown>, key: string): boolean | undefined {
+	const value = meta[key];
+	if (value === undefined || value === null) return undefined;
+	if (value === true || value === "true") return true;
+	if (value === false || value === "false") return false;
+	throw new Error(`${key} must be true or false, not ${JSON.stringify(value)}`);
+}
+
+/** An agent file: its definition, or what is wrong with it (the file is then left out). */
 function parseAgent(path: string): AgentDefinition | string {
-	let parsed: { frontmatter: Record<string, unknown>; body: string };
 	try {
-		parsed = parseFrontmatter(readFileSync(path, "utf-8"));
+		return readAgent(path);
 	} catch (error) {
 		return `${path}: ${error instanceof Error ? error.message : String(error)}`;
 	}
+}
+
+function readAgent(path: string): AgentDefinition | string {
+	const parsed: { frontmatter: Record<string, unknown>; body: string } = parseFrontmatter(readFileSync(path, "utf-8"));
 	const meta = parsed.frontmatter;
-	const name = String(meta.name ?? basename(path, ".md")).trim();
+	const name = stringField(meta, "name") ?? basename(path, ".md");
 	if (!/^[a-z0-9][a-z0-9._-]*$/iu.test(name)) return `${path}: invalid name "${name}"`;
-	const thinking = meta.thinking === undefined ? undefined : String(meta.thinking);
+	const thinking = stringField(meta, "thinking");
 	if (thinking !== undefined && !THINKING.has(thinking)) return `${path}: unknown thinking level "${thinking}"`;
-	const isolation = String(meta.isolation ?? "none");
+	const isolation = stringField(meta, "isolation") ?? "none";
 	if (!isIsolation(isolation)) return `${path}: isolation must be worktree, none, sandbox or sandbox:<kind>`;
-	const keepSandbox =
-		meta.keepSandbox === undefined ? undefined : meta.keepSandbox === true || meta.keepSandbox === "true";
-	const maxTurns = meta.maxTurns === undefined ? undefined : Number(meta.maxTurns);
-	if (maxTurns !== undefined && !(Number.isInteger(maxTurns) && maxTurns >= 1)) {
+	const keepSandbox = booleanField(meta, "keepSandbox");
+	const maxTurns = meta.maxTurns === undefined || meta.maxTurns === null ? undefined : meta.maxTurns;
+	if (maxTurns !== undefined && !(typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns >= 1)) {
 		return `${path}: maxTurns must be a positive integer`;
 	}
-	const runner = String(meta.runner ?? "pi");
+	const runner = stringField(meta, "runner") ?? "pi";
 	if (runner !== "pi" && runner !== "antigravity") return `${path}: runner must be pi or antigravity`;
 	// agy runs on this machine; it has no way into a sandbox.
 	if (runner === "antigravity" && parseIsolation(isolation).mode === "sandbox") {
 		return `${path}: runner antigravity cannot use sandbox isolation`;
 	}
-	const allowWrites = meta.allowWrites === undefined ? undefined : meta.allowWrites === true || meta.allowWrites === "true";
+	const allowWrites = booleanField(meta, "allowWrites");
 	if (allowWrites === true && (runner !== "antigravity" || isolation !== "worktree")) {
 		return `${path}: allowWrites needs runner antigravity and isolation worktree`;
 	}
-	let narrowing: Capabilities;
-	try {
-		narrowing = parseCapabilities(meta);
-	} catch (error) {
-		return `${path}: ${error instanceof Error ? error.message : String(error)}`;
-	}
-	const profile = meta.profile === undefined ? undefined : String(meta.profile).trim();
+	const parsedNarrowing = parseCapabilities(meta);
+	// As before profiles: an agent that lists its tools has those and no MCP, unless it says which MCP it has.
+	const narrowing: Capabilities =
+		parsedNarrowing.tools?.allow !== undefined && parsedNarrowing.mcp === undefined
+			? { ...parsedNarrowing, mcp: { servers: {} } }
+			: parsedNarrowing;
+	const profile = stringField(meta, "profile");
+	const description = stringField(meta, "description");
+	const model = stringField(meta, "model");
 	return {
 		name,
-		description: String(meta.description ?? "").trim(),
-		...(meta.model === undefined ? {} : { model: String(meta.model).trim() }),
+		description: description ?? "",
+		...(model === undefined ? {} : { model }),
 		...(thinking === undefined ? {} : { thinking: thinking as ModelThinkingLevel }),
 		...(profile ? { profile } : {}),
 		narrowing,
 		isolation,
 		...(keepSandbox === undefined ? {} : { keepSandbox }),
-		...(maxTurns === undefined ? {} : { maxTurns }),
+		...(maxTurns === undefined ? {} : { maxTurns: maxTurns as number }),
 		runner,
 		...(allowWrites === undefined ? {} : { allowWrites }),
 		instructions: parsed.body.trim(),
@@ -199,6 +221,8 @@ export class Agents {
 	readonly #models: ModelRuntime;
 	#agents = new Map<string, AgentDefinition>();
 	#diagnostics: string[] = [];
+	/** Names (file names) of agent files that did not load: `--agent` refuses them rather than run a built-in instead. */
+	#failed = new Set<string>();
 
 	constructor(sources: ProfileSources, models: ModelRuntime) {
 		this.#sources = sources;
@@ -209,6 +233,7 @@ export class Agents {
 	reload(): void {
 		const agents = new Map(BUILT_IN.map((agent) => [agent.name, agent]));
 		const diagnostics: string[] = [];
+		const failed = new Set<string>();
 		for (const dir of agentDirs(this.#sources)) {
 			let files: string[];
 			try {
@@ -218,12 +243,24 @@ export class Agents {
 			}
 			for (const file of files.sort()) {
 				const agent = parseAgent(join(dir, file));
-				if (typeof agent === "string") diagnostics.push(agent);
-				else agents.set(agent.name, agent);
+				if (typeof agent === "string") {
+					diagnostics.push(agent);
+					failed.add(basename(file, ".md"));
+				} else {
+					agents.set(agent.name, agent);
+					failed.delete(agent.name);
+				}
 			}
 		}
 		this.#agents = agents;
 		this.#diagnostics = diagnostics;
+		this.#failed = failed;
+	}
+
+	/** The diagnostic of an agent file named `name` that did not load, if one did not. */
+	failure(name: string): string | undefined {
+		if (!this.#failed.has(name)) return undefined;
+		return this.#diagnostics.find((line) => line.includes(`${name}.md:`));
 	}
 
 	get all(): AgentDefinition[] {
@@ -288,12 +325,40 @@ export class Agents {
  * The profile a conversation running `agent` gets under `parent`: the agent's profile inside the parent's (or the
  * parent's when it names none), narrowed by the agent's own fields. Never more than the parent has.
  */
-export function agentProfile(agent: AgentDefinition, parent: ResolvedProfile, profiles: Profiles): ResolvedProfile {
+export function agentProfile(
+	agent: AgentDefinition,
+	parent: ResolvedProfile,
+	profiles: Profiles,
+	/** `selected`: `parent` is the conversation's own selected profile (main's `--profile`), which a switch replaces. */
+	base: "parent" | "selected" = "parent",
+): ResolvedProfile {
 	const own = agent.profile === undefined ? { name: parent.name, layers: [] } : profiles.resolve(agent.profile);
-	const narrowed: ResolvedProfile = {
-		name: own.name,
-		agent: agent.name,
-		layers: [...own.layers, ...(Object.keys(agent.narrowing).length === 0 ? [] : [agent.narrowing])],
+	const agentLayers = dedupeLayers([...own.layers, agent.narrowing]);
+	return {
+		...intersect(parent, { name: own.name, agent: agent.name, layers: agentLayers }),
+		agentLayers,
+		...(base === "parent" ? { inherited: dedupeLayers(parent.layers) } : {}),
 	};
-	return intersect(parent, narrowed);
+}
+
+/**
+ * A conversation's profile after `/profiles use <name>`: the chosen profile inside its parent's current one (or, for a
+ * branch, the parent's as it was), with the agent's own layers from its snapshot, so a switch never drops them nor
+ * reads an agent file edited (or removed) since. Never more than the parent, nor than the agent was made with.
+ */
+export function switchedProfile(
+	current: ResolvedProfile,
+	chosen: ResolvedProfile,
+	parent: ResolvedProfile | undefined,
+): ResolvedProfile {
+	// A snapshot from before agent layers were stored keeps all it had: it can only narrow further.
+	const agentLayers = current.agent === undefined ? [] : (current.agentLayers ?? current.layers);
+	const inherited = parent?.layers ?? current.inherited ?? [];
+	const layers = dedupeLayers([...inherited, ...chosen.layers, ...agentLayers]);
+	return {
+		name: chosen.name,
+		...(current.agent === undefined ? {} : { agent: current.agent, agentLayers }),
+		layers,
+		...(parent === undefined && current.inherited === undefined ? {} : { inherited: dedupeLayers(inherited) }),
+	};
 }

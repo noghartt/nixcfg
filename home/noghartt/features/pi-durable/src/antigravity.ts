@@ -230,13 +230,14 @@ async function runAgy(run: AgyRun, api: ToolExecutionApi, context: Context) {
 	};
 }
 
-/** Name of the tools-only tool behind subagent profiles with `runner: antigravity`. */
+/** Name of the tools-only tool behind agents with `runner: antigravity`. */
 export const AGY_SUBAGENT_TOOL = "antigravity-subagent";
 
 /**
  * `allowWrites` asks through `approvals`, which the TUI answers; without it the call is refused. The tools-only
- * `antigravity-subagent` never asks: the subagent tool calls it for a profile the user wrote, whose `allowWrites`
- * is that consent, and the model is never offered it.
+ * `antigravity-subagent` never asks: the subagent tool calls it for an agent the user wrote, whose `allowWrites`
+ * is that consent; the model is never offered it, and no other caller (a code mode script) may run it
+ * (`src/capabilities.ts`).
  */
 export function createAntigravity(approvals: Approvals): Extension {
 	return defineExtension({
@@ -301,7 +302,7 @@ export function createAntigravity(approvals: Approvals): Extension {
 			}),
 			defineTool({
 				name: AGY_SUBAGENT_TOOL,
-				description: "An Antigravity subagent run for a profile with runner antigravity; called by the subagent tool.",
+				description: "An Antigravity subagent run for an agent with runner antigravity; called by the subagent tool.",
 				callers: ["tools"],
 				parameters: obj({
 					task: str(),

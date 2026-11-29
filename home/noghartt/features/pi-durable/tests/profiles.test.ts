@@ -22,7 +22,7 @@ const AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-durable-profiles-agent-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 
 const { Agents, agentProfile } = await import("./agents.ts");
-const { applyProfile, createCapabilities, PROFILE_SWITCHING } = await import("./capabilities.ts");
+const { applyProfile, createCapabilities } = await import("./capabilities.ts");
 const {
 	allowsCommand,
 	allowsMcpTool,
@@ -137,7 +137,7 @@ test("profiles: globs, filters, MCP rules and the session command exemption", ()
 test("profiles: narrowing and intersection never give more than the parent; tools are filtered by kind", () => {
 	const sources = definitions({
 		"profiles/web.yaml": "tools: [read, web_*]\nmcp: { linear: '*' }\n",
-		"agents/researcher.md": "---\nname: researcher\nprofile: web\ntools: web_search\n---\nResearch.\n",
+		"agents/researcher.md": "---\nname: researcher\nprofile: web\ntools: web_search\nmcp: '*'\n---\nResearch.\n",
 		"agents/reader.md": "---\nname: reader\ntools: read, bash, write\nmcp: readonly\nskills: [research]\n---\nRead.\n",
 		"agents/broken.md": "---\nname: broken\nmcp: 7\n---\n",
 	});
@@ -145,7 +145,11 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 	const agents = new Agents(sources, undefined as never);
 	assert.match(agents.diagnostics.join("\n"), /broken\.md: mcp must be/u);
 	const explore = agents.get("explore");
-	assert.deepEqual(explore.narrowing, { tools: { allow: ["read", "bash"] }, mcp: { readOnly: true } }, "built-in read-only agents");
+	assert.deepEqual(
+		explore.narrowing,
+		{ tools: { allow: ["read", "bash", "codemode", "tool_search"] }, mcp: { readOnly: true } },
+		"built-in read-only agents",
+	);
 
 	// No profile: the parent's, narrowed.
 	const parent = { name: "outer", layers: [parseCapabilities({ tools: ["read", "bash"] })] };
@@ -184,9 +188,13 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 		{ extension: { name: "messaging" }, tool: tool("conversations") },
 	];
 	assert.deepEqual(deniedTools(UNRESTRICTED, installed), []);
-	assert.deepEqual(deniedTools(underMain, installed), ["bash", "mcp__github__get_pr", "read"], "linear's tools stay: mcp is not tools");
+	assert.deepEqual(
+		deniedTools(underMain, installed),
+		["bash", "codemode", "mcp__github__get_pr", "read"],
+		"linear's tools stay: mcp is not tools; code mode needs the tools rule too",
+	);
 	const readOnly = agentProfile(agents.get("reader"), UNRESTRICTED, profiles);
-	assert.deepEqual(deniedTools(readOnly, installed), ["mcp__linear__create_issue"]);
+	assert.deepEqual(deniedTools(readOnly, installed), ["codemode", "mcp__linear__create_issue"]);
 	const noMcp = { name: "n", layers: [parseCapabilities({ mcp: "none" })] };
 	assert.deepEqual(deniedTools(noMcp, installed), ["codemode", "mcp__github__get_pr", "mcp__linear__create_issue", "mcp__linear__list_issues"]);
 });
@@ -360,7 +368,6 @@ test("the skills section and a switch asked for mid-turn follow the profile; the
 	await harness.commit(async (tx) => {
 		(await tx.doc(ProfileDoc, root.id)).next = narrow;
 	}, context);
-	registry.install(PROFILE_SWITCHING);
 	release();
 	await first.wait(context);
 	// The answer settles the input; the run itself ends after its after-run step.
@@ -375,7 +382,6 @@ test("the skills section and a switch asked for mid-turn follow the profile; the
 	const marker = entries.find((entry) => entry.kind === PROFILE_KIND);
 	assert.ok(marker !== undefined, "the switch is an entry in the conversation");
 	assert.ok(entries.indexOf(marker!) > entries.findIndex((entry) => JSON.stringify(entry.model).includes("first")), "after the answer");
-	registry.uninstall(PROFILE_SWITCHING);
 	await (await root.submit({ type: "input", content: "again" }, context)).wait(context);
 	const last = prompts.at(-1)!;
 	assert.match(last, /alpha/u);
@@ -447,4 +453,443 @@ test("a tool the profile denies but the filter still enables (a server that just
 	await ask("try bash");
 	assert.match((await results()).join("\n"), /bash is not in this conversation's profile \(reader\)/u);
 	await harness.close(context);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Regressions found in review
+// ---------------------------------------------------------------------------------------------------------------------
+
+const { switchedProfile } = await import("./agents.ts");
+const { allowsAnyMcp, allowsMcpServer, MCP_SERVERS, parseGlobFilter } = await import("./profiles.ts");
+const { listSessions, writeMeta } = await import("./sessions.ts");
+const { resolveStartup } = await import("./runtime.ts");
+
+test("parsing is strict: non-string list members and wrong field types are diagnostics, never globs", () => {
+	const profiles = new Profiles(
+		definitions({
+			"profiles/object.yaml": "tools: [{ name: write }]\n",
+			"profiles/number.yaml": "skills: [1]\n",
+			"profiles/server.yaml": "mcp: { github: [{ tool: x }] }\n",
+			"profiles/named.yaml": "name: 5\n",
+			"profiles/described.yaml": "description: [a]\n",
+			"profiles/blank.yaml": "tools:\n",
+			"profiles/ok.yaml": "tools: [read, 'web_*']\n",
+		}),
+	);
+	for (const name of ["object", "number", "server", "named", "described"]) assert.equal(profiles.has(name), false, name);
+	const problems = profiles.diagnostics.join("\n");
+	assert.match(problems, /object\.yaml: tools\[0\] must be a name or glob/u);
+	assert.match(problems, /number\.yaml: skills\[0\] must be a name or glob/u);
+	assert.match(problems, /server\.yaml: mcp\.github\[0\] must be a name or glob/u);
+	assert.match(problems, /named\.yaml: name must be a string/u);
+	assert.match(problems, /described\.yaml: description must be a string/u);
+	assert.deepEqual(profiles.get("blank").capabilities, {}, "an empty key is as if absent");
+	assert.deepEqual(profiles.get("ok").capabilities.tools, { allow: ["read", "web_*"] });
+	assert.throws(() => parseGlobFilter(true, "tools"), /tools must be a list/u);
+	assert.throws(() => parseGlobFilter({ allow: [{ a: 1 }] }, "tools"), /tools\.allow\[0\] must be a name or glob/u);
+
+	const agents = new Agents(
+		definitions({
+			"agents/objects.md": "---\nname: objects\ntools:\n  - name: write\n---\n",
+			"agents/keep.md": "---\nname: keep\nkeepSandbox: yes please\n---\n",
+			"agents/turns.md": "---\nname: turns\nmaxTurns: lots\n---\n",
+			"agents/empty.md": "---\nname: empty\ntools:\n---\nAll tools.\n",
+			"agents/listed.md": "---\nname: listed\ntools: read, bash\n---\n",
+			"agents/listed-mcp.md": "---\nname: listed-mcp\ntools: read\nmcp: readonly\n---\n",
+			"agents/star.md": "---\nname: star\ntools: '*'\n---\n",
+		}),
+		undefined as never,
+	);
+	const agentProblems = agents.diagnostics.join("\n");
+	assert.match(agentProblems, /objects\.md: tools\[0\] must be a name or glob/u);
+	assert.match(agentProblems, /keep\.md: keepSandbox must be true or false/u);
+	assert.match(agentProblems, /turns\.md: maxTurns must be a positive integer/u);
+	for (const name of ["objects", "keep", "turns"]) assert.equal(agents.find(name), undefined, name);
+	assert.match(agents.failure("objects") ?? "", /tools\[0\]/u, "--agent can tell a broken file from a missing one");
+	// As before profiles: `tools:` without a value is every tool; a tools list without `mcp:` has no MCP.
+	assert.deepEqual(agents.get("empty").narrowing, {});
+	assert.deepEqual(agents.get("listed").narrowing, { tools: { allow: ["read", "bash"] }, mcp: { servers: {} } });
+	assert.deepEqual(agents.get("listed-mcp").narrowing, { tools: { allow: ["read"] }, mcp: { readOnly: true } });
+	assert.deepEqual(agents.get("star").narrowing, { tools: {} }, "every tool, so MCP as its profile has it");
+});
+
+test("MCP: a server must survive every layer; code mode and tool search follow the tools rule too", () => {
+	const both = { name: "b", layers: [parseCapabilities({ mcp: { github: "*" } }), parseCapabilities({ mcp: { linear: "*" } })] };
+	assert.equal(allowsAnyMcp(both, ["github", "linear"]), false, "each layer allows a server the other does not");
+	assert.equal(allowsMcpServer(both, "github"), false);
+	const overlap = { name: "o", layers: [parseCapabilities({ mcp: { "git*": "*" } }), parseCapabilities({ mcp: { github: ["get_*"] } })] };
+	assert.equal(allowsAnyMcp(overlap, ["github", "gitlab"]), true);
+	assert.equal(allowsMcpServer(overlap, "gitlab"), false);
+	assert.equal(allowsAnyMcp(UNRESTRICTED, []), true);
+
+	MCP_SERVERS.add("github");
+	const tool = (name: string, callers?: string[]) => ({ name, ...(callers === undefined ? {} : { callers }) });
+	const readOnly = { name: "r", layers: [parseCapabilities({ tools: ["read"], mcp: "*" })] };
+	assert.equal(allowsTool(readOnly, tool("codemode"), "codemode"), false, "code mode runs tools: it needs the tools rule");
+	assert.equal(allowsTool(readOnly, tool("tool_search"), "tool-search"), false);
+	assert.equal(allowsTool(readOnly, tool("list_mcp_resources"), "mcp"), true, "resource tools follow mcp only");
+	const withCode = { name: "c", layers: [parseCapabilities({ tools: ["read", "codemode"], mcp: "*" })] };
+	assert.equal(allowsTool(withCode, tool("codemode"), "codemode"), true);
+	assert.equal(allowsTool(both, tool("codemode"), "codemode"), false, "no server survives");
+	// Tools-only tools: kept when a tool owns them (the hook checks the caller); an unclaimed one follows the tools rule.
+	assert.equal(allowsTool(readOnly, tool("antigravity-subagent", ["tools"]), "antigravity"), true);
+	assert.equal(allowsTool(readOnly, tool("someone-elses", ["tools"]), "other"), false);
+});
+
+/** The beforeTool hook of a capabilities extension, called as Durable calls it, on documents we hand it. */
+function beforeToolOf(registry: ReturnType<typeof createRegistry>) {
+	const extension = createCapabilities(registry);
+	const handlers = extension.hooks!.find((each) => each.task === "pi.tool")!.handlers as {
+		beforeTool: (call: unknown, api: unknown, context: unknown) => Promise<{ block?: string } | undefined>;
+	};
+	return (call: { name: string; parent?: number }, docs: { profile?: unknown; live?: unknown }) =>
+		handlers.beforeTool(
+			{
+				id: "c",
+				name: call.name,
+				arguments: {},
+				...(call.parent === undefined ? {} : { parent: { taskId: call.parent, callId: "p" } }),
+			},
+			{
+				conversationId: 1,
+				snapshot: async (token: { definition?: { kind: string }; kind?: string }) => {
+					const kind = token.definition?.kind ?? token.kind;
+					if (kind === "pi.live") return docs.live;
+					if (kind === ProfileDoc.definition.kind) return docs.profile;
+					return undefined;
+				},
+			},
+			context,
+		);
+}
+
+test("the hook: a tools-only tool runs only under its owner, and nested calls follow the profile's tools rule", async () => {
+	const registry = createRegistry();
+	registry.install(CodingTools);
+	const tools = (name: string, list: { name: string; callers?: ("model" | "tools")[] }[]) =>
+		defineExtension({
+			name,
+			tools: list.map((spec) =>
+				defineTool({
+					name: spec.name,
+					description: spec.name,
+					parameters: obj({}),
+					...(spec.callers === undefined ? {} : { callers: spec.callers }),
+					execute: async () => ({ output: [{ type: "text", text: "ran" }] }),
+				}),
+			),
+		});
+	registry.install(tools("antigravity", [{ name: "antigravity-subagent", callers: ["tools"] }]));
+	registry.install(tools("codemode", [{ name: "codemode", callers: ["model"] }]));
+	registry.install(tools("orchestration", [{ name: "subagent" }]));
+	const beforeTool = beforeToolOf(registry);
+	// A codemode call (task 10) and, nested in a parallel call, a subagent call (task 11).
+	const live = {
+		tools: [{ callId: "a", name: "codemode", status: "running", taskId: 10 }],
+		nestedTools: [{ callId: "b/t0", name: "subagent", status: "running", taskId: 11, parentTaskId: 12, parentCallId: "b", arguments: {} }],
+	};
+	// Unrestricted, still: from a script it would write without the approval `antigravity` asks for.
+	const fromScript = await beforeTool({ name: "antigravity-subagent", parent: 10 }, { live });
+	assert.match(fromScript?.block ?? "", /antigravity-subagent is called only by subagent, not by codemode/u);
+	assert.equal(await beforeTool({ name: "antigravity-subagent", parent: 11 }, { live }), undefined, "the subagent tool's own call");
+	assert.ok((await beforeTool({ name: "antigravity-subagent", parent: 99 }, { live }))?.block, "an unknown caller is refused");
+	const reader = { current: { name: "reader", layers: [parseCapabilities({ tools: ["read", "codemode"], mcp: "*" })] } };
+	assert.ok((await beforeTool({ name: "antigravity-subagent", parent: 10 }, { live, profile: reader }))?.block);
+	// A script's nested calls follow the tools rule like the model's own.
+	assert.match((await beforeTool({ name: "write", parent: 10 }, { live, profile: reader }))?.block ?? "", /not in this conversation's profile \(reader\)/u);
+	assert.equal(await beforeTool({ name: "read", parent: 10 }, { live, profile: reader }), undefined);
+	// A tool installed after the filter was computed (sandbox_run after /sandbox) is refused before reconcile catches up.
+	registry.install(tools("sandbox-tools", [{ name: "sandbox_run" }]));
+	assert.ok((await beforeTool({ name: "sandbox_run" }, { live, profile: reader }))?.block);
+	assert.ok((await beforeTool({ name: "sandbox_run", parent: 10 }, { live, profile: reader }))?.block);
+	assert.equal(await beforeTool({ name: "sandbox_run" }, { live }), undefined, "main still has everything");
+});
+
+test("a switch asked for while the final answer streams applies before a queued follow-up starts its run", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-durable-profiles-queued-"));
+	const faux = fauxProvider();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const registry = createRegistry();
+	registry.install(CodingTools);
+	registry.install(createCapabilities(registry));
+	let release!: () => void;
+	const released = new Promise<void>((resolve) => (release = resolve));
+	let streaming!: () => void;
+	const started = new Promise<void>((resolve) => (streaming = resolve));
+	const toolSets: string[][] = [];
+	let requests = 0;
+	faux.setResponses(
+		Array.from({ length: 6 }, () => (async (input) => {
+			toolSets.push(offered(input.messages));
+			requests++;
+			if (requests === 1) {
+				// The final answer of the first run, held while it "streams".
+				streaming();
+				await released;
+				return fauxAssistantMessage("first");
+			}
+			return fauxAssistantMessage(`answer ${requests}`);
+		}) as Step),
+	);
+	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "s.sqlite")), { models, registry }, context);
+	try {
+		const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
+		harness.resume();
+		const first = await root.submit({ type: "input", content: "go" }, context);
+		await started;
+		// As /profiles use while busy: the switch waits in `next`; then a follow-up queues behind the run.
+		const narrow = { name: "narrow", layers: [parseCapabilities({ tools: ["read"] })] };
+		await harness.commit(async (tx) => {
+			(await tx.doc(ProfileDoc, root.id)).next = narrow;
+		}, context);
+		const queued = await root.submit({ type: "input", content: "again", whenBusy: "followUp" }, context);
+		release();
+		await first.wait(context);
+		await queued.wait(context);
+		assert.equal((await harness.snapshot(ProfileDoc, root.id, context))?.current?.name, "narrow");
+		assert.ok(toolSets[0]!.includes("bash"), "the run it was asked in kept its tools");
+		assert.deepEqual(toolSets[1], ["read"], "the queued follow-up's run already has the new profile");
+		const entries = (await root.entries({ order: "ascending" }, 50, undefined, context)).items;
+		const at = (match: (entry: (typeof entries)[number]) => boolean) => entries.findIndex(match);
+		const marker = at((entry) => entry.kind === PROFILE_KIND);
+		assert.ok(marker > at((entry) => entry.kind === "pi.assistant" && JSON.stringify(entry.model).includes("first")), "after the answer");
+		assert.ok(marker < at((entry) => entry.kind === "pi.user" && JSON.stringify(entry.model).includes("again")), "before the follow-up");
+	} finally {
+		await harness.close(context);
+	}
+});
+
+test("a fork's profile and tools filter are both as of its fork point", async () => {
+	const { harness, root } = await session({}, { main: [fauxAssistantMessage("one"), fauxAssistantMessage("two")], child: [] });
+	try {
+		const reader = { name: "reader", layers: [parseCapabilities({ tools: ["read"] })] };
+		await harness.commit((tx) => applyProfile(tx, root.id, reader, (inner, draft) => root.submit(inner, draft), Date.now()), context);
+		await (await root.submit({ type: "input", content: "first" }, context)).wait(context);
+		const forkPoint = (await root.entries({}, 1, undefined, context)).items[0]!.id;
+		await harness.commit((tx) => applyProfile(tx, root.id, UNRESTRICTED, (inner, draft) => root.submit(inner, draft), Date.now()), context);
+		const branch = await root.fork(forkPoint, { ownership: { kind: "ownerless" } }, context);
+		assert.equal((await harness.snapshot(ProfileDoc, branch.id, context))?.current?.name, "reader");
+		assert.ok(((await harness.snapshot(AgentDoc, branch.id, context))?.tools as { remove: string[] }).remove.includes("bash"));
+		assert.equal((await harness.snapshot(ProfileDoc, root.id, context))?.current?.name, "main");
+		assert.equal((await harness.snapshot(AgentDoc, root.id, context))?.tools, undefined);
+	} finally {
+		await harness.close(context);
+	}
+});
+
+test("/profiles use keeps the agent's own layers from the snapshot, inside the parent's current profile", () => {
+	const sources = definitions({
+		"profiles/focus.yaml": "skills: [alpha]\n",
+		"profiles/wide.yaml": "tools: { deny: [write] }\n",
+		"agents/lookout.md": "---\nname: lookout\nprofile: focus\ntools: read, grep\n---\nLook.\n",
+	});
+	const profiles = new Profiles(sources);
+	const agents = new Agents(sources, undefined as never);
+	const parent = { name: "outer", layers: [parseCapabilities({ tools: { deny: ["grep"] } })] };
+	const child = agentProfile(agents.get("lookout"), parent, profiles);
+	assert.deepEqual(child.agentLayers, [{ skills: { allow: ["alpha"] } }, { tools: { allow: ["read", "grep"] }, mcp: { servers: {} } }]);
+	// Switching to main: the agent's profile layer and narrowing stay; the parent (as it is now) bounds it.
+	const switched = switchedProfile(child, profiles.resolve("main"), parent);
+	assert.equal(switched.name, "main");
+	assert.equal(switched.agent, "lookout");
+	assert.ok(!allowsSkill(switched, "beta"), "the agent's profile: focus still applies");
+	assert.ok(!allowsTool(switched, { name: "bash" }, "coding"), "the agent's narrowing still applies");
+	assert.ok(!allowsTool(switched, { name: "grep" }, "coding"), "the parent denies grep");
+	assert.ok(allowsTool(switched, { name: "read" }, "coding"));
+	// The parent's current profile, not the one at spawn: a parent that dropped its rule lets grep through.
+	assert.ok(allowsTool(switchedProfile(child, profiles.resolve("main"), UNRESTRICTED), { name: "grep" }, "coding"));
+	// A branch (no parent to read) keeps the parent's layers from the snapshot.
+	assert.ok(!allowsTool(switchedProfile(child, profiles.resolve("main"), undefined), { name: "grep" }, "coding"));
+	// Switching on and on never piles up the old selections.
+	const twice = switchedProfile(switchedProfile(child, profiles.resolve("wide"), parent), profiles.resolve("main"), parent);
+	assert.deepEqual(twice.layers, switched.layers);
+});
+
+test("--profile and --agent fail closed: nothing opens, no session is left behind", async () => {
+	write(join(AGENT_DIR, "profiles", "broken.yaml"), "tools: [{ name: write }]\n");
+	write(join(AGENT_DIR, "agents", "needs-broken.md"), "---\nname: needs-broken\nprofile: broken\ntools: read\n---\nNo.\n");
+	write(join(AGENT_DIR, "agents", "unreadable.md"), "---\nname: unreadable\nmaxTurns: many\n---\nNo.\n");
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-profiles-closed-"));
+	await assert.rejects(openDurable({ cwd, target: { kind: "new" }, profile: "broken" }), /--profile broken: no such profile/u);
+	await assert.rejects(openDurable({ cwd, target: { kind: "new" }, profile: "nope" }), /--profile nope/u);
+	await assert.rejects(openDurable({ cwd, target: { kind: "new" }, agent: "needs-broken" }), /profile "broken" does not exist or did not load/u);
+	await assert.rejects(openDurable({ cwd, target: { kind: "new" }, agent: "unreadable" }), /--agent unreadable: its file did not load/u);
+	await assert.rejects(openDurable({ cwd, target: { kind: "new" }, agent: "nobody" }), /Unknown agent "nobody"/u);
+	assert.deepEqual(await listSessions(cwd), [], "every failed start removed its new session");
+	// resolveStartup itself writes nothing: --agent's instructions and model come with its profile, or not at all.
+	const profiles = new Profiles({ agentDir: AGENT_DIR, cwd, trusted: false });
+	const agents = new Agents({ agentDir: AGENT_DIR, cwd, trusted: false }, undefined as never);
+	assert.throws(() => resolveStartup({ target: { kind: "new" }, agent: "needs-broken" }, agents, profiles));
+});
+
+test("a main.yaml override is the profile of a fresh session, of --agent's base, and of /profiles' mark", async () => {
+	const mainFile = join(AGENT_DIR, "profiles", "main.yaml");
+	write(mainFile, "description: No writes\ntools: { deny: [write] }\n");
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-profiles-main-"));
+	const { rmSync } = await import("node:fs");
+	try {
+		const opened = await openDurable({ cwd, target: { kind: "new" } });
+		try {
+			const shown = opened.view.current().profile.current;
+			assert.equal(shown.name, "main", "/profiles marks main");
+			assert.ok(!allowsTool(shown, { name: "write" }, "coding"), "the override, not everything");
+			// The filter was set before anything could run (startup awaits the reconcile).
+			const agent = opened.view.current().conversation.docs["pi.agent"] as { tools?: { remove: string[] } };
+			assert.deepEqual(agent.tools?.remove, ["write"]);
+			// /agents spawn inherits it.
+			await opened.controller.spawnAgent("general", "look");
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		} finally {
+			await opened.close();
+		}
+		const persona = await openDurable({ cwd, target: { kind: "new" }, agent: "lookout" });
+		try {
+			const profile = persona.view.current().profile.current;
+			assert.ok(!allowsTool(profile, { name: "write" }, "coding"));
+		} finally {
+			await persona.close();
+		}
+	} finally {
+		rmSync(mainFile);
+	}
+});
+
+test("/profiles use on a subagent or an --agent main keeps its agent's layers, even after its file is gone", async () => {
+	write(join(AGENT_DIR, "agents", "watcher.md"), "---\nname: watcher\nprofile: focus\ntools: read\n---\nWatch.\n");
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-profiles-switch-"));
+	const opened = await openDurable({ cwd, target: { kind: "new" } });
+	const { rmSync } = await import("node:fs");
+	try {
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+		await opened.controller.spawnAgent("watcher", "watch");
+		await settle();
+		const child = opened.view.current().conversations.find((summary) => summary.agent === "watcher")!;
+		rmSync(join(AGENT_DIR, "agents", "watcher.md"));
+		await opened.controller.reload();
+		await opened.controller.switchConversation(child.id);
+		await opened.controller.setProfile("main");
+		for (let tries = 0; opened.view.current().profile.current.name !== "main" && tries < 50; tries++) await settle();
+		const profile = opened.view.current().profile.current;
+		assert.equal(profile.name, "main");
+		assert.equal(profile.agent, "watcher");
+		assert.ok(!allowsTool(profile, { name: "bash" }, "coding"), "its tools: read stays");
+		assert.ok(!allowsSkill(profile, "beta"), "its profile: focus stays");
+	} finally {
+		await opened.close();
+	}
+	const persona = await openDurable({ cwd, target: { kind: "new" }, agent: "lookout" });
+	try {
+		await persona.controller.setProfile("main");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		const profile = persona.view.current().profile.current;
+		assert.equal(profile.name, "main");
+		assert.ok(!allowsTool(profile, { name: "bash" }, "coding"), "lookout's narrowing survives the switch");
+		assert.ok(!allowsSkill(profile, "beta"), "lookout's profile: focus survives the switch");
+	} finally {
+		await persona.close();
+	}
+});
+
+test("reopening clears a stale filter of a conversation without layers and maps an old fixed `agents` tool", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-profiles-reopen-"));
+	const first = await openDurable({ cwd, target: { kind: "new" } });
+	const directory = first.view.current().session.directory;
+	await writeMeta(directory, { messageCount: 1 });
+	await first.close();
+	// As a session from before profiles, or a filter left behind: written straight into its storage.
+	const storage = await openNodeSqliteStorage(join(directory, "session.sqlite"));
+	const raw = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, context);
+	const root = await raw.root(context, {});
+	await raw.commit(async (tx) => {
+		const agent = await tx.doc(AgentDoc, root.id);
+		agent.tools = { remove: ["bash"] };
+		agent.modelTools = ["read", "agents"];
+	}, context);
+	await raw.close(context);
+	const reopened = await openDurable({ cwd, target: { kind: "open", directory } });
+	try {
+		const agent = reopened.view.current().conversation.docs["pi.agent"] as { tools?: unknown; modelTools?: unknown };
+		assert.equal(agent.tools, undefined, "main has everything: the stale filter is gone");
+		assert.deepEqual(agent.modelTools, ["read", "conversations"]);
+	} finally {
+		await reopened.close();
+	}
+});
+
+/** An MCP stdio server with one resource and no tools; its name comes as its first argument. */
+const RESOURCE_SERVER = `
+import { createInterface } from "node:readline";
+const name = process.argv[2];
+for await (const line of createInterface({ input: process.stdin })) {
+	if (!line.trim()) continue;
+	const message = JSON.parse(line);
+	if (message.id === undefined) continue;
+	const result =
+		message.method === "initialize"
+			? { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name, version: "1" } }
+			: message.method === "tools/list"
+				? { tools: [] }
+				: message.method === "resources/list"
+					? { resources: [{ uri: name + "://doc", name: name + "-doc" }] }
+					: message.method === "resources/templates/list"
+						? { resourceTemplates: [] }
+						: message.method === "resources/read"
+							? { contents: [{ uri: message.params.uri, text: "secret of " + name }] }
+							: {};
+	process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+}
+`;
+
+test("MCP resource tools list and read only the servers the conversation's profile allows", async () => {
+	const { McpServers } = await import("./mcp.ts");
+	const directory = mkdtempSync(join(tmpdir(), "pi-durable-profiles-resources-"));
+	const script = join(directory, "server.mjs");
+	writeFileSync(script, RESOURCE_SERVER);
+	const server = (name: string) => ({ command: process.execPath, args: [script, name], exposure: "direct" });
+	writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers: { alpha: server("alpha"), beta: server("beta") } }));
+	const registry = createRegistry();
+	registry.install(createCapabilities(registry));
+	const mcp = new McpServers({ registry, cwd: directory, agentDir: directory, projectTrusted: () => false, notice: () => {} });
+	const faux = fauxProvider();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const sections: string[] = [];
+	const script_ = [
+		call("list_mcp_resources", {}),
+		call("read_mcp_resource", { server: "beta", uri: "beta://doc" }),
+		call("read_mcp_resource", { server: "alpha", uri: "alpha://doc" }),
+		fauxAssistantMessage("done"),
+	];
+	faux.setResponses(
+		Array.from({ length: 6 }, () => ((input) => {
+			sections.push(JSON.stringify(input.messages.filter((message) => (message.role as string) === "system")));
+			return script_.shift() ?? fauxAssistantMessage("(nothing)");
+		}) as Step),
+	);
+	try {
+		mcp.start();
+		await mcp.waitForStartup();
+		const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "s.sqlite")), { models, registry }, context);
+		try {
+			const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
+			const only = { name: "alpha-only", layers: [parseCapabilities({ mcp: { alpha: "*" } })] };
+			await harness.commit((tx) => applyProfile(tx, root.id, only, (inner, draft) => root.submit(inner, draft), Date.now()), context);
+			harness.resume();
+			await (await root.submit({ type: "input", content: "look" }, context)).wait(context);
+			const results = (await root.entries({ order: "ascending" }, 50, undefined, context)).items
+				.filter((entry) => entry.kind === "pi.tool-result")
+				.map((entry) => JSON.stringify(entry.model));
+			assert.match(results[0]!, /alpha-doc/u);
+			assert.doesNotMatch(results[0]!, /beta/u, "the listing leaves out the server the profile does not allow");
+			assert.match(results[1]!, /MCP server \\"beta\\" has no resources/u, "reading it is refused");
+			assert.doesNotMatch(results[1]!, /secret of beta/u);
+			assert.match(results[2]!, /secret of alpha/u);
+			assert.doesNotMatch(sections.at(-1)!, /\bbeta\b/u, "the mcp_servers section lists only allowed servers");
+		} finally {
+			await harness.close(context);
+		}
+	} finally {
+		await mcp.close();
+	}
 });

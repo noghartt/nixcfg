@@ -96,12 +96,18 @@ if (process.argv[2] === "mcp") {
 const parsed = parseArgs(process.argv.slice(2));
 let target: SessionTarget | undefined = parsed === "agents" ? await runDashboard() : parsed;
 while (target !== undefined) {
-	durable = await openDurable({
-		target,
-		...(sandbox === undefined ? {} : { sandbox }),
-		...(profile === undefined ? {} : { profile }),
-		...(agent === undefined ? {} : { agent }),
-	});
+	try {
+		durable = await openDurable({
+			target,
+			...(sandbox === undefined ? {} : { sandbox }),
+			...(profile === undefined ? {} : { profile }),
+			...(agent === undefined ? {} : { agent }),
+		});
+	} catch (error) {
+		// A bad --profile or --agent (or any failure to open) ends here, before a TUI shows a session it would not restrict.
+		console.error(`pi-durable: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	}
 	// /new and /resume open sessions as they are; /sandbox and /profiles change them.
 	sandbox = undefined;
 	profile = undefined;

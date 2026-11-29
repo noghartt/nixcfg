@@ -614,6 +614,11 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   A message to a background subagent goes through a reporter, so its answer comes back to the
   sender; other targets get a `pi-durable.message` input they can answer with `send`.
   Subagents reach their parent as `parent`. A conversation cannot stop itself or its ancestors.
+  It was called `agents` before profiles. A subagent made then with a tools list stored it as a fixed
+  `modelTools` naming `agents`; opening the session maps that to `conversations` before anything
+  resumes, so such a subagent keeps messaging. A call to `agents` already in flight when the old
+  build stopped is not taken: it ends as an unavailable tool, and the model, now offered
+  `conversations`, calls that instead.
 - **`sessions`** lists other sessions, reads one (at a label), and sends its agent a message.
   A message is a file in the receiver's `inbox/`; the process holding that session delivers it
   (watched, plus a 5 s poll) as an input to main or a named conversation, with the file name as
@@ -633,9 +638,13 @@ of the same name. Fields: `name`, `description`, `model` (`provider/model` or an
 `pi --model`), `thinking`, `profile` (a capability profile, below; default: its parent's),
 `isolation` (`worktree`, `none`, `sandbox` or `sandbox:<kind>`, see Sandboxes), `keepSandbox`,
 `maxTurns`, and the narrowing fields `skills`, `mcp`, `commands` and `tools`, which take a profile's
-syntax and only ever remove from its profile; the body becomes the subagent's instructions. Built
-in: `general`, `explore` and `reviewer` (read-only: tools `read, bash`, `mcp: readonly`), `worker`
-(own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
+syntax and only ever remove from its profile; the body becomes the subagent's instructions. As before
+profiles, an agent whose `tools` is a list and that has no `mcp` field gets no MCP (an empty `tools:` key is
+every tool, as it was). Fields are checked strictly: a list member that is not a string (`{ name: write }`),
+a string field given a list, `keepSandbox`/`allowWrites` other than true or false, or a `maxTurns` that is
+not a positive integer leave the file out with a warning. Built
+in: `general`, `explore` and `reviewer` (read-only: tools `read, bash, codemode, tool_search`, `mcp:
+readonly`), `worker` (own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
 `parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides.
 
 - `/agents` lists them (enter puts `/agents spawn <name> ` in the editor), `/agents show <name>`
@@ -651,7 +660,9 @@ in: `general`, `explore` and `reviewer` (read-only: tools `read, bash`, `mcp: re
 subagent tool makes one nested call to the tools-only `antigravity-subagent` tool (same agy run
 as `antigravity`), with the agent's body and the worktree note prepended to the task. `model`
 is then an agy model ID; profiles, `thinking` and `maxTurns` do not apply (agy has its own tools),
-only the persona and isolation. `allowWrites: true`
+only the persona and isolation (so a read-only main profile must also deny `subagent`, `parallel` and the
+`swarm` command to stay read-only: an Antigravity agent, or swarm member, writes what its `allowWrites` lets
+it). `allowWrites: true`
 (only with `isolation: worktree`) runs agy with `--dangerously-skip-permissions` without asking:
 the agent is the user's consent, and a per-call `isolation: none` makes it read-only again.
 Such a subagent has no conversation (nothing for `/switch`, `conversations send` or `read`) and no
@@ -663,7 +674,8 @@ The feature ships its own agents (`features/pi-durable/agents/*.md`, one link pe
 opinions and alternative attempts (`codex-reviewer` on GPT-6.2 Astra, `codex-worker` on GPT-5.6
 Sol), and Antigravity on Gemini 4 Neon (`gemini` read-only, `gemini-worker` writing). `researcher`
 (Sonnet) and `research-critic` (Codex) serve `/research`. The read-only ones and the researchers
-set `mcp: readonly`.
+set `mcp: readonly` and list `codemode, tool_search` among their tools, which is how they reach servers whose
+tools are not `direct`.
 
 **Profiles** (`src/profiles.ts`, `src/capabilities.ts`) are capability sets, no persona: which
 skills, MCP servers and tools, slash commands and tools a conversation has. The human's main
@@ -684,7 +696,9 @@ tools: [read, bash, web_*]                      # every other tool (not MCP tool
 `mcp` also takes `"*"`, `none` and `readonly` (every server, only tools a server marks
 `readOnlyHint`); a field takes `"*"` (everything) and `none` too. Built in: `main`, everything,
 today's behaviour; a file named `main` replaces it, and everything extending it inherits from it.
-Unknown fields, unknown `extends` and loops are warnings, and the profile is left out.
+Unknown fields, unknown `extends`, loops and malformed values (a list member that is not a string, a
+number where a list goes, a non-string `name`) are warnings, and the profile is left out; nothing is
+coerced into a glob. A key without a value (`tools:`) is as if absent.
 
 - **What they filter.** Skills: the prompt's skills section and `/skill:` (a skill command needs
   the skill and the command). Commands: the feature commands `/btw`, `/swarm`, `/research` (which
@@ -697,39 +711,73 @@ Unknown fields, unknown `extends` and loops are warnings, and the profile is lef
   checked like a typed one, when it is queued). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
-  code mode, tool search and MCP resource tools stay while any MCP server is allowed;
-  `conversations`, `sessions` and the swarm's tools are always kept, and tools only other tools
-  call (`antigravity-subagent`) are never filtered. A `beforeTool` hook refuses a model's call,
-  or a script's MCP call, that the profile denies but the filter still offers (a server that
-  connected a moment ago).
+  MCP resource tools stay while some server the session has passes every layer, and list, read and
+  name in the `mcp_servers` section only such servers; code mode (`codemode`) and tool search
+  (`tool_search`) need that and the `tools` rule too, since a script calls tools;
+  `conversations`, `sessions` and the swarm's tools are always kept. Tools only other tools call are
+  owned by one: `antigravity-subagent` by `subagent` (also under `parallel`), code mode's internal
+  `pi.codemode.*` by `codemode`; they are not filtered, but the hook refuses them under any other
+  caller, whatever the profile, so a code mode script never runs agy (which would write without the
+  approval `antigravity` asks for). A tools-only tool nobody owns follows the `tools` rule. A
+  `beforeTool` hook refuses every call the profile denies, a model's or a nested one (a code mode
+  script's), so a tool the filter does not leave out yet (a server that connected a moment ago,
+  `sandbox_run` after `/sandbox`) is refused until the filter catches up.
 - **Agents only narrow.** A subagent whose agent names no profile gets its parent's current one;
   one with `profile:` gets that profile inside the parent's; the agent's own fields narrow either.
   A resolved profile is a list of layers that must all allow a thing, so an intersection stays
   plain JSON and nothing ever has more than its parent.
 - **Snapshots.** A conversation's resolved profile (and agent name) is the conversation document
-  `pi-durable.profile`, written by the commit that creates a subagent, so `/reload`, edits and
-  replays never change a running conversation; edits reach new spawns only. Forks (and `/tree`
-  branches) keep it. Whenever servers come and go the filters are recomputed against what is
-  installed.
+  `pi-durable.capability-profile`, written by the commit that creates a subagent, so `/reload`, edits
+  and replays never change a running conversation; edits reach new spawns only. It also stores the
+  agent's own layers (the profile its file names and its narrowing) and the parent's layers at spawn.
+  A conversation that never had one set (a fresh main, an old session) has the session's `main` as it
+  is now: the built-in, or a `main` file replacing it, also for `--agent`'s base, what its subagents
+  inherit, and the `/profiles` mark; `/reload` recomputes its filter. The document is rewindable, like
+  Durable's `pi.agent` that holds the `tools` filter: a fork (a `/tree` branch, `/fork`, `/clone`)
+  starts with both as of its fork point, its filter is recomputed against what is installed now, and a
+  switch that was waiting there is dropped (it was the original's). Whenever servers come and go, and
+  at startup before recovered work resumes, every conversation's filter is recomputed (also one
+  without layers, so a stale filter is cleared), re-read in the commit that writes it so a switch
+  committed meanwhile is never overwritten.
 - **Switching.** `/profiles` lists them (● the shown conversation's; enter switches), `/profiles
   use <name>` switches the shown conversation, `/profiles show <name>` shows what one allows (and,
   for the one in effect, the layers this conversation has), and `pi-durable --profile <name>` sets
-  main's. A subagent switching stays inside its parent's profile and its agent's narrowing. A
+  main's. A switch replaces only the selected profile: the result is the chosen profile inside the
+  parent's current one (a branch, with no parent to read, uses the parent's layers from its
+  snapshot), with the agent's own layers from the snapshot, so an agent's `profile:` and narrowing
+  are never dropped and an agent file edited or deleted since does not matter. `--profile` and
+  `--agent` fail closed: an unknown profile, an unknown agent or one whose file did not load, an
+  agent naming a profile that did not load, or a model that does not resolve ends `pi-durable` with
+  an error before the session opens (a session made for that start is removed), and `--agent`'s
+  profile is applied before its instructions and model, at once, also to a recovered turn. A
   switch applies from the next turn: when idle at once; while busy it waits in the document as
-  `next`, and an `afterRun` hook (an extension installed only while a switch waits, since any
-  `afterRun` hook makes every run wait on its after-run step) applies it as the run ends, before
-  queued input starts the next; a run that failed or was aborted has no after-run step, and its
-  switch is applied once the conversation is idle (or before its next prompt). Each switch writes a
+  `next`, and an `afterRun` hook applies it as the run ends, before queued input starts the next
+  run. The hook is always selected, so every run that answers takes an after-run step: Durable
+  resolves a run's hooks before its last request, so a hook installed only once a switch waits
+  (as at first) missed a switch asked for while the final answer streamed. What is left: a run
+  that failed or was aborted has no after-run step, and a follow-up queued behind it starts the
+  next run in the same commit, so its switch applies when that run ends (or, with nothing queued,
+  once the conversation is idle, or before its next prompt); and a switch committed between the
+  hook's read and the run's end (a moment) waits for the next run's end too. Each switch writes a
   `pi-durable.profile` entry, a passive write with a one-line user message telling the model its
   capabilities changed, which the transcript shows as `[profile: a → b]` and `/tree` as a node.
   The footer shows the profile when it is not plain `main`, with a waiting switch.
 
-Tests (`tests/profiles.test.ts`): parsing, `extends` and a `main` override, bad files, globs and
-filters, the session command exemption, narrowing and intersection, tool filtering by kind, the
-`/profiles` and `/agents` parsers; through a Harness with the faux model, a narrowed subagent's
-offered tools and stored snapshot, a call the hook refuses, the skills section following the
-profile, a switch asked for mid-turn applied at the run's end with its entry; and through
-`openDurable`, `--profile`, a refused skill command, `/profiles use`, `/agents spawn` and `--agent`.
+Tests (`tests/profiles.test.ts`): parsing, `extends` and a `main` override, bad files, strict
+validation (non-string list members, field types), globs and filters, the session command
+exemption, narrowing and intersection, an agent's tools list without `mcp`, tool filtering by kind,
+code mode and tool search under the tools rule, an MCP server surviving every layer, the
+`/profiles` and `/agents` parsers, a switch keeping the agent's layers; the hook directly: a
+tools-only tool under its owner and refused from code mode (also unrestricted), a script's nested
+calls and a newly installed tool under the tools rule; through a Harness with the faux model, a
+narrowed subagent's offered tools and stored snapshot, a call the hook refuses, the skills section
+following the profile, a switch asked for mid-turn applied at the run's end with its entry, one
+asked for while the final answer streams applied before a queued follow-up's run, a fork's profile
+and filter as of its fork point, MCP resource tools (a fake stdio server) listing and reading only
+allowed servers; and through `openDurable`, `--profile`, a refused skill command, `/profiles use`,
+`/agents spawn`, `--agent`, failed starts that leave no session, a `main` override for a fresh
+session, a switch on a subagent whose agent file is gone, and a reopen clearing a stale filter and
+mapping an old `agents` tool.
 
 **Worktrees** (`src/worktrees.ts`): an isolated subagent works in a git worktree on its own
 branch (`pi-durable/<session start>-<key>`) cut from the parent's HEAD, kept in the session's
@@ -743,8 +791,8 @@ that changed nothing has its worktree and branch removed.
 
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or
-sandbox), `pi-durable.profile` per conversation (its resolved profile and agent, and a switch waiting for
-its turn to end), `pi-durable.background` per conversation (background
+sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
+waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
 subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
