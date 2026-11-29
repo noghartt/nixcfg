@@ -114,7 +114,7 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 		});
 	});
 	await pending;
-	// Stopped (agents stop, or pi-durable closing): the abort handler or the next open takes over.
+	// Stopped (conversations stop, or pi-durable closing): the abort handler or the next open takes over.
 	if (runtime.signal.aborted) return;
 	const status = exit.error
 		? `failed to start: ${exit.error.message}`
@@ -221,7 +221,7 @@ const WatchParameters = obj({
 			"command: run a shell command in the background and report its exit (and output lines matching pattern); " +
 			"file: report changes to a file or directory; timer: report after seconds",
 	}),
-	name: opt(str({ description: "A short name for reports and agents stop" })),
+	name: opt(str({ description: "A short name for reports and conversations stop" })),
 	command: opt(str({ description: "command: the shell command, run in the current directory" })),
 	pattern: opt(str({ description: "command: a regular expression; matching output lines are reported" })),
 	once: opt(
@@ -235,7 +235,7 @@ const WatchParameters = obj({
 	note: opt(str({ description: "timer: what the reminder is for" })),
 });
 
-/** The `watch` tool: start a background watcher of this conversation. Listed and stopped through `agents`. */
+/** The `watch` tool: start a background watcher of this conversation. Listed and stopped through `conversations`. */
 export function createWatchExtension(defaultCwd: string): Extension {
 	const watch = defineTool({
 		name: "watch",
@@ -275,7 +275,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 				once: args.once ?? true,
 				restartOnResume: args.restartOnResume ?? false,
 			};
-			// A background task of the conversation: Esc and idle waits leave it running; agents stop ends it.
+			// A background task of the conversation: Esc and idle waits leave it running; conversations stop ends it.
 			const taskId = await api.createTask(
 				Watcher,
 				input,

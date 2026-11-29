@@ -17,7 +17,16 @@ import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import { isInput, userText } from "./runtime.ts";
-import { GOAL_KIND, GOAL_RESULT_KIND, type GoalNoteData, MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
+import {
+	GOAL_KIND,
+	GOAL_RESULT_KIND,
+	type GoalNoteData,
+	MESSAGE_KIND,
+	type NoteData,
+	PROFILE_KIND,
+	type ProfileSwitchData,
+	REPORT_KIND,
+} from "./state.ts";
 
 /** The summary that replaced earlier context: collapsed to one line until expanded. */
 class CompactionComponent extends Box {
@@ -108,7 +117,7 @@ function progressText(details: unknown, output: string | undefined): string | un
 		const done = value.parallel.filter((child) => child.status === "done" || child.status === "failed").length;
 		const marks: Record<string, string> = { queued: "·", running: "…", done: "✓", failed: "✗" };
 		return [
-			`${done}/${value.parallel.length} subagents finished. /agents switches to one.`,
+			`${done}/${value.parallel.length} subagents finished. /switch shows one.`,
 			...value.parallel.map(
 				(child) =>
 					`${marks[child.status] ?? "?"} ${child.name} (${child.agent})${child.conversationId === undefined ? "" : ` #${child.conversationId}`} ${child.status}`,
@@ -118,7 +127,7 @@ function progressText(details: unknown, output: string | undefined): string | un
 	if (output !== undefined) return output;
 	if (value?.runner === "antigravity") return `Antigravity subagent ${value.name ?? ""} is working (agy).`;
 	if (value?.conversationId !== undefined) {
-		return `Subagent ${value.name ?? ""} #${value.conversationId} is working. /agents switches to it.`;
+		return `Subagent ${value.name ?? ""} #${value.conversationId} is working. /switch shows it.`;
 	}
 	return undefined;
 }
@@ -243,6 +252,10 @@ export class Transcript {
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);
+		} else if (entry.kind === PROFILE_KIND && entry.data !== undefined) {
+			// A switch is a marker, not something the user typed.
+			const data = entry.data as ProfileSwitchData;
+			this.#addText(`[profile: ${data.from} → ${data.to}]`);
 		} else if (isInput(entry) && message?.role === "user") {
 			this.#addInput(userText(message.content));
 		} else if (entry.kind === "pi.assistant" && message?.role === "assistant") {

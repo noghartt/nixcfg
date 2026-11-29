@@ -126,6 +126,8 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Try `pi-durable` `/goal` with a real model: a condition met after a few turns, `PI_DURABLE_GOAL_MODEL` on a cheaper model, Esc mid-loop and resume, a background subagent deferring evaluation
 - [x] `pi-durable` trace viewer: `/trace` and `pi-durable trace [session]` serve a live web timeline of agents, tasks, transcripts and interactions (`docs/pi-durable.md` Trace)
 - [ ] Trace viewer: try `/trace` from the TUI on a real swarm (browser opening, follow while it runs, a /resume stopping it)
+- [x] `pi-durable` profiles (capability sets: skills, MCP servers/tools, commands, tools; YAML in `profiles/`, `extends`, built-in `main`) and agents (today's subagent profiles renamed: personas with `profile:` and narrowing fields, `mcp: readonly` on the read-only ones); `/profiles` list/use/show, `/agents` list/show/spawn, `/switch` (was `/agents`), `--profile`, `--agent`; durable per-conversation snapshots, switches at the turn boundary marked in the transcript; the `agents` tool renamed `conversations` (`docs/pi-durable.md` Agents, Profiles)
+- [ ] Verify profiles and agents with real models: a `--profile` session whose skills, MCP servers and commands are filtered, a mid-turn `/profiles use` applied at the turn's end, `/agents spawn` reporting back, a `mcp: readonly` reviewer against a real MCP server, `--agent` personas
 - [ ] `pi-durable` headless mode (`run "<prompt>"`, resumable) for unattended jobs
 - [ ] `pi-durable`: Durable hooks (tests after edits), durable approvals (signals for `beforeTool` gates)
 - [ ] `pi-durable`: spend caps per subagent/fan-out (beyond `maxTurns`), and a global cap on concurrent subagents

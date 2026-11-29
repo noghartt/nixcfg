@@ -31,7 +31,7 @@ The skill (`skills/research/SKILL.md`, linked to `pi/agent/skills/research`) hol
    earlier `report.md` files for seeds.
 3. **Plan.** `plan.md` with 3 to 6 angles (taxonomy, candidates, practice, discussion, papers, background).
 4. **Fan out.** `parallel` with `researcher` subagents, one notes file each, a search and fetch budget per task.
-   One broad angle may go to the `gemini` profile (Google's index through Antigravity); its answer is kept as
+   One broad angle may go to the `gemini` agent (Google's index through Antigravity); its answer is kept as
    leads, never cited.
 5. **Critique.** `research-critic` runs `research_verify`, flags unsupported, single-source, stale, vendor-only
    and contradictory claims and missing angles, and ranks follow-ups. Those become a second, smaller round. Two
@@ -69,7 +69,7 @@ Profiles list them in `tools` (`researcher`: `web_search`, `web_fetch`, `lookup`
   `domains` and `similar` (findSimilar on a URL, for alternatives to a known tool). Returns titles, URLs, dates
   and highlights, not pages. With one key missing, or one engine failing (Kagi's Search API is invite-only), it
   uses the other and says so, including which Exa-only filters Kagi ignored; with no key it says to use `lookup`
-  or the `gemini` profile.
+  or the `gemini` agent.
 - **`web_fetch`**: a page as text, through the ladder below; `query` keeps the matching paragraphs and their
   neighbours, `offset` and `maxChars` page through long text. Results are cached by URL for 30 days in
   `$XDG_CACHE_HOME/pi-durable/research/`, shared by every run; Kagi summaries are never cached, so a later fetch

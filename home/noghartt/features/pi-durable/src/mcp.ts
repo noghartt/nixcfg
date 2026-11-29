@@ -32,6 +32,7 @@ import { loadMcpRuntime } from "#pi/extensions/mcp/runtime.lazy.js";
 import { createMcpToolDefinition } from "#pi/extensions/mcp/tools.js";
 import type { McpMenu, McpUi } from "#pi/extensions/mcp/ui.js";
 import type { McpSignInPrompt } from "#pi/extensions/mcp/oauth.js";
+import { MCP_TOOLS } from "./profiles.ts";
 
 /** How long the first prompt waits for servers still connecting, as pi's first prompt waits for `direct` ones. */
 const STARTUP_WAIT_MS = 10_000;
@@ -573,7 +574,10 @@ export class McpServers {
 				server.message = `Tool ${tool.name} left out: Durable cannot compile its input schema.`;
 				continue;
 			}
-			tools.push(durableTool(definition, exposure, tool.annotations?.readOnlyHint === true));
+			const readOnly = tool.annotations?.readOnlyHint === true;
+			// Profiles filter by the server's own tool name and its read-only hint, not the sanitized Durable name.
+			MCP_TOOLS.set(toolName, { server: name, tool: tool.name, readOnly });
+			tools.push(durableTool(definition, exposure, readOnly));
 		}
 		return { name: serverExtensionName(name), namespace, tools };
 	}

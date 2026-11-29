@@ -26,7 +26,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { type Host, oneLine, requireHarness } from "./host.ts";
 import { isSessionOpen, listAllSessions, readMeta, type SessionListing } from "./sessions.ts";
-import { Background, Identity, Labels, MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
+import { Background, Identity, Labels, MESSAGE_KIND, type NoteData, ProfileDoc, REPORT_KIND } from "./state.ts";
 import { answerText, finishStopped, markStopped, Reporter, type ReporterInput } from "./subagent.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -185,7 +185,7 @@ async function resolveTarget(harness: Harness, self: ConversationId, target: str
 			}
 		}
 	}
-	throw new Error(`No agent or watcher "${target}"; agents list shows them`);
+	throw new Error(`No agent or watcher "${target}"; conversations list shows them`);
 }
 
 /** Whether `id` is `self` or one of the conversations that started it: stopping those would stop the caller. */
@@ -208,8 +208,10 @@ async function listAgents(harness: Harness, self: ConversationId): Promise<strin
 		const identity = await harness.snapshot(Identity, record.id, context);
 		const live = await harness.snapshot(LiveDoc, record.id, context);
 		const agent = await harness.snapshot(AgentDoc, record.id, context);
+		const profile = (await harness.snapshot(ProfileDoc, record.id, context))?.current?.name;
 		const traits = [
-			identity?.profile !== undefined && identity.profile !== "general" ? `profile ${identity.profile}` : undefined,
+			identity?.profile !== undefined && identity.profile !== "general" ? `agent ${identity.profile}` : undefined,
+			profile === undefined || profile === "main" ? undefined : `profile ${profile}`,
 			identity?.background === true ? "background" : undefined,
 			identity?.worktree === undefined ? undefined : `branch ${identity.worktree.branch}`,
 			agent?.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`,
@@ -249,14 +251,14 @@ const AgentsParameters = obj({
 	chars: opt(int({ description: `read: how much transcript to return (default ${READ_CHARS} characters)` })),
 });
 
-/** `agents`: see, message, read, and stop the other agents and watchers of this session. Every conversation has it. */
-function createAgentsTool(host: Host) {
+/** `conversations`: see, message, read, and stop the other agents and watchers of this session. Every conversation has it. */
+function createConversationsTool(host: Host) {
 	return defineTool({
-		name: "agents",
+		name: "conversations",
 		description:
 			"See and talk to the other agents of this session: the main conversation, branches, subagents (also ones " +
 			"working in the background), and watchers. send delivers a message (a background subagent's answer comes back " +
-			"to you as a message; others can reply with agents send), read returns a transcript, stop aborts a subagent's " +
+			"to you as a message; others can reply with conversations send), read returns a transcript, stop aborts a subagent's " +
 			"work or ends a watcher. Other sessions are reached with the sessions tool.",
 		parameters: AgentsParameters,
 		replay: "safe",
@@ -336,7 +338,7 @@ async function send(
 	await handle.submit(
 		{
 			type: "input",
-			content: `[message from ${from}${from.includes(`#${api.conversationId}`) ? "" : ` (#${api.conversationId})`}] ${message}\n\n(Reply with the agents tool: send to "#${api.conversationId}".)`,
+			content: `[message from ${from}${from.includes(`#${api.conversationId}`) ? "" : ` (#${api.conversationId})`}] ${message}\n\n(Reply with the conversations tool: send to "#${api.conversationId}".)`,
 			whenBusy: steer ? "steer" : "followUp",
 			onAbort: "keep",
 			requestId: `agents-send:${api.taskId}`,
@@ -590,7 +592,7 @@ function createSessionsTool(host: Host) {
 				return text(`Session ${session.id} (${session.name ?? oneLine(session.firstMessage, 60)}), ${session.cwd}:\n\n${body}`);
 			}
 			if (!args.message) throw new Error("send needs a message");
-			if (session.path === host.sessionDir) throw new Error("That is this session; use the agents tool");
+			if (session.path === host.sessionDir) throw new Error("That is this session; use the conversations tool");
 			const harness = requireHarness(host);
 			const meta = await readMeta(host.sessionDir);
 			// The memo keeps a rerun after a crash from sending twice.
@@ -620,7 +622,7 @@ function createSessionsTool(host: Host) {
 
 /** The messaging tools, kept by every conversation, subagents included. */
 export function createMessaging(host: Host): Extension {
-	return defineExtension({ name: "pi-durable-messaging", tools: [createAgentsTool(host), createSessionsTool(host)] });
+	return defineExtension({ name: "pi-durable-messaging", tools: [createConversationsTool(host), createSessionsTool(host)] });
 }
 
 // ─── References in user input ────────────────────────────────────────────────

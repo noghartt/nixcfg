@@ -1,5 +1,6 @@
 import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
+import type { ResolvedProfile } from "./profiles.ts";
 
 /** Where a subagent works when it is isolated: its own git worktree and branch, cut from `base`. */
 export type WorktreeInfo = { path: string; branch: string; base: string };
@@ -39,6 +40,7 @@ export type SandboxRef = {
  */
 export type IdentityState = {
 	name?: string;
+	/** The agent (persona) it runs as; named before profiles meant capability sets, so stored sessions still read. */
 	profile?: string;
 	/** The conversation that started it. */
 	parent?: number;
@@ -46,7 +48,7 @@ export type IdentityState = {
 	worktree?: WorktreeInfo;
 	/** Notes from making its workspace (uncommitted local changes left behind, a kind not honoured), for its result. */
 	warnings?: string[];
-	/** A background subagent stopped for good (agents stop, /stop): its reporter wraps up its sandbox. */
+	/** A background subagent stopped for good (conversations stop, /stop): its reporter wraps up its sandbox. */
 	stopped?: boolean;
 	/** Its sandbox (or worktree in one) was wrapped up and removed; nothing is left to clean up. */
 	wrappedUp?: boolean;
@@ -68,6 +70,7 @@ export const Identity = defineDoc<IdentityState>({
 
 export type BackgroundAgent = {
 	conversationId: ConversationId;
+	/** Its agent's name (see IdentityState.profile). */
 	profile?: string;
 	/** The tool call that created it, so a rerun after a crash finds it instead of starting another. */
 	createdBy: TaskId;
@@ -127,6 +130,29 @@ export const SessionSandbox = defineDoc<SessionSandboxState>({
 	initial: () => ({}),
 	checkpointWhen: () => false,
 });
+
+/**
+ * A conversation's capability profile (`src/profiles.ts`), resolved when it was set: a subagent's at its spawn, the
+ * main session's by `/profiles use` or `--profile`. A snapshot, so `/reload` and edits to profile files reach only new
+ * conversations, and a replay sees what the run saw. Absent `current` is `main`, everything. `next` is a switch asked
+ * for mid-turn, applied when the run ends (`src/capabilities.ts`). Forks keep it, as /tree branches continue the same
+ * work.
+ */
+export type ProfileState = { current?: ResolvedProfile; next?: ResolvedProfile };
+
+export const ProfileDoc = defineDoc<ProfileState>({
+	kind: "pi-durable.profile",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "current",
+	initial: () => ({}),
+	checkpointWhen: () => false,
+});
+
+/** The entry a profile switch writes: the transcript and /tree show it, and the model reads that its tools changed. */
+export const PROFILE_KIND = "pi-durable.profile";
+export type ProfileSwitchData = { from: string; to: string; text: string };
 
 /** Labels on entries, by entry ID, for the whole session: the tree shows them and references find entries by them. */
 export type LabelsState = { labels: Record<string, string> };

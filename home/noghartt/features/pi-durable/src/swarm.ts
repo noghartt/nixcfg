@@ -22,9 +22,9 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import { type AgyOutcome, DEFAULT_MODEL as AGY_DEFAULT_MODEL, execAgy } from "./antigravity.ts";
 import { type Host, oneLine } from "./host.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentProfile } from "./profiles.ts";
+import type { AgentDefinition } from "./agents.ts";
 import { Identity, MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
-import { Anchor, type ChildSpec, createChild, prepareChild, wrapUp } from "./subagent.ts";
+import { Anchor, type ChildSpec, createChild, parentOf, prepareChild, wrapUp } from "./subagent.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 
 /** Who wrote a post: a member's name, or the coordinator. */
@@ -56,16 +56,16 @@ Do not do the work yourself: split it, brief the workers, judge their results, l
 Start it:
 - Size the task. Split only along independent boundaries, one worker per file, module or question, and say in each brief who owns what, so no two workers ever edit the same file. Keep the swarm lean.
 - In one turn: name the swarm (swarm title), add every initial worker (swarm add), and record the plan (swarm plan: a goal and up to six threads of members, for the board's overview). Then end your turn: call swarm_wait alone, as the only call of your last step.
-- swarm add takes a name, a brief, an agent (a profile from agent_profiles), and optionally thinking, workspace and tasks. workspace "worktree" gives an author its own git worktree and branch, for workers that edit files at the same time; "inherit" shares the main checkout and suits readers and verifiers. tasks shards one brief: one worker per item, named <name>-1..n, all on that profile.
+- swarm add takes a name, a brief, an agent (from the agents list), and optionally thinking, workspace and tasks. workspace "worktree" gives an author its own git worktree and branch, for workers that edit files at the same time; "inherit" shares the main checkout and suits readers and verifiers. tasks shards one brief: one worker per item, named <name>-1..n, all on that agent.
 - A brief is all a worker knows: the goal, its part, the files it owns, who it hands off to (@name), and what done means. It is posted on the board as "@name <brief>" and wakes the worker.
 - Add verifiers, about one per two to four authors, with workspace inherit: authors hand them work ("@verifier check #12"), and they report findings to the author rather than edit.
 
 Pick each member's model:
-- Every member runs on its profile's model; agent_profiles lists them. general copies your own model, the dearest choice when you run on a large one: give it only parts that need your level of judgment.
+- Every member runs on its agent's model; the agents list names them. general copies your own model, the dearest choice when you run on a large one: give it only parts that need your level of judgment.
 - Match the model to the part: a fast, cheap implementer for well-specified, mechanical edits, tests and small fixes; a strong one for design, tricky bugs and anything that needs judgment; a read-only scout for searching code and answering questions. A swarm of cheap workers judged by you is the point.
-- Set thinking per member when the profile's level does not fit the part: low or minimal for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -low, -medium or -high variant.
+- Set thinking per member when the agent's level does not fit the part: low or minimal for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -low, -medium or -high variant.
 - Mix model families. A verifier on another family than the author it checks catches more (an OpenAI reviewer for a Claude author, and the other way round). When the right approach is unclear, let two families attempt it side by side and keep the better result.
-- Antigravity profiles (Gemini through agy) join as members too. They have no conversation: a post that mentions one runs agy with every post it has not seen, and agy's answer is posted as its reply, so brief them self-contained. Read-only ones suit second opinions and web or browser research; writing ones work only in their own worktree.
+- Antigravity agents (Gemini through agy) join as members too. They have no conversation: a post that mentions one runs agy with every post it has not seen, and agy's answer is posted as its reply, so brief them self-contained. Read-only ones suit second opinions and web or browser research; writing ones work only in their own worktree.
 
 Keep it going:
 - You are woken by posts that mention you; while you sleep the swarm costs you nothing. Read the rest with read_board.
@@ -236,7 +236,7 @@ async function memberState(reader: DocumentReader, member: Readonly<SwarmMember>
 	return (await isWorking(reader, member, context)) ? "working" : "idle";
 }
 
-/** A conversation's model as `provider/model:thinking`, the notation of profiles and `--model`. */
+/** A conversation's model as `provider/model:thinking`, the notation of agents and `--model`. */
 async function modelOf(reader: DocumentReader, id: ConversationId, context: Context): Promise<string | undefined> {
 	const agent = (await reader.snapshot(AgentDoc, id, context)) as AgentState | undefined;
 	if (agent?.model === undefined) return undefined;
@@ -288,7 +288,7 @@ async function statusText(reader: DocumentReader, swarm: Readonly<SwarmState>, c
 		const unread = swarm.posts.filter((p) => p.seq > member.lastRead && p.from !== name).length;
 		const traits = [
 			state,
-			`profile ${member.profile}`,
+			`agent ${member.profile}`,
 			await memberModel(reader, member, context),
 			memberBranch(member) === undefined ? "shares the main checkout" : `branch ${memberBranch(member)!.branch} at ${memberBranch(member)!.at}`,
 			`read through #${member.lastRead}${unread > 0 ? ` (${unread} unread)` : ""}`,
@@ -341,7 +341,7 @@ export const SwarmMonitor = defineTask<null, MonitorState, null>({
 					(last === undefined ? "The board is empty. " : `Last post #${last.seq} from ${last.from}: "${oneLine(last.text, 160)}". `) +
 					(idle.length > 0 ? `Idle members: ${idle.join(", ")}. ` : "No members. ") +
 					"Act now: read the board, answer or re-brief who is waiting, add or kill members, or post [done] if the work is finished. " +
-					"A member that answered without posting shows what it said with agents read #<conversation>.";
+					"A member that answered without posting shows what it said with conversations read #<conversation>.";
 				const coordinator = await runtime.conversation(swarm.coordinator, context);
 				await coordinator?.submit(
 					{
@@ -538,17 +538,17 @@ const SwarmParameters = obj({
 	agent: opt(
 		str({
 			description:
-				"add (required): the profile whose model fits this part (see agent_profiles); general copies your own model",
+				"add (required): the agent whose model fits this part (see agents); general copies your own model",
 		}),
 	),
 	workspace: opt(
 		oneOf(["inherit", "worktree"], {
-			description: "add: inherit shares the main checkout; worktree gives each its own git worktree and branch (default: the profile's choice)",
+			description: "add: inherit shares the main checkout; worktree gives each its own git worktree and branch (default: the agent's choice)",
 		}),
 	),
 	thinking: opt(
 		oneOf(["off", "minimal", "low", "medium", "high", "xhigh"], {
-			description: "add: thinking level for these workers, replacing the profile's (default: the profile's)",
+			description: "add: thinking level for these workers, replacing the agent's (default: the agent's)",
 		}),
 	),
 	tasks: opt(arr(str(), { description: "add: one worker per item, named <name>-1..n, each given the brief plus its item" })),
@@ -663,14 +663,14 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		return text(lines.join("\n\n"));
 	}
 
-	/** The model a profile's member runs on (the profile's own, or the coordinator's), with its thinking level. */
+	/** The model an agent's member runs on (the agent's own, or the coordinator's), with its thinking level. */
 	async function modelOfProfile(
 		api: ToolExecutionApi,
-		profile: AgentProfile,
+		profile: AgentDefinition,
 		thinking: ModelThinkingLevel | undefined,
 		context: Context,
 	): Promise<string> {
-		const resolved = host.profiles.resolveModel(profile);
+		const resolved = host.agents.resolveModel(profile);
 		const own = await api.agent(context);
 		const model = resolved.model ?? own.model;
 		const level = thinking ?? resolved.thinkingLevel ?? own.thinkingLevel;
@@ -711,14 +711,14 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		}
 		if (!args.agent?.trim()) {
 			throw new Error(
-				"add needs agent: the profile whose model fits this part (see agent_profiles). general copies your own model; " +
-					`the profiles: ${host.profiles.all.map((profile) => profile.name).join(", ")}`,
+				"add needs agent: the agent whose model fits this part (see agents). general copies your own model; " +
+					`the agents: ${host.agents.all.map((agent) => agent.name).join(", ")}`,
 			);
 		}
-		const profile = host.profiles.get(args.agent.trim());
+		const profile = host.agents.get(args.agent.trim());
 		const agy = profile.runner === "antigravity";
 		const agyModel = agyModelFor(profile.model ?? AGY_DEFAULT_MODEL, args.thinking);
-		// Members hand work over through local branches the coordinator merges, so a sandbox profile joins in a worktree.
+		// Members hand work over through local branches the coordinator merges, so a sandbox agent joins in a worktree.
 		const isolation =
 			args.workspace === "worktree" || (args.workspace === undefined && profile.isolation.startsWith("sandbox"))
 				? "worktree"
@@ -750,7 +750,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				extraTools: memberTools,
 				...(args.thinking === undefined ? {} : { thinking: args.thinking }),
 			};
-			const child = await prepareChild(host, orchestration, api, spec, key, context);
+			const child = await prepareChild(host, orchestration, await parentOf(api, context), spec, key, context);
 			prepared.push({ name, child, cwd: child.change.cwd ?? cwd, ...(child.identity.worktree === undefined ? {} : { worktree: child.identity.worktree }) });
 		}
 		const brief = args.brief.trim();
@@ -815,7 +815,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 					}
 					// The member hangs off a background anchor of the coordinator: Esc there leaves it working.
 					const anchor = await tx.createTask(Anchor, null, { ownership: { kind: "conversation" }, background: true });
-					const id = await createChild(tx, anchor, item.child.change, item.child.identity);
+					const id = await createChild(tx, anchor, item.child.change, item.child.identity, item.child.profile);
 					doc.members[item.name] = { ...common, conversationId: id, lastRead: post.seq };
 					result.push({ name: item.name, post, conversationId: id });
 				}

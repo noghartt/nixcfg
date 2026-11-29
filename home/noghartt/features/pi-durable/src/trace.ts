@@ -43,6 +43,7 @@ export type TraceAgent = {
 	kind: "main" | "branch" | "subagent" | "member" | "agy";
 	label: string;
 	name?: string;
+	/** Its agent's name (the field is older than capability profiles). */
 	profile?: string;
 	parent?: string;
 	coordinator?: boolean;
@@ -163,7 +164,7 @@ type ToolInput =
 	| { kind: "model"; assistant: number; callId: string }
 	| { kind: "nested"; parent: number; call: { name: string; arguments?: unknown } };
 
-const AGENT_TOOLS = new Set(["subagent", "parallel", "agents", "sessions", "antigravity-subagent", "swarm", "post_message"]);
+const AGENT_TOOLS = new Set(["subagent", "parallel", "conversations", "agents", "sessions", "antigravity-subagent", "swarm", "post_message"]);
 
 // ─── The model ───────────────────────────────────────────────────────────────
 

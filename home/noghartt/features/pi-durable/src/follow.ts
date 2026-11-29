@@ -9,6 +9,7 @@ import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import { getAgentDir, initTheme, SettingsManager } from "#pi/index.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { readInboxFailures, sendToSession, withSession } from "./messaging.ts";
+import { UNRESTRICTED } from "./profiles.ts";
 import type { DurableView, Notice } from "./runtime.ts";
 import { takeHandoff } from "./rex.ts";
 import { isSessionOpen, readMeta } from "./sessions.ts";
@@ -28,7 +29,7 @@ const HELD_CHECK_MS = 3_000;
 const WHOLE_TRANSCRIPT = { min: 1_000_000, max: 1_000_000 };
 /** The session's own commands: they act on the main pane's process, so here they are refused rather than sent. */
 const MAIN_COMMANDS = new Set(
-	"model thinking tree fork clone agents stop profiles dashboard btw goal queue status trace accounts mcp swarm research sandbox label tasks compact new resume name session copy reload trust".split(" "),
+	"model thinking tree fork clone switch agents stop profiles dashboard btw goal queue status trace accounts mcp swarm research sandbox label tasks compact new resume name session copy reload trust".split(" "),
 );
 
 export async function runFollow(argv: readonly string[]): Promise<number> {
@@ -79,6 +80,8 @@ export async function runFollow(argv: readonly string[]): Promise<number> {
 			models: [],
 			notices,
 			activity: [],
+			// Profiles are the main pane's: this pane only forwards prompts, which the holding process checks.
+			profile: { current: UNRESTRICTED },
 		};
 		view.apply(shown);
 	};
@@ -98,7 +101,7 @@ export async function runFollow(argv: readonly string[]): Promise<number> {
 	const exited = new Promise<void>((resolve) => {
 		exit = resolve;
 	});
-	const elsewhere = (): void => notify("info", "Change the model and thinking level in the main pane (/agents switches to this branch).");
+	const elsewhere = (): void => notify("info", "Change the model and thinking level in the main pane (/switch shows this branch there).");
 	view = new DurableTui(
 		cwd,
 		{

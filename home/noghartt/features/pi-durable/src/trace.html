@@ -615,7 +615,7 @@ function renderLegend() {
 
 function facts(agent) {
 	return [kindLabel(agent), agent.status + (agent.activity ? `: ${agent.activity}` : ""), agent.model && `${agent.model}${agent.thinking ? `:${agent.thinking}` : ""}`,
-		agent.profile && `profile ${agent.profile}`, agent.cost ? `${fmtCost(agent.cost)} · ${fmtTokens(agent.tokens)} tokens` : null,
+		agent.profile && `agent ${agent.profile}`, agent.cost ? `${fmtCost(agent.cost)} · ${fmtTokens(agent.tokens)} tokens` : null,
 		agent.worktree && `branch ${agent.worktree}`, agent.sandbox && `sandbox ${agent.sandbox}`, agent.conversationId && `#${agent.conversationId}`,
 		agent.parent && `from ${agentsById.get(agent.parent)?.label ?? agent.parent}`].filter(Boolean);
 }

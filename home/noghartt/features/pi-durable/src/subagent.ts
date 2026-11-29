@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
 	type AgentChange,
+	AgentDoc,
 	AssistantEntry,
 	type ConversationId,
 	type DocumentReader,
@@ -25,14 +26,13 @@ import {
 import type { JsonValue } from "@earendil-works/chord/json";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { AGY_SUBAGENT_TOOL } from "./antigravity.ts";
-import type { AgentProfile } from "./profiles.ts";
-import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS } from "./host.ts";
-import { Background, Identity, type IdentityState, MESSAGE_KIND, REPORT_KIND, SandboxBinding } from "./state.ts";
+import { type AgentDefinition, agentProfile, DEFAULT_AGENT } from "./agents.ts";
+import { deniedNow, profileOf } from "./capabilities.ts";
+import type { ResolvedProfile } from "./profiles.ts";
+import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
+import { Background, Identity, type IdentityState, MESSAGE_KIND, ProfileDoc, REPORT_KIND, SandboxBinding } from "./state.ts";
 import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sandboxName, sandboxOf } from "./sandbox.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
-
-/** Tools a subagent keeps whatever its profile offers: talking to other agents is how it reports mid-task. */
-const ALWAYS_OFFERED = new Set(["agents", "sessions"]);
 
 export function answerText(message: AssistantMessage | undefined): string {
 	return (message?.content ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
@@ -46,33 +46,56 @@ export interface ChildSpec {
 	readonly name: string;
 	readonly agent?: string;
 	readonly isolation?: Isolation;
-	/** Sandbox isolation: keep the sandbox after its work is pulled back (default: the profile's choice). */
+	/** Sandbox isolation: keep the sandbox after its work is pulled back (default: the agent's choice). */
 	readonly keepSandbox?: boolean;
 	readonly background: boolean;
 	/** A swarm member: it works through the board, so its instructions say so and its answers go nowhere. */
 	readonly swarm?: boolean;
-	/** Deferred tools to offer it besides the profile's. */
+	/** Deferred tools to offer it besides its profile's. */
 	readonly extraTools?: readonly ToolRegistration[];
-	/** Replaces the profile's thinking level. */
+	/** Replaces the agent's thinking level. */
 	readonly thinking?: ModelThinkingLevel;
 }
 
+/** The conversation a child is made for: where it works, and committed reads of its documents. */
+export interface ParentRef {
+	readonly conversationId: ConversationId;
+	readonly cwd?: string;
+	readonly read: DocumentReader;
+}
+
+/** A tool call's conversation as a child's parent. */
+export async function parentOf(api: ToolExecutionApi, context: Context): Promise<ParentRef> {
+	const cwd = (await api.agent(context)).cwd;
+	return { conversationId: api.conversationId, ...(cwd === undefined ? {} : { cwd }), read: api };
+}
+
+/** What prepareChild makes: the child's agent, identity and profile, and notes for its result. */
+export type PreparedChild = {
+	change: AgentChange;
+	identity: IdentityState;
+	profile: ResolvedProfile;
+	warnings: string[];
+};
+
 /**
- * The agent and identity of a new subagent conversation: the profile's model, tools, and instructions, in a worktree
- * when isolated. Without the orchestration extension, so subagents do not spawn subagents of their own. The worktree is
- * made here, before the creating commit; `key` names it, so a rerun reuses it.
+ * The agent and identity of a new subagent conversation: the agent's model and instructions, its profile inside the
+ * parent's (and the tools filter that follows from it), in a worktree when isolated. Without the orchestration
+ * extension, so subagents do not spawn subagents of their own. The worktree is made here, before the creating commit;
+ * `key` names it, so a rerun reuses it.
  */
 export async function prepareChild(
 	host: Host,
 	orchestration: Extension,
-	api: ToolExecutionApi,
+	parent: ParentRef,
 	spec: ChildSpec,
 	key: string,
 	context: Context,
-): Promise<{ change: AgentChange; identity: IdentityState; warnings: string[] }> {
-	const profile = host.profiles.get(spec.agent);
-	const parent = await api.agent(context);
-	const isolation = parseIsolation(spec.isolation ?? profile.isolation);
+): Promise<PreparedChild> {
+	const agent = host.agents.get(spec.agent);
+	// Resolved now and stored with the child, so later profile edits and the parent's own switches leave it as it is.
+	const profile = agentProfile(agent, await profileOf(parent.read, parent.conversationId, context), host.profiles);
+	const isolation = parseIsolation(spec.isolation ?? agent.isolation);
 	let cwd = parent.cwd ?? host.cwd;
 	let worktree: IdentityState["worktree"];
 	let sandbox: IdentityState["sandbox"];
@@ -80,7 +103,7 @@ export async function prepareChild(
 	// Where the parent's tools run decides where an isolated child's do: a parent in a sandbox keeps its children in
 	// it, as git worktrees of its checkout, so their branches land where the parent works and no work has to travel
 	// through this machine. (A different kind asked for is noted, not honoured: the session chose its machine.)
-	const parentSandbox = await sandboxOf(api, api.conversationId, context);
+	const parentSandbox = await sandboxOf(parent.read, parent.conversationId, context);
 	if (isolation.mode !== "none" && parentSandbox !== undefined) {
 		sandbox = await host.sandboxes.worktreeIn(parentSandbox, host.sessionId, key);
 		if (isolation.mode === "sandbox") {
@@ -94,7 +117,7 @@ export async function prepareChild(
 	} else if (isolation.mode === "sandbox") {
 		// Seeded from the local repository's commits; the conversation keeps the local cwd, which the environment maps
 		// into the sandbox's checkout.
-		const keep = spec.keepSandbox ?? profile.keepSandbox;
+		const keep = spec.keepSandbox ?? agent.keepSandbox;
 		const made = await host.sandboxes.ensure({
 			name: sandboxName(host.sessionId, key),
 			...(isolation.kind === undefined ? {} : { kind: isolation.kind }),
@@ -110,27 +133,19 @@ export async function prepareChild(
 		warnings.push(...made.warnings);
 	}
 	const extra = spec.extraTools ?? [];
-	const offered =
-		profile.tools === undefined
-			? undefined
-			: [
-					...parent.tools.filter(
-						(tool) =>
-							(profile.tools!.includes(tool.name) || ALWAYS_OFFERED.has(tool.name)) &&
-							!extra.some((added) => added.name === tool.name),
-					),
-					...extra,
-				];
+	// The profile decides the tools (MCP ones too); the copied parent filter is replaced, never widened past it.
+	const denied = deniedNow(profile, host.registry).filter((name) => !extra.some((added) => added.name === name));
+	const persona = agent.name === DEFAULT_AGENT ? "" : ` (agent ${agent.name})`;
 	const instructions = [
 		spec.swarm === true
-			? `You are "${spec.name}"${profile.name === "general" ? "" : ` (profile ${profile.name})`}, a member of a swarm ` +
-				`coordinated by conversation #${api.conversationId}. The swarm section of your instructions explains how it works.`
-			: `You are the subagent "${spec.name}"${profile.name === "general" ? "" : ` (profile ${profile.name})`}, started by conversation #${api.conversationId}. ` +
+			? `You are "${spec.name}"${persona}, a member of a swarm ` +
+				`coordinated by conversation #${parent.conversationId}. The swarm section of your instructions explains how it works.`
+			: `You are the subagent "${spec.name}"${persona}, started by conversation #${parent.conversationId}. ` +
 				"Its task message is all you know of its work. " +
 				(spec.background
 					? "Each of your answers is reported back to it when you finish; it may send you more messages later."
 					: "Your final answer is returned to it as the result of its call, so make it complete and self-contained.") +
-				' To ask it something or report progress before you finish, use the agents tool (send to "parent").',
+				' To ask it something or report progress before you finish, use the conversations tool (send to "parent").',
 		worktree === undefined
 			? undefined
 			: `You work in your own git worktree at ${worktree.path}, on branch ${worktree.branch}; other agents work in ` +
@@ -150,29 +165,31 @@ export async function prepareChild(
 					(sandbox.workdir === undefined ? "" : `, in its checkout ${sandbox.workdir} on branch ${sandbox.branch}`) +
 					"; the sandbox section of your instructions says what it can reach. Commit your work on your branch before you " +
 					`answer: it comes back to the main agent as branch sbx/${sandbox.name}/${sandbox.branch}, which it reviews and merges.`,
-		profile.instructions || undefined,
+		agent.instructions || undefined,
 	]
 		.filter(Boolean)
 		.join("\n\n");
 	const change: AgentChange = {
 		extensions: { remove: [orchestration] },
-		...host.profiles.resolveModel(profile),
+		...host.agents.resolveModel(agent),
 		...(spec.thinking === undefined ? {} : { thinkingLevel: spec.thinking }),
-		...(offered === undefined ? (extra.length === 0 ? {} : { modelTools: { add: extra } }) : { modelTools: offered }),
+		// Names only: Durable stores the filter by name, so a tool that is not installed yet is left out when it is.
+		tools: denied.length === 0 ? null : { remove: denied.map((name) => ({ name }) as ToolRegistration) },
+		...(extra.length === 0 ? {} : { modelTools: { add: extra } }),
 		instructions,
 		cwd,
-		...(profile.maxTurns === undefined ? {} : { maxTurns: profile.maxTurns }),
+		...(agent.maxTurns === undefined ? {} : { maxTurns: agent.maxTurns }),
 	};
 	const identity: IdentityState = {
 		name: spec.name,
-		profile: profile.name,
-		parent: api.conversationId,
+		profile: agent.name,
+		parent: parent.conversationId,
 		background: spec.background,
 		...(worktree === undefined ? {} : { worktree }),
 		...(sandbox === undefined ? {} : { sandbox }),
 		...(spec.swarm === true ? { swarm: true } : {}),
 	};
-	return { change, identity, warnings };
+	return { change, identity, profile, warnings };
 }
 
 export async function createChild(
@@ -180,10 +197,12 @@ export async function createChild(
 	ownerTask: TaskId,
 	change: AgentChange,
 	identity: IdentityState,
+	profile?: ResolvedProfile,
 ): Promise<ConversationId> {
 	const created = await tx.createConversation({ ownership: { kind: "task", taskId: ownerTask } });
 	await configure(tx, created.id, change);
 	Object.assign(await tx.doc(Identity, created.id), identity);
+	if (profile !== undefined) (await tx.doc(ProfileDoc, created.id)).current = profile;
 	if (identity.sandbox !== undefined) (await tx.doc(SandboxBinding, created.id)).ref = identity.sandbox;
 	return created.id;
 }
@@ -313,7 +332,7 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 			const settled = state !== undefined && "value" in state ? state.value : undefined;
 			const identity = await runtime.snapshot(Identity, conversationId, context);
 			// A background subagent may get more messages, so its sandbox stays and each answer pulls its branch again. Only
-			// an explicit stop (agents stop, /stop: `markStopped`) ends it: its work comes back and its sandbox goes. Esc in
+			// an explicit stop (conversations stop, /stop: `markStopped`) ends it: its work comes back and its sandbox goes. Esc in
 			// its conversation or a withdrawn message also ends a submission as aborted, and leaves everything as it was.
 			const stopped = settled?.status === "unanswered" && settled.reason === "aborted" && identity?.stopped === true;
 			const done = identity?.wrappedUp === true;
@@ -384,20 +403,20 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 
 const SubagentParameters = obj({
 	task: str({ description: "The complete task: the subagent sees nothing of this conversation" }),
-	agent: opt(str({ description: "Profile name (see agent_profiles); default general" })),
+	agent: opt(str({ description: "Agent name (see agents); default general" })),
 	name: opt(str({ description: "A short name for it, unique among background subagents" })),
 	isolation: opt(
 		str({
 			description:
 				"none | worktree (own git worktree and branch) | sandbox or sandbox:<kind> (own sbx sandbox VM; its commits " +
-				"come back as branch sbx/<sandbox>/<branch>). Default: the profile's choice",
+				"come back as branch sbx/<sandbox>/<branch>). Default: the agent's choice",
 		}),
 	),
 	keepSandbox: opt(bool({ description: "Sandbox isolation: keep the sandbox after its work is pulled back" })),
 	background: opt(
 		bool({
 			description:
-				"Return at once and keep working; its answer arrives later as a message. Message it with agents send.",
+				"Return at once and keep working; its answer arrives later as a message. Message it with conversations send.",
 		}),
 	),
 });
@@ -406,7 +425,7 @@ const ParallelParameters = obj({
 	tasks: arr(
 		obj({
 			task: str({ description: "The complete task for this subagent" }),
-			agent: opt(str({ description: "Profile name; default general" })),
+			agent: opt(str({ description: "Agent name; default general" })),
 			name: opt(str({ description: "A short name for it" })),
 			isolation: opt(str({ description: "none | worktree | sandbox | sandbox:<kind>" })),
 			keepSandbox: opt(bool()),
@@ -428,8 +447,14 @@ type ChildStatus = {
 	conversationId?: number;
 };
 
+/**
+ * Starts a background subagent from outside any tool call (`/agents spawn`): the same child, anchor and reporter the
+ * subagent tool makes, so its answer comes back to `from` as a report. Returns what it started, for a notice.
+ */
+export type SpawnAgent = (from: ConversationId, agent: string, task: string, context: Context) => Promise<string>;
+
 /** The orchestration tools and their tasks: subagent, parallel. Subagents do not get them. */
-export function createOrchestration(host: Host): { orchestration: Extension; tasks: Extension } {
+export function createOrchestration(host: Host): { orchestration: Extension; tasks: Extension; spawn: SpawnAgent } {
 	// eslint-disable-next-line prefer-const -- the tools refer to their own extension, defined below them.
 	let orchestration: Extension;
 	reporterSandboxes.current = host.sandboxes;
@@ -437,11 +462,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const subagent = defineTool({
 		name: "subagent",
 		description:
-			"Delegate a self-contained task to a subagent: its own conversation with a profile's model, tools, and " +
-			"instructions (see agent_profiles). It does not see this conversation, so give it everything it needs. " +
+			"Delegate a self-contained task to a subagent: its own conversation with an agent's model, tools, and " +
+			"instructions (see agents). It does not see this conversation, so give it everything it needs. " +
 			"By default this waits and returns its final answer; with background: true it returns at once and the answer " +
 			"arrives later as a message, while you keep working. Isolated subagents (isolation worktree, or the worker " +
-			"profile) change files in their own git worktree and branch, which you then review and merge; isolation " +
+			"agent) change files in their own git worktree and branch, which you then review and merge; isolation " +
 			"sandbox[:kind] runs one in its own sandbox VM, and its commits come back as a local branch. " +
 			"For several independent tasks at once, use parallel.",
 		parameters: SubagentParameters,
@@ -463,19 +488,19 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			}
 			// A bad isolation fails before anything is made.
 			if (args.isolation !== undefined) parseIsolation(args.isolation);
-			const profile = host.profiles.get(args.agent);
-			if (profile.runner === "antigravity") {
+			const agent = host.agents.get(args.agent);
+			if (agent.runner === "antigravity") {
 				if (args.background === true) {
 					throw new Error(
-						`Profile ${profile.name} runs on Antigravity, which has no background mode; call it in the foreground or through parallel.`,
+						`Agent ${agent.name} runs on Antigravity, which has no background mode; call it in the foreground or through parallel.`,
 					);
 				}
-				return runAntigravity(api, profile, args, context);
+				return runAntigravity(api, agent, args, context);
 			}
-			const name = args.name?.trim() || (await uniqueName(api, profile.name, args.background === true, context));
+			const name = args.name?.trim() || (await uniqueName(api, agent.name, args.background === true, context));
 			const spec: ChildSpec = {
 				name,
-				agent: profile.name,
+				agent: agent.name,
 				...(args.isolation === undefined ? {} : { isolation: args.isolation as Isolation }),
 				...(args.keepSandbox === undefined ? {} : { keepSandbox: args.keepSandbox }),
 				background: args.background === true,
@@ -487,12 +512,13 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				api.commit(async (tx) => (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0]?.id, context);
 			let child = await scan();
 			if (child === undefined) {
-				const { change, identity, warnings } = await prepareChild(host, orchestration, api, spec, `t${api.taskId}`, context);
+				const parent = await parentOf(api, context);
+				const { change, identity, profile, warnings } = await prepareChild(host, orchestration, parent, spec, `t${api.taskId}`, context);
 				const withWarnings: IdentityState = warnings.length === 0 ? identity : { ...identity, warnings };
 				try {
 					child = await api.commit(async (tx) => {
 						const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-						return existing?.id ?? createChild(tx, api.taskId, change, withWarnings);
+						return existing?.id ?? createChild(tx, api.taskId, change, withWarnings, profile);
 					}, context);
 				} catch (error) {
 					// No child holds the workspace just made, so nothing would ever clean it up.
@@ -500,7 +526,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					throw error;
 				}
 			}
-			await api.details({ conversationId: child, name, agent: profile.name }, context);
+			await api.details({ conversationId: child, name, agent: agent.name }, context);
 			const handle = (await api.conversation(child, context))!;
 			await handle.submit(
 				{
@@ -517,12 +543,13 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	});
 
 	/**
-	 * A profile with `runner: antigravity`: one agy run as a nested call, in its own worktree when isolated. Replay-safe
-	 * like the rest of the tool: a rerun finds the worktree (same key) and the nested call (same key and arguments).
+	 * An agent with `runner: antigravity`: one agy run as a nested call, in its own worktree when isolated. Profiles do
+	 * not apply: agy has its own tools. Replay-safe like the rest of the tool: a rerun finds the worktree (same key) and
+	 * the nested call (same key and arguments).
 	 */
 	async function runAntigravity(
 		api: ToolExecutionApi,
-		profile: AgentProfile,
+		profile: AgentDefinition,
 		args: { task: string; name?: string; isolation?: string },
 		context: Context,
 	) {
@@ -530,7 +557,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		const isolation = args.isolation ?? profile.isolation;
 		// agy runs on this machine; it has no way into a sandbox.
 		if (parseIsolation(isolation).mode === "sandbox") {
-			throw new Error(`Profile ${profile.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
+			throw new Error(`Agent ${profile.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
 		}
 		let cwd = (await api.agent(context)).cwd ?? host.cwd;
 		let worktree: IdentityState["worktree"];
@@ -568,7 +595,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			output: [
 				{
 					type: "text" as const,
-					text: [text, summary, `[subagent ${name} (profile ${profile.name}, Antigravity)]`].filter(Boolean).join("\n\n"),
+					text: [text, summary, `[subagent ${name} (agent ${profile.name}, Antigravity)]`].filter(Boolean).join("\n\n"),
 				},
 			],
 			isError: result.isError,
@@ -615,67 +642,117 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	async function startBackground(api: ToolExecutionApi, spec: ChildSpec, task: string, context: Context) {
 		const known = (await api.snapshot(Background, api.conversationId, context))?.agents[spec.name];
 		if (known !== undefined && known.createdBy !== api.taskId) {
-			throw new Error(`A background subagent named ${spec.name} exists; message it with agents send, or pick another name.`);
+			throw new Error(`A background subagent named ${spec.name} exists; message it with conversations send, or pick another name.`);
 		}
 		// A rerun after the child exists reuses it; its workspace is not made again.
 		if (known !== undefined) {
 			return {
 				output: [{ type: "text" as const, text: `Started background subagent ${spec.name} (conversation #${known.conversationId}).` }],
-				details: { conversationId: known.conversationId, name: spec.name, agent: known.profile ?? "general", background: true },
+				details: { conversationId: known.conversationId, name: spec.name, agent: known.profile ?? DEFAULT_AGENT, background: true },
 			};
 		}
-		const { change, identity: made, warnings } = await prepareChild(host, orchestration, api, spec, `bg${api.taskId}`, context);
-		const identity: IdentityState = warnings.length === 0 ? made : { ...made, warnings };
-		const child = await api.commit(async (tx) => {
-			const state = await tx.doc(Background, api.conversationId);
-			const existing = state.agents[spec.name];
-			if (existing !== undefined) return existing.conversationId;
-			// Both are background tasks of this conversation: its Esc and idle waits skip them.
-			const background = { ownership: { kind: "conversation" }, background: true } as const;
-			const anchor = await tx.createTask(Anchor, null, background);
-			const id = await createChild(tx, anchor, change, identity);
-			state.agents[spec.name] = {
-				conversationId: id,
-				...(identity.profile === undefined ? {} : { profile: identity.profile }),
-				createdBy: api.taskId,
-				reported: [],
-			};
-			const input: ReporterInput = {
-				name: spec.name,
-				conversationId: id,
-				reportTo: api.conversationId,
-				message: task,
-				followUp: false,
-			};
-			await tx.createTask(Reporter, input, background);
-			return id;
-		}, context).catch(async (error: unknown) => {
-			// No child holds the workspace just made, so nothing would ever clean it up.
-			if ((await api.snapshot(Background, api.conversationId, context))?.agents[spec.name] === undefined) {
-				await wrapUp(host.sandboxes, made, true);
-			}
-			throw error;
-		});
+		const parent = await parentOf(api, context);
+		const { child, identity, warnings } = await makeBackground(parent, api, spec, task, `bg${api.taskId}`, api.taskId, context);
 		return {
 			output: [
 				{
 					type: "text" as const,
 					text:
-						`Started background subagent ${spec.name} (conversation #${child}, profile ${identity.profile}). ` +
-						"Its answer arrives as a message when it finishes; agents send/stop/read reach it meanwhile." +
+						`Started background subagent ${spec.name} (conversation #${child}, agent ${identity.profile}). ` +
+						"Its answer arrives as a message when it finishes; conversations send/stop/read reach it meanwhile." +
 						(warnings.length === 0 ? "" : ` Warnings: ${warnings.join("; ")}`),
 				},
 			],
-			details: { conversationId: child, name: spec.name, agent: identity.profile ?? "general", background: true },
+			details: { conversationId: child, name: spec.name, agent: identity.profile ?? DEFAULT_AGENT, background: true },
 		};
 	}
+
+	/**
+	 * A background child of `parent`: its conversation hangs off an anchor task, and a reporter delivers `task` and
+	 * reports each answer back. `createdBy` is the tool call that asked, so its rerun finds the child; without one (the
+	 * UI), the anchor stands in, as nothing reruns.
+	 */
+	async function makeBackground(
+		parent: ParentRef,
+		committer: { commit<T>(operation: (tx: Tx) => Promise<T>, context: Context): Promise<T> },
+		spec: ChildSpec,
+		task: string,
+		key: string,
+		createdBy: TaskId | undefined,
+		context: Context,
+	): Promise<{ child: ConversationId; identity: IdentityState; warnings: string[] }> {
+		const { change, identity: made, profile, warnings } = await prepareChild(host, orchestration, parent, spec, key, context);
+		const identity: IdentityState = warnings.length === 0 ? made : { ...made, warnings };
+		const child = await committer
+			.commit(async (tx) => {
+				const state = await tx.doc(Background, parent.conversationId);
+				const existing = state.agents[spec.name];
+				if (existing !== undefined) {
+					if (createdBy === undefined) throw new Error(`A background subagent named ${spec.name} exists`);
+					return existing.conversationId;
+				}
+				// Both are background tasks of this conversation: its Esc and idle waits skip them. Named, since a host commit
+				// (the UI's) is bound to no conversation.
+				const background = {
+					ownership: { kind: "conversation" },
+					conversationId: parent.conversationId,
+					background: true,
+				} as const;
+				const anchor = await tx.createTask(Anchor, null, background);
+				const id = await createChild(tx, anchor, change, identity, profile);
+				state.agents[spec.name] = {
+					conversationId: id,
+					...(identity.profile === undefined ? {} : { profile: identity.profile }),
+					createdBy: createdBy ?? anchor,
+					reported: [],
+				};
+				const input: ReporterInput = {
+					name: spec.name,
+					conversationId: id,
+					reportTo: parent.conversationId,
+					message: task,
+					followUp: false,
+				};
+				await tx.createTask(Reporter, input, background);
+				return id;
+			}, context)
+			.catch(async (error: unknown) => {
+				// No child holds the workspace just made, so nothing would ever clean it up. (From the UI a record by that name is
+				// another subagent's: nothing reruns there.)
+				const record = (await parent.read.snapshot(Background, parent.conversationId, context))?.agents[spec.name];
+				if (record === undefined || createdBy === undefined) {
+					await wrapUp(host.sandboxes, made, true);
+				}
+				throw error;
+			});
+		return { child, identity, warnings };
+	}
+
+	const spawn: SpawnAgent = async (from, agentName, task, context) => {
+		const harness = requireHarness(host);
+		const agent = host.agents.get(agentName);
+		if (agent.runner === "antigravity") {
+			throw new Error(`Agent ${agent.name} runs on Antigravity, which has no background mode; ask the agent to call it instead.`);
+		}
+		const taken = (await harness.snapshot(Background, from, context))?.agents ?? {};
+		let name = agent.name;
+		for (let index = 1; Object.hasOwn(taken, name); index++) name = `${agent.name}-${index}`;
+		const cwd = (await harness.snapshot(AgentDoc, from, context))?.cwd;
+		const parent: ParentRef = { conversationId: from, ...(cwd === undefined ? {} : { cwd }), read: harness };
+		const spec: ChildSpec = { name, agent: agent.name, background: true };
+		const { child, warnings } = await makeBackground(parent, harness, spec, task, `ui${Date.now().toString(36)}`, undefined, context);
+		return (
+			`Started ${name} (agent ${agent.name}) as background conversation #${child}; its answer comes back here as a report.` +
+			(warnings.length === 0 ? "" : ` Warnings: ${warnings.join("; ")}`)
+		);
+	};
 
 	const parallel = defineTool<typeof ParallelParameters, JsonValue, ParallelCheckpoint>({
 		name: "parallel",
 		description:
-			"Run several independent tasks at once, each in its own subagent (see agent_profiles), and return all their " +
+			"Run several independent tasks at once, each in its own subagent (see agents), and return all their " +
 			"answers. Each subagent sees only its own task. Use it to fan out research, reviews, or changes to separate " +
-			"areas; give changing subagents isolation worktree (or the worker profile) so their edits never collide. " +
+			"areas; give changing subagents isolation worktree (or the worker agent) so their edits never collide. " +
 			`At most ${MAX_PARALLEL_TASKS} tasks; ${DEFAULT_PARALLEL} run at a time unless maxConcurrency says otherwise.`,
 		parameters: ParallelParameters,
 		replay: "safe",
@@ -684,9 +761,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			if (total === 0) throw new Error("parallel needs at least one task");
 			if (total > MAX_PARALLEL_TASKS) throw new Error(`parallel takes at most ${MAX_PARALLEL_TASKS} tasks`);
 			const cap = Math.max(1, Math.min(args.maxConcurrency ?? DEFAULT_PARALLEL, MAX_PARALLEL));
-			// Every profile is checked before anything starts.
+			// Every agent is checked before anything starts.
 			const specs = args.tasks.map((item, index) => {
-				const agent = host.profiles.get(item.agent).name;
+				const agent = host.agents.get(item.agent).name;
 				if (item.isolation !== undefined) parseIsolation(item.isolation);
 				return {
 					agent,
@@ -770,13 +847,14 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	orchestration = defineExtension({
 		name: "pi-durable-orchestration",
 		tools: [subagent, parallel],
-		// Profiles change on /reload; the section is sent again only when its text changes.
+		// Agents change on /reload; the section is sent again only when its text changes.
 		sections: [
 			section(
-				"agent_profiles",
+				"agents",
 				() =>
-					"Subagent profiles for the subagent and parallel tools (agent parameter):\n" +
-					`${host.profiles.describe()}\n` +
+					"Agents for the subagent and parallel tools (agent parameter); each works within your own profile (skills, " +
+					"MCP, tools), narrowed by its own:\n" +
+					`${host.agents.describe()}\n` +
 					"Delegate work that is self-contained or can run alongside yours; keep work that needs this conversation's " +
 					"context. Run independent tasks with parallel rather than one subagent after another. Subagents that " +
 					"change files at the same time need isolation worktree (or sandbox[:kind], for work that needs its own " +
@@ -786,7 +864,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	});
 	// Task definitions every conversation needs, also subagents sending to background subagents.
 	const tasks = defineExtension({ name: "pi-durable-tasks", tasks: [Anchor, Reporter] });
-	return { orchestration, tasks };
+	return { orchestration, tasks, spawn };
 }
 
 

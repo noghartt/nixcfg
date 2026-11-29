@@ -90,6 +90,20 @@ export class PiResources {
 	}
 
 	/**
+	 * The skill command (`skill:<name>`) or prompt template an input invokes, as profiles name it; undefined for anything
+	 * else, which reaches the model as typed.
+	 */
+	commandOf(text: string): string | undefined {
+		if (!text.startsWith("/")) return undefined;
+		const space = text.search(/\s/u);
+		const name = space === -1 ? text.slice(1) : text.slice(1, space);
+		if (name.startsWith("skill:")) {
+			return this.skills.some((skill) => skill.name === name.slice(6)) ? name : undefined;
+		}
+		return this.prompts.some((template) => template.name === name) ? name : undefined;
+	}
+
+	/**
 	 * pi's input expansion: `/skill:name args` becomes the skill block pi writes (rendered collapsed by the TUI), and
 	 * `/template args` a prompt template. Anything else is returned as is.
 	 */

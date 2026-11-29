@@ -140,7 +140,7 @@ export class ReferenceAutocomplete implements AutocompleteProvider {
 				.map((c) => ({
 					value: `@agent:${agentRef(c)}`,
 					label: c.label,
-					description: [c.kind, c.profile, c.title === undefined ? undefined : oneLine(c.title, 80)]
+					description: [c.kind, c.agent, c.title === undefined ? undefined : oneLine(c.title, 80)]
 						.filter(Boolean)
 						.join(" · "),
 				}));

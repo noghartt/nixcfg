@@ -12,7 +12,7 @@ import { runTrace } from "./trace-cli.ts";
 import { runDashboard, runDurableTui } from "./tui.ts";
 
 const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind[:name]]]
-                  [--draft <file> | --prompt-file <file>]
+                  [--profile <name>] [--agent <name>] [--draft <file> | --prompt-file <file>]
        pi-durable agents
        pi-durable accounts list | login <name> | remove <name>
        pi-durable mcp add | remove | list | login | logout ...
@@ -29,6 +29,10 @@ prompt templates); Pi extensions are not loaded.
   --sandbox[=kind[:name]]
                         Run the session's tools in an sbx sandbox (default kind; reattached
                         on resume); /sandbox changes it
+  --profile <name>      The main conversation's profile: which skills, MCP servers, commands and
+                        tools it has (/profiles changes it)
+  --agent <name>        Make the main conversation that agent: its instructions, model, thinking
+                        and profile (inside --profile, when both are given)
   --draft <file>        Put the file's text in the editor, not sent (what a /btw fork opens in
                         a Rex tab); a handoff pi-durable wrote is deleted once read
   --prompt-file <file>  Send the file's text as the first prompt at once, as a prompt (what
@@ -42,8 +46,10 @@ prompt templates); Pi extensions are not loaded.
   -h, --help            Show this help
   -v, --version         Show the Pi/Durable version`;
 
-/** `--sandbox[=kind[:name]]`, for the first session opened. */
+/** `--sandbox[=kind[:name]]`, `--profile` and `--agent`, for the first session opened. */
 let sandbox: string | undefined;
+let profile: string | undefined;
+let agent: string | undefined;
 /** `--draft` and `--prompt-file`, for the first session opened. */
 let startup: { draft?: string; prompt?: string } = {};
 
@@ -63,6 +69,8 @@ function parseArgs(argv: readonly string[]): SessionTarget | "agents" {
 			return process.exit(2);
 	}
 	sandbox = args.sandbox;
+	profile = args.profile;
+	agent = args.agent;
 	startup = { ...(args.draft === undefined ? {} : { draft: args.draft }), ...(args.prompt === undefined ? {} : { prompt: args.prompt }) };
 	return args.target;
 }
@@ -88,9 +96,16 @@ if (process.argv[2] === "mcp") {
 const parsed = parseArgs(process.argv.slice(2));
 let target: SessionTarget | undefined = parsed === "agents" ? await runDashboard() : parsed;
 while (target !== undefined) {
-	durable = await openDurable({ target, ...(sandbox === undefined ? {} : { sandbox }) });
-	// /new and /resume open sessions as they are; /sandbox changes them.
+	durable = await openDurable({
+		target,
+		...(sandbox === undefined ? {} : { sandbox }),
+		...(profile === undefined ? {} : { profile }),
+		...(agent === undefined ? {} : { agent }),
+	});
+	// /new and /resume open sessions as they are; /sandbox and /profiles change them.
 	sandbox = undefined;
+	profile = undefined;
+	agent = undefined;
 	try {
 		const first = startup;
 		startup = {};

@@ -28,6 +28,16 @@ whenever it feels like a checkpoint.
   into a new session in a Rex split / tab with `@session:`, the question and the answer as its draft.
   `pi-durable` takes `--draft <file>` and `--prompt-file <file>` for those (the prompt sent as a prompt, never a
   slash command; only its own 0600 handoffs deleted) (`docs/pi-durable.md` Side questions).
+- **home/noghartt/pi-durable**: profiles, capability sets for the main session and every subagent: which
+  skills, MCP servers and tools, slash commands (templates, skill commands, `/btw`, `/swarm`, `/research`)
+  and tools a conversation has. YAML in `<agent dir>/profiles/` (also `~/.agents/profiles/` and trusted
+  projects), `extends` with inheritance, a built-in `main` with everything. `/profiles` lists, uses and
+  shows them, `pi-durable --profile <name>` sets main's; a switch applies from the next turn and is an
+  entry in the conversation. Subagents get their parent's profile, or their agent's inside it, and never
+  more; a conversation's resolved profile is a durable snapshot (`docs/pi-durable.md` Profiles).
+- **home/noghartt/pi-durable**: `/agents` is the agent manager (list, `show`, `spawn <agent> <task>`
+  starts a background subagent that reports back), and `pi-durable --agent <name>` makes main that
+  persona (`docs/pi-durable.md` Agents).
 - **home/noghartt/pi-durable**: `/tree` and `/fork` take Shift+P to peek at a node's branch live in an
   overlay above the session, and, inside Rex, Shift+S / Shift+W to continue from the node in a split
   or a new tab without switching. The pane runs `pi-durable follow`, which shows the branch from the
@@ -132,6 +142,12 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: subagent "profiles" are now agents (personas, `src/agents.ts`) with a
+  `profile:` field and narrowing `skills`/`mcp`/`commands`/`tools`; the prompt section is `agents`.
+  The conversation switcher moved from `/agents` to `/switch`, and the model's `agents` tool is now
+  `conversations`. MCP tools follow the profile instead of being dropped for agents with a `tools` list;
+  the read-only agents (`explore`, `reviewer`, `scout`, the reviewers, the research agents) get only
+  `readOnlyHint` tools (`mcp: readonly`).
 - **home/noghartt/pi-durable**: `/fork` lists answers as well as user messages (the tree without tool
   results); Enter on an answer forks just after it.
 - **home/noghartt/pi-durable**: the `codex-reviewer` and `research-critic` profiles run on

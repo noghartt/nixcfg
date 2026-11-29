@@ -58,6 +58,17 @@ import { CLEAR_WORDS, formatDuration } from "./goals.ts";
 import { BtwComponent, btwForkDraft } from "./btw.ts";
 import { DashboardComponent, type DashboardRow } from "./dashboard.ts";
 import { ReportPanel, StatusComponent } from "./status.ts";
+import { allowsCommand } from "./profiles.ts";
+import {
+	agentLines,
+	agentRow,
+	agentsCompletions,
+	parseAgentsCommand,
+	parseProfilesCommand,
+	profileLines,
+	profileRow,
+	profilesCompletions,
+} from "./profiles-view.ts";
 import { validAccountName } from "./accounts.ts";
 import {
 	ACCOUNTS_HINT,
@@ -421,7 +432,7 @@ export class DurableTui {
 		];
 		this.#activity.addChild(
 			new TruncatedText(
-				theme.fg("accent", `Agents: ${counts.filter(Boolean).join(", ")}`) + theme.fg("dim", " · /agents switch · /stop"),
+				theme.fg("accent", `Agents: ${counts.filter(Boolean).join(", ")}`) + theme.fg("dim", " · /switch · /stop"),
 				1,
 				0,
 			),
@@ -550,10 +561,18 @@ export class DurableTui {
 			);
 			return;
 		}
+		// The profile only when it is not plain main: everything is the usual case and needs no reminder.
+		const current = view.profile.current;
+		const persona = current.agent === undefined ? "" : ` as ${current.agent}`;
+		const waiting = view.profile.next === undefined ? "" : ` → ${view.profile.next.name} after this turn`;
+		const profile =
+			current.layers.length === 0 && current.agent === undefined && waiting === ""
+				? ""
+				: theme.fg("accent", ` [${current.name}${persona}${waiting}]`);
 		this.#footerHints.setText(
-			`${theme.fg(label === "main" ? "dim" : "accent", label)}${theme.fg(
+			`${theme.fg(label === "main" ? "dim" : "accent", label)}${profile}${theme.fg(
 				"dim",
-				` · ${model} · thinking:${agent.thinkingLevel ?? "off"} (${keyText("app.thinking.cycle")}) · ${keyText("app.model.select")} model · /tree · /agents · /dashboard · ${keyText("app.message.followUp")} follow-up · ${keyText("app.clear")} exit`,
+				` · ${model} · thinking:${agent.thinkingLevel ?? "off"} (${keyText("app.thinking.cycle")}) · ${keyText("app.model.select")} model · /tree · /switch · /dashboard · ${keyText("app.message.followUp")} follow-up · ${keyText("app.clear")} exit`,
 			)}`,
 		);
 	}
@@ -724,7 +743,7 @@ export async function runDurableTui(
 			const traits = [
 				candidate.id === snapshot.conversation.conversation.id ? "(shown)" : undefined,
 				working.has(candidate.id) ? `[${working.get(candidate.id)}]` : undefined,
-				candidate.profile !== undefined && candidate.profile !== "general" ? `<${candidate.profile}>` : undefined,
+				candidate.agent !== undefined && candidate.agent !== "general" ? `<${candidate.agent}>` : undefined,
 				candidate.background === true ? "<background>" : undefined,
 				candidate.title,
 			].filter(Boolean);
@@ -914,27 +933,76 @@ export async function runDurableTui(
 		);
 	};
 
-	const showProfiles = (): void => {
-		const items: SelectItem[] = durable.profiles.all.map((profile) => {
-			const traits = [
-				profile.runner === "antigravity" ? `agy ${profile.model ?? "default"}` : profile.model,
-				profile.tools === undefined || profile.runner === "antigravity" ? undefined : `tools: ${profile.tools.join(",")}`,
-				profile.isolation === "worktree" ? "worktree" : undefined,
-				profile.source === "built-in" ? "built-in" : profile.source,
-			].filter(Boolean);
-			return { value: profile.name, label: profile.name, description: `${profile.description} (${traits.join("; ")})` };
-		});
+	const showLines = (title: string, lines: () => string[]): void => {
 		view.mount(
-			new ListSelector(
-				"Agent profiles (enter asks for a subagent with it):",
-				items,
-				(value) => {
-					view.restoreEditor();
-					view.editor.setText(`Use a ${value} subagent to `);
-				},
+			new ReportPanel(
+				{ title, loading: "Reading…" },
+				async () => lines(),
 				() => view.restoreEditor(),
+				() => view.ui.requestRender(),
 			),
 		);
+	};
+
+	/** `/profiles`: list (enter switches), `use`, `show`. */
+	const profilesCommand = (args: string): void => {
+		const command = parseProfilesCommand(args);
+		const current = source.current().profile.current;
+		switch (command.kind) {
+			case "usage":
+				return controller.notify("info", command.message);
+			case "use":
+				return void controller.setProfile(command.name);
+			case "show": {
+				if (!durable.profiles.has(command.name)) return controller.notify("error", `No profile "${command.name}"; /profiles lists them`);
+				const profile = durable.profiles.get(command.name);
+				return showLines(`Profile ${profile.name}`, () => profileLines(profile, current));
+			}
+			case "list": {
+				const items: SelectItem[] = durable.profiles.all.map((profile) => ({ value: profile.name, ...profileRow(profile, current) }));
+				return view.mount(
+					new ListSelector(
+						`Profiles (● this conversation's; enter switches to one from the next turn):`,
+						items,
+						(value) => {
+							view.restoreEditor();
+							void controller.setProfile(value);
+						},
+						() => view.restoreEditor(),
+					),
+				);
+			}
+		}
+	};
+
+	/** `/agents`: list (enter starts a spawn command), `show`, `spawn`. */
+	const agentsCommand = (args: string): void => {
+		const command = parseAgentsCommand(args);
+		switch (command.kind) {
+			case "usage":
+				return controller.notify("info", command.message);
+			case "spawn":
+				return void controller.spawnAgent(command.agent, command.task);
+			case "show": {
+				const agent = durable.agents.find(command.name);
+				if (agent === undefined) return controller.notify("error", `No agent "${command.name}"; /agents lists them`);
+				return showLines(`Agent ${agent.name}`, () => agentLines(agent));
+			}
+			case "list": {
+				const items: SelectItem[] = durable.agents.all.map((agent) => ({ value: agent.name, ...agentRow(agent) }));
+				return view.mount(
+					new ListSelector(
+						"Agents (enter starts /agents spawn with it; the task follows):",
+						items,
+						(value) => {
+							view.restoreEditor();
+							view.editor.setText(`/agents spawn ${value} `);
+						},
+						() => view.restoreEditor(),
+					),
+				);
+			}
+		}
 	};
 
 	const showDashboard = (): void => {
@@ -1191,9 +1259,20 @@ export async function runDurableTui(
 		{ name: "tree", description: "Navigate the session tree (switch branches)" },
 		{ name: "fork", description: "Branch from a previous message or answer (the tree without tool results)" },
 		{ name: "clone", description: "Branch the current conversation at its current position" },
-		{ name: "agents", description: "Switch to the main conversation, a branch, or a subagent's" },
+		{ name: "switch", description: "Switch to the main conversation, a branch, or a subagent's" },
 		{ name: "stop", description: "Stop a working subagent or a watcher" },
-		{ name: "profiles", description: "List agent profiles for subagents" },
+		{
+			name: "agents",
+			description: "Agents (personas): list, show one, or spawn one in the background",
+			argumentHint: "[show <name> | spawn <agent> <task>]",
+			getArgumentCompletions: (prefix) => agentsCompletions(prefix, () => durable.agents.all),
+		},
+		{
+			name: "profiles",
+			description: "Profiles (what skills, MCP, commands and tools are available): list, use one, show one",
+			argumentHint: "[use <name> | show <name>]",
+			getArgumentCompletions: (prefix) => profilesCompletions(prefix, () => durable.profiles.all),
+		},
 		{ name: "dashboard", description: "All sessions and their agents, by project" },
 		{
 			name: "btw",
@@ -1287,22 +1366,32 @@ export async function runDurableTui(
 		{ name: "trust", description: "Trust this project and load its skills and prompts" },
 		{ name: "quit", description: "Quit pi-durable" },
 	];
-	const commands = (): SlashCommand[] => [
-		...builtins,
-		...resources.prompts.map((template) => ({
-			name: template.name,
-			description: template.description,
-			...(template.argumentHint === undefined ? {} : { argumentHint: template.argumentHint }),
-		})),
-		...(settings.getEnableSkillCommands()
-			? resources.skills.map((skill) => ({ name: `skill:${skill.name}`, description: skill.description }))
-			: []),
-	];
+	// What the shown conversation's profile leaves out is not offered; session commands always are.
+	const commands = (): SlashCommand[] => {
+		const profile = source.current().profile.current;
+		return [
+			...builtins,
+			...resources.prompts.map((template) => ({
+				name: template.name,
+				description: template.description,
+				...(template.argumentHint === undefined ? {} : { argumentHint: template.argumentHint }),
+			})),
+			...(settings.getEnableSkillCommands()
+				? resources.skills.map((skill) => ({ name: `skill:${skill.name}`, description: skill.description }))
+				: []),
+		].filter((command) => allowsCommand(profile, command.name));
+	};
+	/** Feature commands this TUI runs itself, which a profile can leave out like templates and skills. */
+	const FEATURE_COMMANDS = new Set(["btw", "swarm", "research"]);
 
 	const dispatch = (text: string): void => {
 		const space = text.indexOf(" ");
 		const name = text.startsWith("/") ? (space === -1 ? text.slice(1) : text.slice(1, space)) : "";
 		const args = space === -1 ? "" : text.slice(space + 1).trim();
+		const profile = source.current().profile.current;
+		if (FEATURE_COMMANDS.has(name) && !allowsCommand(profile, name)) {
+			return controller.notify("error", `/${name} is not in profile ${profile.name} (/profiles show ${profile.name})`);
+		}
 		switch (name) {
 			case "model": {
 				const separator = args.indexOf("/");
@@ -1320,12 +1409,14 @@ export async function runDurableTui(
 				return void showTree("fork");
 			case "clone":
 				return void controller.clone();
-			case "agents":
+			case "switch":
 				return selectConversation();
 			case "stop":
 				return showStop();
+			case "agents":
+				return agentsCommand(args);
 			case "profiles":
-				return showProfiles();
+				return profilesCommand(args);
 			case "dashboard":
 				return showDashboard();
 			case "btw":
@@ -1355,7 +1446,7 @@ export async function runDurableTui(
 				if (!resources.skills.some((skill) => skill.name === "research")) {
 					return controller.notify("error", "The research skill is not loaded (pi/agent/skills/research); /reload after installing it");
 				}
-				return void controller.submit(`/skill:research ${args}`, "steer");
+				return void controller.research(args);
 			case "sandbox":
 				return void controller.sandbox(args);
 			case "label":
@@ -1446,7 +1537,17 @@ export async function runDurableTui(
 		showError: (message) => console.error(message),
 		onChanged: () => view.ui.requestRender(),
 	});
-	const unsubscribe = source.subscribe(() => view.apply(source.current()));
+	// The command list follows the shown conversation's profile: another conversation, or a switch.
+	let commandsFor = JSON.stringify(source.current().profile.current);
+	const unsubscribe = source.subscribe(() => {
+		const snapshot = source.current();
+		const key = JSON.stringify(snapshot.profile.current);
+		if (key !== commandsFor) {
+			commandsFor = key;
+			view.setCommands(commands(), references);
+		}
+		view.apply(snapshot);
+	});
 	view.start();
 	themes.applyFromSettings();
 	view.apply(source.current());

@@ -37,7 +37,7 @@ in
     ''
   );
 
-  # Subagent profiles, one link per file so hand-added profiles beside them survive.
+  # Agents (subagent personas), one link per file so hand-added agents beside them survive.
   # The research skill drives pi-durable's own research tools and profiles
   # (docs/deep-research.md), so it ships here rather than in cli/agents/skills.nix.
   xdg.configFile =

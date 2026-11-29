@@ -1,3 +1,4 @@
+import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, type PromptInput, section } from "@earendil-works/pi-durable";
 import { buildSystemPromptSections } from "#pi/core/system-prompt.js";
 import { bashToolSystemPromptContribution } from "#pi/core/tools/bash.js";
@@ -5,6 +6,8 @@ import { editToolSystemPromptContribution } from "#pi/core/tools/edit.js";
 import { readToolSystemPromptContribution } from "#pi/core/tools/read.js";
 import { writeToolSystemPromptContribution } from "#pi/core/tools/write.js";
 import { antigravitySystemPromptContribution } from "./antigravity.ts";
+import { profileOf } from "./capabilities.ts";
+import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
 import { createRexContext } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
@@ -22,7 +25,7 @@ const CONTRIBUTIONS = {
 	write: writeToolSystemPromptContribution,
 	antigravity: antigravitySystemPromptContribution,
 	subagent: {
-		snippet: "Delegate a self-contained task to a subagent (a profile's model and tools), waiting or in the background",
+		snippet: "Delegate a self-contained task to a subagent (an agent's model and instructions), waiting or in the background",
 		guidelines: [
 			"Use subagent for self-contained work that would flood this conversation (wide searches, reviews, separate changes); give it the full task, it sees nothing of this conversation.",
 		],
@@ -47,7 +50,7 @@ const CONTRIBUTIONS = {
 			"Use watch for long-running commands (test suites, builds, servers) instead of blocking bash; end your turn and act on the report when it arrives.",
 		],
 	},
-	agents: {
+	conversations: {
 		snippet: "List, message, read, or stop this session's other agents (main, branches, subagents) and watchers",
 		guidelines: [],
 	},
@@ -79,24 +82,28 @@ const KEYS = ["preamble", "tools", "rules", "docs", "project_context", "skills",
 /**
  * pi's system prompt as one extension: the sections of `buildSystemPromptSections()` for the request's tools and the
  * conversation's directory. Context files and skills come from pi's resource loader for the session's directory, read
- * at each request, so `/reload` and `/trust` reach the next one; skills marked `disable-model-invocation` stay out.
+ * at each request, so `/reload` and `/trust` reach the next one; skills marked `disable-model-invocation` stay out, and
+ * so do skills the conversation's profile leaves out.
  */
 export function createPiPrompt(resources: PiResources) {
-	const load = () => ({
-		contextFiles: resources.contextFiles,
-		skills: resources.skills.filter((skill) => !skill.disableModelInvocation),
-	});
+	const load = async (input: PromptInput, context: Context) => {
+		const profile = await profileOf(input.read, input.conversationId, context);
+		return {
+			contextFiles: resources.contextFiles,
+			skills: resources.skills.filter((skill) => !skill.disableModelInvocation && allowsSkill(profile, skill.name)),
+		};
+	};
 	// The sections of one request render from one build.
-	const built = new WeakMap<PromptInput, Record<string, string>>();
-	const build = (input: PromptInput): Record<string, string> => {
+	const built = new WeakMap<PromptInput, Promise<Record<string, string>>>();
+	const build = (input: PromptInput, context: Context): Promise<Record<string, string>> => {
 		let sections = built.get(input);
 		if (sections === undefined) {
-			sections = buildSections(input);
+			sections = buildSections(input, context);
 			built.set(input, sections);
 		}
 		return sections;
 	};
-	const buildSections = (input: PromptInput): Record<string, string> => {
+	const buildSections = async (input: PromptInput, context: Context): Promise<Record<string, string>> => {
 		const cwd = input.env?.cwd ?? input.agent.cwd ?? resources.cwd;
 		const selectedTools = input.agent.tools.map((tool) => tool.name);
 		const snippets: Record<string, string> = {};
@@ -112,7 +119,7 @@ export function createPiPrompt(resources: PiResources) {
 			selectedTools,
 			toolSnippets: snippets,
 			toolGuidelines: guidelines,
-			...load(),
+			...(await load(input, context)),
 		});
 	};
 	const rex = createRexContext();
@@ -121,7 +128,7 @@ export function createPiPrompt(resources: PiResources) {
 		sections: [
 			// The built sections carry their own tags.
 			...KEYS.flatMap((key) => {
-				const piSection = section(key, (input) => build(input)[key], { tag: false });
+				const piSection = section(key, async (input, context) => (await build(input, context))[key], { tag: false });
 				return key === "rules" ? [piSection, section("agency", () => AGENCY)] : [piSection];
 			}),
 			// In a sandbox (`src/sandbox.ts`): that the tools run on another machine, its network, ports, and what comes back.
