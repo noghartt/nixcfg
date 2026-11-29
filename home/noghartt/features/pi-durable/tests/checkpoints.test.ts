@@ -5,13 +5,15 @@
 // (then kept, overwritten, cancelled), a hand edit between two prompts surviving a rewind, a non-isolated subagent's
 // edit restored by main's rewind, a file too large to keep, a restore cut off mid-way and finished on reopen, a call cut
 // off after its write and a leftover capture, capture inside an sbx sandbox (the fake provider), and the capture
-// seeing the arguments an earlier hook rewrote.
+// seeing the arguments an earlier hook rewrote. Then what a restore must not get wrong: a file saved while the dialog was
+// open, a write a crash cut short, a damaged blob, a run that starts during the dialog, a pre-image a crashed attempt
+// left behind a refused call, a FIFO in a tracked file's place, and prompts a hook added context to.
 // No network: package.nix runs this in the install check.
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +28,7 @@ import {
 	type Extension,
 	Harness,
 	hook,
+	LiveDoc,
 	ToolTask,
 } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
@@ -35,7 +38,18 @@ import { parseConfig, Sbx } from "#sbx/index.ts";
 import { type FakeProvider, fakeProvider } from "#sbx/testing.ts";
 import type { Agents } from "./agents.ts";
 import { Approvals, type ChoiceRequest } from "./approvals.ts";
-import { Captures, Checkpoints, Files, pointsTree, Restore, REWIND_KIND, sharers } from "./checkpoints.ts";
+import {
+	Captures,
+	captureReset,
+	Checkpoints,
+	Files,
+	pointsTree,
+	Restore,
+	REWIND_KIND,
+	sharers,
+	UNKNOWN,
+	workingInCheckout,
+} from "./checkpoints.ts";
 import { ExecutionEnvs } from "./harness-setup.ts";
 import type { Host } from "./host.ts";
 import { Profiles, SESSION_COMMANDS } from "./profiles.ts";
@@ -67,8 +81,10 @@ interface SessionOptions {
 	readonly child?: Step[];
 	readonly maxBytes?: number;
 	/** Answers a restore's dialog; without it there is no dialog at all. */
-	readonly choose?: (request: ChoiceRequest) => string | undefined;
-	/** Extensions installed before the checkpoints. */
+	readonly choose?: (request: ChoiceRequest) => string | undefined | Promise<string | undefined>;
+	/** Extensions installed before everything of the checkpoints, the capture reset included. */
+	readonly first?: Extension[];
+	/** Extensions installed before the checkpoints (after the capture reset, as the host's hooks are). */
 	readonly before?: Extension[];
 	readonly sandboxes?: Sandboxes;
 	/** Wraps the environments the checkpoints (not the tools) use. */
@@ -120,6 +136,7 @@ async function session(options: SessionOptions) {
 		env: options.wrapEnv?.(envs.env) ?? envs.env,
 		harness: () => host.harness!,
 		approvals,
+		working: (source, inside) => workingInCheckout(host.harness!, source, inside),
 		...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
 	});
 	const notices: string[] = [];
@@ -129,6 +146,8 @@ async function session(options: SessionOptions) {
 	const { orchestration, tasks } = createOrchestration(host);
 	registry.install(tasks);
 	registry.install(orchestration);
+	for (const extension of options.first ?? []) registry.install(extension);
+	registry.install(captureReset(() => host.harness));
 	for (const extension of options.before ?? []) registry.install(extension);
 	registry.install(checkpoints.extension);
 	const harness = await Harness.open(
@@ -401,18 +420,32 @@ test("a file too large to keep is recorded as untracked, said once, and left alo
 	const s = await session({
 		work: checkout(),
 		maxBytes: 32,
-		main: [write("big.txt", "x".repeat(100)), write("small.txt", "ok"), write("big.txt", "y".repeat(100)), say("done")],
+		main: [
+			write("big.txt", "x".repeat(100)),
+			write("small.txt", "ok"),
+			write("big.txt", "y".repeat(100)),
+			say("done"),
+			write("later.txt", "later"),
+			say("done"),
+		],
 	});
 	try {
 		await s.prompt("go");
+		await s.prompt("more");
 		const tracked = await s.tracked();
 		assert.match(tracked["big.txt"]?.untracked ?? "", /^larger than /u);
+		assert.equal(tracked["big.txt"]?.uncounted, 1, "the call after it was given up on is counted");
 		assert.equal(tracked["small.txt"]?.current, sha("ok"));
 		assert.equal(s.notices.filter((notice) => /big\.txt is not checkpointed \(larger than/u.test(notice)).length, 1);
 		assert.equal(await s.checkpoints.history.has(sha("x".repeat(100))), false);
 
 		const points = await s.checkpoints.points(s.root, context);
-		assert.deepEqual(points[0]?.changed, ["small.txt"]);
+		assert.deepEqual([...points[0]!.changed].sort(), ["later.txt", "small.txt"]);
+		// Nothing happened to it after the second message: a rewind to there does not bring it up.
+		const later = await s.checkpoints.rewind({ conversation: s.root, at: points[1]!.entry, mode: "code" }, context);
+		assert.equal(later.status, "done");
+		assert.doesNotMatch(later.message, /big\.txt/u);
+		assert.equal(s.file("later.txt"), undefined);
 		const result = await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
 		assert.equal(result.status, "done");
 		assert.match(result.message, /Not restored: big\.txt \(not checkpointed: larger than/u);
@@ -475,7 +508,14 @@ test("a restore cut off mid-way is finished on reopen, and a file changed meanwh
 	}
 });
 
-test("a call a crash cut off after it wrote is recorded by its interrupted result on reopen", async () => {
+for (const offline of [false, true]) {
+	const title = offline
+		? "a call a crash cut off, its file edited before the reopen: recorded with its result unknown, so a rewind asks"
+		: "a call a crash cut off after it wrote is recorded by its interrupted result on reopen";
+	test(title, () => cutOff(offline));
+}
+
+async function cutOff(offline: boolean): Promise<void> {
 	const work = checkout();
 	let wrote!: () => void;
 	const written = new Promise<void>((resolve) => (wrote = resolve));
@@ -503,6 +543,7 @@ test("a call a crash cut off after it wrote is recorded by its interrupted resul
 	assert.equal(Object.keys((await first.harness.snapshot(Captures, first.root.id, context))?.pending ?? {}).length, 1, "the pre-image is recorded before the write");
 	await first.close();
 	assert.equal(first.file("a.txt"), "one");
+	if (offline) writeFileSync(join(work, "a.txt"), "one, then mine while it was down");
 
 	const second = await session({ work, directory, main: [say("picked up")] });
 	try {
@@ -510,15 +551,17 @@ test("a call a crash cut off after it wrote is recorded by its interrupted resul
 		const results = (await entries(second.root)).filter((entry) => entry.kind === "pi.tool-result");
 		assert.match(JSON.stringify(results[0]?.model), /interrupted/u);
 		const tracked = await second.tracked();
-		assert.deepEqual([tracked["a.txt"]?.before, tracked["a.txt"]?.current], [[null], sha("one")]);
+		// Exactly what the call was to write is the call's; anything else may be the user's and is nobody's record.
+		assert.deepEqual([tracked["a.txt"]?.before, tracked["a.txt"]?.current], [[null], offline ? UNKNOWN : sha("one")]);
 		assert.deepEqual((await second.harness.snapshot(Captures, second.root.id, context))?.pending, {});
 		const points = await second.checkpoints.points(second.root, context);
-		assert.equal((await second.checkpoints.rewind({ conversation: second.root, at: points[0]!.entry, mode: "code" }, context)).status, "done");
-		assert.equal(second.file("a.txt"), undefined);
+		const result = await second.checkpoints.rewind({ conversation: second.root, at: points[0]!.entry, mode: "code" }, context);
+		assert.equal(result.status, offline ? "refused" : "done");
+		assert.equal(second.file("a.txt"), offline ? "one, then mine while it was down" : undefined);
 	} finally {
 		await second.close();
 	}
-});
+}
 
 test("the capture sees the arguments an earlier hook rewrote", async () => {
 	const redirect = defineExtension({
@@ -587,10 +630,11 @@ test("in an sbx sandbox: the capture reads and the rewind writes through the san
 	}
 });
 
-test("a capture whose call never recorded its result is settled on reopen from what the file holds then", async () => {
+test("a capture whose call never recorded its result is settled on reopen as a change nobody read: a rewind asks", async () => {
 	const work = checkout();
-	const s = await session({ work });
+	const s = await session({ work, main: [say("hello")] });
 	try {
+		await s.prompt("hi");
 		const before = await s.checkpoints.history.put(Buffer.from("orig\n"));
 		// As a call cut off past Durable's restart limit leaves it: the pre-image recorded, no result hook run.
 		await s.harness.commit(async (tx) => {
@@ -601,12 +645,345 @@ test("a capture whose call never recorded its result is settled on reopen from w
 				name: "b.txt",
 				before,
 			};
+			// And one whose environment (a sandbox) is gone: its file cannot be read at all.
+			(await tx.doc(Captures, s.root.id)).pending["999998"] = {
+				key: "sbx:fake:gone|/work/x.txt",
+				env: "sbx:fake:gone",
+				path: "/work/x.txt",
+				name: "x.txt",
+				before,
+			};
 		}, context);
 		writeFileSync(join(work, "b.txt"), "half written\n");
 		assert.equal(await s.checkpoints.recover(context), undefined, "no restore was under way");
 		const tracked = await s.tracked();
-		assert.deepEqual([tracked["b.txt"]?.before, tracked["b.txt"]?.current], [[sha("orig\n")], sha("half written\n")]);
+		// What the call wrote and what was done to the file while the session was down cannot be told apart.
+		assert.deepEqual([tracked["b.txt"]?.before, tracked["b.txt"]?.current], [[sha("orig\n")], UNKNOWN]);
+		assert.equal(tracked["x.txt"]?.untracked, undefined, "one unread change does not end the file's history");
+		assert.deepEqual(tracked["x.txt"], { env: "sbx:fake:gone", path: "/work/x.txt", name: "x.txt", before: [sha("orig\n")], current: UNKNOWN });
 		assert.deepEqual((await s.harness.snapshot(Captures, s.root.id, context))?.pending, {});
+		assert.ok(await s.checkpoints.history.has(sha("half written\n")), "what was found is kept all the same");
+		const points = await s.checkpoints.points(s.root, context);
+		assert.deepEqual([...points[0]!.changed].sort(), ["b.txt", "x.txt"]);
+		const refused = await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
+		assert.equal(refused.status, "refused");
+		assert.match(refused.message, /b\.txt changed outside this conversation/u);
+		assert.equal(s.file("b.txt"), "half written\n");
+	} finally {
+		await s.close();
+	}
+});
+
+test("a file saved while the dialog was open is kept, reported, and what it held is in the file history", async () => {
+	const work = checkout();
+	const s = await session({
+		work,
+		main: TWO_PROMPTS,
+		// The user answers after fixing the listed file in an editor, and saving another the restore would write.
+		choose: () => {
+			writeFileSync(join(work, "a.txt"), "mine, fixed while it asked");
+			writeFileSync(join(work, "b.txt"), "by hand, while it asked\n");
+			return "overwrite";
+		},
+	});
+	try {
+		await s.prompt("first");
+		await s.prompt("second");
+		writeFileSync(join(work, "a.txt"), "mine");
+		const points = await s.checkpoints.points(s.root, context);
+		const result = await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
+		assert.equal(result.status, "done");
+		assert.equal(s.asked.length, 1);
+		assert.deepEqual(
+			[s.file("a.txt"), s.file("b.txt"), s.file("c.txt")],
+			["mine, fixed while it asked", "by hand, while it asked\n", undefined],
+			"only the file nobody touched since was written",
+		);
+		assert.match(result.message, /Restored 1 file to before “first”: c\.txt \(removed\)\./u);
+		assert.match(result.message, /Not restored: b\.txt \(changed since the restore was planned, kept\), a\.txt \(changed since the restore was planned, kept\)/u);
+		for (const text of ["mine", "mine, fixed while it asked", "by hand, while it asked\n"]) {
+			assert.ok(await s.checkpoints.history.has(sha(text)), `blob of ${JSON.stringify(text)}`);
+		}
+		// The history says nothing it did not do: both are still the agent's last versions, changed outside.
+		const tracked = await s.tracked();
+		assert.deepEqual([tracked["a.txt"]?.current, tracked["b.txt"]?.current, tracked["c.txt"]?.current], [sha("two"), sha("first\n"), null]);
+		assert.equal((await s.harness.snapshot(Restore, context))?.pending, undefined);
+	} finally {
+		await s.close();
+	}
+});
+
+test("a write a crash cut short is written again on reopen, not taken for an edit made meanwhile", async () => {
+	const work = checkout();
+	const abort = new AbortController();
+	// Half of the content reaches the file, then the process dies.
+	const wrapEnv = (build: EnvBuilder): EnvBuilder => async (target, ctx) => {
+		const env = (await build(target, ctx))!;
+		return new Proxy(env, {
+			get(inner, property, receiver) {
+				const value = Reflect.get(inner, property, receiver) as unknown;
+				if (typeof value !== "function") return value;
+				if (property !== "writeFile") return value.bind(inner);
+				return async (path: string, content: Uint8Array) => {
+					await inner.writeFile(path, content.slice(0, 2), context);
+					abort.abort(new Error("killed"));
+					throw new Error("killed");
+				};
+			},
+		});
+	};
+	const first = await session({ work, main: TWO_PROMPTS, wrapEnv });
+	const directory = first.directory;
+	try {
+		await first.prompt("first");
+		await first.prompt("second");
+		const at = (await first.checkpoints.points(first.root, context))[0]!.entry;
+		await assert.rejects(first.checkpoints.rewind({ conversation: first.root, at, mode: "code" }, withAbortSignal(abort.signal, context)), /killed/u);
+		assert.deepEqual([first.file("a.txt"), first.file("b.txt"), first.file("c.txt")], [undefined, "or", "new"], "b.txt is torn");
+		const plan = (await first.harness.snapshot(Restore, context))?.pending;
+		assert.equal(plan?.writing, plan?.items[1]?.key, "the plan says which write was under way");
+	} finally {
+		await first.close();
+	}
+
+	const second = await session({ work, directory });
+	try {
+		const report = await second.checkpoints.recover(context);
+		assert.match(report ?? "", /Restored 3 files to before “first”: a\.txt \(removed\), b\.txt, c\.txt \(removed\)\./u);
+		assert.doesNotMatch(report ?? "", /Not restored/u);
+		assert.deepEqual([second.file("a.txt"), second.file("b.txt"), second.file("c.txt")], [undefined, "orig\n", undefined]);
+		const tracked = await second.tracked();
+		assert.deepEqual([tracked["b.txt"]?.before, tracked["b.txt"]?.current], [[sha("orig\n"), sha("first\n")], sha("orig\n")]);
+		assert.equal((await second.harness.snapshot(Restore, context))?.pending, undefined);
+	} finally {
+		await second.close();
+	}
+});
+
+test("a damaged blob is refused: its file is kept and reported, the others restored, and storing the content again repairs it", async () => {
+	const s = await session({ work: checkout(), main: TWO_PROMPTS });
+	try {
+		await s.prompt("first");
+		await s.prompt("second");
+		const history = s.checkpoints.history;
+		const blob = join(history.directory, sha("one"));
+		// As a power loss leaves a file that was renamed into place before its content reached the disk.
+		writeFileSync(blob, "");
+		const points = await s.checkpoints.points(s.root, context);
+		const result = await s.checkpoints.rewind({ conversation: s.root, at: points[1]!.entry, mode: "code" }, context);
+		assert.equal(result.status, "done");
+		assert.deepEqual([s.file("a.txt"), s.file("c.txt")], ["two", undefined], "a.txt was not overwritten with a damaged version");
+		assert.match(result.message, /Restored 1 file .*c\.txt \(removed\)\. Not restored: a\.txt \(its checkpointed content is damaged in the file history/u);
+		assert.equal((await s.tracked())["a.txt"]?.current, sha("two"));
+
+		// Right size, wrong content: only the hash tells.
+		writeFileSync(blob, "eno");
+		await assert.rejects(history.get(sha("one")), /damaged/u);
+		assert.equal(await history.put(Buffer.from("one")), sha("one"));
+		await assert.rejects(history.get(sha("one")), /damaged/u, "a put trusts a blob of the right size");
+		// A short one is replaced by the next version stored under its name.
+		writeFileSync(blob, "on");
+		await history.put(Buffer.from("one"));
+		assert.equal(readFileSync(blob, "utf8"), "one");
+		assert.deepEqual(readdirSync(history.directory).filter((name) => name.endsWith(".tmp")), []);
+		assert.equal((await s.checkpoints.rewind({ conversation: s.root, at: points[1]!.entry, mode: "code" }, context)).status, "done");
+		assert.equal(s.file("a.txt"), "one");
+		rmSync(blob);
+		await assert.rejects(history.get(sha("one")), /missing from the file history/u);
+	} finally {
+		await s.close();
+	}
+});
+
+/** Wait until a conversation has a run. */
+async function running(harness: Harness, conversation: Conversation): Promise<void> {
+	for (let tries = 0; tries < 500; tries++) {
+		if ((await harness.snapshot(LiveDoc, conversation.id, context))?.run !== undefined) return;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	assert.fail(`conversation ${conversation.id} did not start a run`);
+}
+
+test("a run that starts while the dialog is open refuses the restore; one in another checkout does not", async () => {
+	const work = checkout();
+	const gate = Promise.withResolvers<void>();
+	const hang: Step = async () => {
+		await gate.promise;
+		return say("released");
+	};
+	let during: (() => Promise<void>) | undefined;
+	const s = await session({
+		work,
+		main: [...TWO_PROMPTS, hang, hang],
+		choose: async () => {
+			await during?.();
+			return "overwrite";
+		},
+	});
+	try {
+		await s.prompt("first");
+		await s.prompt("second");
+		writeFileSync(join(work, "a.txt"), "mine");
+		const points = await s.checkpoints.points(s.root, context);
+		const rewind = () => s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
+		const untouched = ["mine", "first\n", "new"];
+
+		// As a subagent in its own worktree: at work, but on other files.
+		const elsewhere = await s.harness.createConversation(
+			{ ownership: { kind: "ownerless" }, agent: { cwd: checkout(), model: { provider: "faux", modelId: "faux-1" } } },
+			context,
+		);
+		await elsewhere.submit({ type: "input", content: "work over there" }, context);
+		await running(s.harness, elsewhere);
+		assert.equal(await workingInCheckout(s.harness, s.root.id, context), undefined);
+
+		// A sibling branch shares the checkout, and its run starts only once the dialog is up.
+		const sibling = await forkBefore(s.root, points[1]!.entry);
+		during = async () => {
+			await sibling.submit({ type: "input", content: "go on here" }, context);
+			await running(s.harness, sibling);
+		};
+		const refused = await rewind();
+		assert.equal(s.asked.length, 1, "nothing worked when it was planned");
+		assert.equal(refused.status, "refused");
+		assert.match(refused.message, new RegExp(`Not rewound: conversation #${sibling.id} is working in the same checkout.*nothing was changed`, "u"));
+		assert.deepEqual([s.file("a.txt"), s.file("b.txt"), s.file("c.txt")], untouched);
+		assert.equal((await s.harness.snapshot(Restore, context))?.pending, undefined);
+		// And before anything is planned, while it still works.
+		during = undefined;
+		assert.equal((await rewind()).status, "refused");
+		assert.equal(s.asked.length, 1, "not even asked");
+
+		gate.resolve();
+		await s.harness.waitForIdle(context);
+		assert.equal((await rewind()).status, "done");
+		assert.deepEqual([s.file("a.txt"), s.file("b.txt"), s.file("c.txt")], [undefined, "orig\n", undefined]);
+	} finally {
+		gate.resolve();
+		await s.close();
+	}
+});
+
+test("a pre-image a crashed attempt left is not turned into history when the rerun never reaches the tool", async () => {
+	const refuse = defineExtension({
+		name: "test-refuse",
+		hooks: [hook(ToolTask, { beforeTool: (toolCall) => (toolCall.name === "edit" ? { block: "not allowed any more" } : undefined) })],
+	});
+	const edit = call("edit", { path: "b.txt", edits: [{ oldText: "orig", newText: "edited" }] });
+	// `stopped`: left before the pass starts, which the user then stops in an earlier hook (its `aborted` result does not
+	// say whether the tool ran), so only the reset drops it. `refused`: the result itself says the tool never ran.
+	// `failed`: the pass's own capture fails, and the tool then runs without one.
+	for (const how of ["stopped", "refused", "failed"] as const) {
+		const work = checkout();
+		let s!: Awaited<ReturnType<typeof session>>;
+		let failing = false;
+		const stop = defineExtension({
+			name: "test-stopped-while-asking",
+			hooks: [
+				hook(ToolTask, {
+					beforeTool: async (toolCall, _api, inside) => {
+						if (toolCall.name !== "edit") return undefined;
+						const stopped = new Promise((resolve) => inside.abortSignal?.addEventListener("abort", resolve, { once: true }));
+						void s.root.abort(context);
+						await stopped;
+						throw new Error("stopped");
+					},
+				}),
+			],
+		});
+		// As a crash between the capture's commit and the call's intent leaves it: a pre-image against the task, read
+		// before the file was changed while the session was down.
+		const crashed = defineExtension({
+			name: "test-crashed-attempt",
+			hooks: [
+				hook(ToolTask, {
+					beforeTool: async (toolCall, api) => {
+						if (toolCall.name !== "edit") return undefined;
+						const before = await s.checkpoints.history.put(Buffer.from("as the crashed attempt saw it\n"));
+						const path = join(work, "b.txt");
+						await s.harness.commit(async (tx) => {
+							(await tx.doc(Captures, api.conversationId)).pending[String(api.taskId)] = { key: `node:local|${path}`, env: "node:local", path, name: "b.txt", before };
+						}, context);
+						return undefined;
+					},
+				}),
+			],
+		});
+		s = await session({
+			work,
+			main: [edit, say("ok")],
+			...(how === "stopped" ? { first: [crashed], before: [stop] } : how === "refused" ? { before: [crashed, refuse] } : { before: [crashed] }),
+			wrapEnv: (build) => async (target, ctx) => {
+				if (failing) throw new Error("no environment");
+				return build(target, ctx);
+			},
+		});
+		try {
+			failing = how === "failed";
+			if (how === "stopped") {
+				await (await s.root.submit({ type: "input", content: "go" }, context)).wait(context);
+				await s.harness.waitForIdle(context);
+				const results = (await entries(s.root)).filter((entry) => entry.kind === "pi.tool-result");
+				assert.match(JSON.stringify(results[0]?.model), /aborted/u);
+			} else await s.prompt("go");
+			failing = false;
+			assert.equal(s.file("b.txt"), how === "failed" ? "edited\n" : "orig\n", how);
+			assert.deepEqual(await s.tracked(), {}, `${how}: no change of a call that never ran, none with another attempt's pre-image`);
+			assert.deepEqual((await s.harness.snapshot(Captures, s.root.id, context))?.pending, {}, how);
+			assert.equal(s.notices.some((notice) => /b\.txt was not recorded before edit/u.test(notice)), how === "failed", how);
+		} finally {
+			await s.close();
+		}
+	}
+});
+
+test("a FIFO where a tracked file was is skipped unread, directly or behind a link", { timeout: 30_000 }, async () => {
+	const work = checkout();
+	const s = await session({
+		work,
+		main: [write("a.txt", "one"), call("edit", { path: "b.txt", edits: [{ oldText: "orig", newText: "first" }] }), write("c.txt", "new"), say("done")],
+	});
+	try {
+		await s.prompt("go");
+		// Reading either would wait for a writer that never comes.
+		rmSync(join(work, "a.txt"));
+		execFileSync("mkfifo", [join(work, "a.txt")]);
+		rmSync(join(work, "b.txt"));
+		execFileSync("mkfifo", [join(work, "pipe")]);
+		symlinkSync(join(work, "pipe"), join(work, "b.txt"));
+		const points = await s.checkpoints.points(s.root, context);
+		const result = await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
+		assert.equal(result.status, "done");
+		assert.match(result.message, /Restored 1 file .*c\.txt \(removed\)\./u);
+		assert.match(result.message, /a\.txt \(not a regular file now\), b\.txt \(not a regular file now\)/u);
+		assert.equal(s.file("c.txt"), undefined);
+	} finally {
+		await s.close();
+	}
+});
+
+test("a prompt a hook added context to is offered, named and drafted as typed; a Stop hook's continuation is no point", async () => {
+	const s = await session({ work: checkout(), main: [write("a.txt", "one"), say("first done"), say("went on"), write("a.txt", "two"), say("second done")] });
+	try {
+		const hooked = "second\n\n[UserPromptSubmit hook]\nprivate context from the hook";
+		await s.prompt("first");
+		await s.prompt("[Stop hook] keep going");
+		await s.prompt(hooked);
+		const points = await s.checkpoints.points(s.root, context);
+		assert.deepEqual(points.map((point) => point.text), ["first", "second"]);
+		assert.equal(points[1]?.message.content, "second", "the selector's row");
+		assert.equal(pointsTree(points).points[String(points[1]!.entry)]?.text, "second");
+
+		const at = points[1]!.entry;
+		const result = await s.checkpoints.rewind(
+			// The host hands over the entry's text as stored, context and all.
+			{ conversation: s.root, at, mode: "both", branch: async () => ({ next: await forkBefore(s.root, at), text: hooked }) },
+			context,
+		);
+		assert.ok(result.status === "done" && result.text === "second", "the draft is what the user typed");
+		assert.match(result.message, /to before “second”:/u);
+		assert.doesNotMatch(result.message, /private context/u);
+		assert.equal(s.file("a.txt"), "one");
 	} finally {
 		await s.close();
 	}

@@ -48,7 +48,7 @@ import { type BtwProgress, runBtw } from "./btw.ts";
 import { createBtwTools } from "./btw-tools.ts";
 import { inRex } from "./rex.ts";
 import { Approvals } from "./approvals.ts";
-import { Checkpoints, pointsTree, REWIND_KIND, type RewindMode, type RewindTree } from "./checkpoints.ts";
+import { captureReset, Checkpoints, pointsTree, REWIND_KIND, type RewindMode, type RewindTree, workingInCheckout } from "./checkpoints.ts";
 import {
 	configureHarnessHttp,
 	createCodingRegistry,
@@ -533,6 +533,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const agents = new Agents(resources, modelRuntime);
 		// `--agent` and `--profile` fail closed: one that does not resolve stops the start before the session opens.
 		const startup = resolveStartup(options, agents, profiles);
+		// First of all hooks: a `write` or `edit` starts each pass without the pre-image a crashed attempt recorded, also
+		// when a hook below refuses it (`src/checkpoints.ts`).
+		registry.install(captureReset(() => harness));
 		// Before the other tools: its hook refuses what a conversation's profile leaves out (`src/capabilities.ts`).
 		registry.install(createCapabilities(registry, profiles));
 		const approvals = new Approvals();
@@ -634,6 +637,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			env: envs.env,
 			harness: () => requireHarness(host),
 			approvals,
+			// Files are not restored under a working agent, whichever conversation it is, nor under the user's own command.
+			working: async (source, signalled) =>
+				shells.running !== undefined ? "a ! command is still running (Esc stops it)" : workingInCheckout(requireHarness(host), source, signalled),
 		});
 		registry.install(checkpoints.extension);
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
@@ -1526,12 +1532,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			rewind: (nodeId, mode) =>
 				command(async () => {
 					const source = current;
-					if ((await opened.snapshot(LiveDoc, source.id, context))?.run !== undefined) {
-						throw new Error("Stop the turn first (Esc): files are not restored under a working agent");
-					}
-					if (await backgroundBusy(opened, source.id, context)) {
-						throw new Error("A background subagent of this conversation is still working: /stop it or wait, then rewind");
-					}
 					const result = await checkpoints.rewind(
 						{
 							conversation: source,

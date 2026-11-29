@@ -3,9 +3,14 @@
 // conversation. Contents are blobs in the session directory; which content a file had when is a rewindable conversation
 // document, so "as of that message" is a historical read and a fork inherits the file state of its fork point.
 // Commands run through bash (and the user's `!` commands) change files this does not see.
+//
+// Two calls on one file at once (main and a subagent sharing its checkout) are serialized by Durable's file mutation
+// queue, which the pre-image read is not inside (the queue is not exported, and a hook runs before the tool takes its
+// slot): both can record the same pre-image, so the state between their two writes is in no history. A rewind to before
+// both still restores the right content.
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { UserMessage } from "@earendil-works/pi-ai";
@@ -22,15 +27,18 @@ import {
 	type Harness,
 	type HookApi,
 	hook,
+	LiveDoc,
 	type TaskId,
 	type ToolExecutionResult,
 	type ToolHookCall,
 	ToolTask,
 } from "@earendil-works/pi-durable";
-import { type ExecutionEnv, getOrThrow } from "@earendil-works/pi-durable/env";
+import { type ExecutionEnv, type FileError, getOrThrow } from "@earendil-works/pi-durable/env";
 import type { SessionEntry, SessionTreeNode } from "#pi/index.js";
 import type { Approvals } from "./approvals.ts";
+import { isStopContinuation, PROMPT_CONTEXT } from "./hooks.ts";
 import { oneLine } from "./host.ts";
+import { sandboxTarget } from "./sandbox.ts";
 import type { EnvBuilder } from "./spill.ts";
 import { Identity } from "./state.ts";
 
@@ -71,11 +79,19 @@ export type TrackedFile = {
 	 * change before (the user's own edit, a formatter run through bash).
 	 */
 	before: (string | null)[];
-	/** Its content after the latest change (or the latest restore). */
+	/**
+	 * Its content after the latest change (or the latest restore). `UNKNOWN` after a change whose result nobody could
+	 * read (a call a crash cut off, an environment gone since): no content equals it, so a restore asks first.
+	 */
 	current: string | null;
 	/** Set when a version could not be kept (too large, unreadable): why. Such a file is never restored. */
 	untracked?: string;
+	/** Calls on it since it became untracked: what they changed could not be kept, only counted. */
+	uncounted?: number;
 };
+
+/** In place of a hash: content nobody recorded. Never the name of a blob. */
+export const UNKNOWN = "unknown";
 
 /**
  * The files a conversation's history changed, by `env|path`. Rewindable, so the state as of any entry is
@@ -97,8 +113,10 @@ export const Files = defineDoc<FilesState>({
 	fork: "asOf",
 	initial: () => ({ files: {} }),
 	// One small delta per change. Bases bound a historical read's replay but, being rewindable, are never reclaimed,
-	// and each holds every file's list: few of them.
-	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 128,
+	// and each holds every file's whole list, so together they grow with the square of the number of changes: about 65
+	// bytes a change in each base, so n changes store about n² / 16 bytes of bases (1 MB at 4,000 changes, 100 MB at
+	// 40,000). Few of them, then: replaying 512 small deltas is nothing beside one file read.
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 512,
 });
 
 /** A tracked call's pre-image, recorded before the tool runs and consumed when its result is written. */
@@ -143,6 +161,12 @@ export type RestorePlan = {
 	items: RestoreItem[];
 	/** Files left as they are, each with why. */
 	kept: string[];
+	/**
+	 * The item (its key) whose write is under way. A write replaces the file in place, so a crash in the middle leaves it
+	 * cut short: neither as planned nor as wanted, which otherwise reads as an edit made meanwhile. A rerun writes that
+	 * one again whatever it holds.
+	 */
+	writing?: string;
 };
 
 /** The session's restore under way, if any: restoring changes the checkout, which every conversation shares. */
@@ -173,33 +197,77 @@ export class FileHistory {
 		this.directory = join(sessionDirectory, "file-history");
 	}
 
+	/**
+	 * Store a content and return its hash. It is on disk when this returns: the commit that names a blob must not
+	 * survive a power loss the blob does not.
+	 */
 	async put(bytes: Uint8Array): Promise<string> {
-		const hash = createHash("sha256").update(bytes).digest("hex");
+		const hash = sha256(bytes);
 		const target = join(this.directory, hash);
-		if (await exists(target)) return hash;
+		// A blob already there is kept at its full size only; a shorter one was torn (a full disk, a power loss before
+		// blobs were flushed) and is written again now that its content is at hand. `get` checks the content itself.
+		if ((await sizeOf(target)) === bytes.byteLength) return hash;
 		// Files the agent edits can hold secrets: readable by the user only, like the session's drafts.
 		await mkdir(this.directory, { recursive: true, mode: 0o700 });
 		const temporary = join(this.directory, `${hash}.${randomUUID()}.tmp`);
-		await writeFile(temporary, bytes, { mode: 0o600 });
-		await rename(temporary, target);
+		try {
+			const file = await open(temporary, "wx", 0o600);
+			try {
+				await file.writeFile(bytes);
+				await file.sync();
+			} finally {
+				await file.close();
+			}
+			await rename(temporary, target);
+		} catch (error) {
+			await rm(temporary, { force: true }).catch(() => {});
+			throw error;
+		}
+		await syncDirectory(this.directory);
 		return hash;
 	}
 
-	get(hash: string): Promise<Uint8Array> {
-		return readFile(join(this.directory, hash));
+	/** A stored content, checked against its name: a blob that no longer hashes to it is refused, never written back. */
+	async get(hash: string): Promise<Uint8Array> {
+		let bytes: Uint8Array;
+		try {
+			bytes = await readFile(join(this.directory, hash));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			throw new Error(`its checkpointed content is missing from the file history (${hash.slice(0, 12)})`);
+		}
+		if (sha256(bytes) !== hash) throw new Error(`its checkpointed content is damaged in the file history (${hash.slice(0, 12)})`);
+		return bytes;
 	}
 
-	has(hash: string): Promise<boolean> {
-		return exists(join(this.directory, hash));
+	async has(hash: string): Promise<boolean> {
+		return (await sizeOf(join(this.directory, hash))) !== undefined;
 	}
 }
 
-async function exists(path: string): Promise<boolean> {
+function sha256(bytes: Uint8Array | string): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function sizeOf(path: string): Promise<number | undefined> {
 	try {
-		await stat(path);
-		return true;
+		return (await stat(path)).size;
 	} catch {
-		return false;
+		return undefined;
+	}
+}
+
+/** Flush a directory's entries, so a rename in it survives a power loss. Not every file system can; the rename stands. */
+async function syncDirectory(path: string): Promise<void> {
+	try {
+		const directory = await open(path, "r");
+		try {
+			await directory.sync();
+		} finally {
+			await directory.close();
+		}
+	} catch {
+		// Nothing to do about it, and the blob is readable all the same.
 	}
 }
 
@@ -251,6 +319,9 @@ function userText(content: UserMessage["content"]): string {
 	return content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
+/** A prompt as the user typed it: without the context a UserPromptSubmit hook attached to it (`src/hooks.ts`). */
+const typed = (text: string): string => text.replace(PROMPT_CONTEXT, "");
+
 // ─── History ─────────────────────────────────────────────────────────────────
 
 /**
@@ -271,19 +342,55 @@ export async function sharers(read: DocumentReader, id: ConversationId, context:
 	return chain;
 }
 
+/** Where a conversation's tools change files: this machine or a sandbox, and the directory there. */
+async function checkoutOf(read: DocumentReader, id: ConversationId, context: Context): Promise<{ where: string; cwd: string | undefined }> {
+	const target = await sandboxTarget(read, id, context);
+	return {
+		where: target.kind === "sandbox" ? `sbx:${target.ref.provider}:${target.ref.name}` : target.kind,
+		cwd: (await read.snapshot(AgentDoc, id, context))?.cwd,
+	};
+}
+
+/**
+ * Who is at work on the files a restore for `source` would write, if anyone: a conversation with a run whose tools
+ * work in the same place, whoever started it. That is more than `source` and its subagents: main while a branch is
+ * rewound, a sibling branch, a swarm member sharing the checkout, a background subagent's child. One in its own
+ * worktree or sandbox works elsewhere and does not count.
+ */
+export async function workingInCheckout(harness: Harness, source: ConversationId, context: Context): Promise<string | undefined> {
+	const ours = await checkoutOf(harness, source, context);
+	let cursor: Cursor | undefined;
+	do {
+		const page = await harness.commit((tx) => tx.scanConversations({}, 256, cursor), context);
+		for (const record of page.items) {
+			if ((await harness.snapshot(LiveDoc, record.id, context))?.run === undefined) continue;
+			if (record.id === source) return "this conversation's turn is still running (Esc stops it)";
+			const theirs = await checkoutOf(harness, record.id, context);
+			// One without a directory of its own works in the session's, which is anybody's.
+			const together = theirs.cwd === undefined || ours.cwd === undefined || theirs.cwd === ours.cwd;
+			if (theirs.where === ours.where && together) return `conversation #${record.id} is working in the same checkout (/stop it or wait)`;
+		}
+		cursor = page.next;
+	} while (cursor !== undefined);
+	return undefined;
+}
+
 /** One file whose content now differs from what it was at an earlier point of the history. */
 type Change = { key: string; file: TrackedFile; want: string | null };
 
 /**
  * What a rewind to `then` would change, from the documents alone: a file changed since `then` gets the pre-image of
- * its first change after it. Files that could not be kept are listed apart.
+ * its first change after it. Files that could not be kept and were touched since `then` are listed apart.
  */
 export function changesSince(now: FilesState | undefined, then: FilesState | undefined): { changes: Change[]; untracked: TrackedFile[] } {
 	const changes: Change[] = [];
 	const untracked: TrackedFile[] = [];
 	for (const [key, file] of Object.entries(now?.files ?? {})) {
 		if (file.untracked !== undefined) {
-			untracked.push(file);
+			// Named only when something happened to it since `then`: a rewind does not list every file ever given up on.
+			const was = then?.files[key];
+			const same = was?.untracked !== undefined && was.before.length === file.before.length && (was.uncounted ?? 0) === (file.uncounted ?? 0);
+			if (!same) untracked.push(file);
 			continue;
 		}
 		// Changes (restores included) counted as of `then`; none since means the file is as it was.
@@ -349,6 +456,12 @@ export interface CheckpointOptions {
 	readonly harness: () => Harness;
 	/** Asked before a restore overwrites a file changed outside the conversation; without it such a restore is refused. */
 	readonly approvals?: Approvals;
+	/**
+	 * Who is changing the files a restore for this conversation would write, if anyone (`workingInCheckout`, and the
+	 * host's `!` commands): asked before a restore is planned and again right before it writes, since the dialog in
+	 * between waits for the user while prompts queue, schedules fire and subagents report.
+	 */
+	readonly working?: (source: ConversationId, context: Context) => Promise<string | undefined>;
 	readonly maxBytes?: number;
 }
 
@@ -376,6 +489,55 @@ export type RewindResult =
 /** What a restore did: names for the notice, and the items whose file now holds what was wanted. */
 type Outcome = { restored: string[]; failed: string[]; settled: RestoreItem[] };
 
+/** Result codes of a call the Harness ended before the tool ran: nothing was written. */
+const NOT_RUN: ReadonlySet<string | undefined> = new Set(["blocked", "tool_unavailable", "invalid_arguments", "abandoned"]);
+/** Result codes of a call a crash cut off: it may have written, and the file was not read until the next open. */
+const CUT_OFF: ReadonlySet<string | undefined> = new Set(["interrupted", "restart_limit"]);
+
+/** How a tracked call ended, as far as its record goes. */
+type Ending = {
+	failed: boolean;
+	/** Cut off by a crash: what the file holds was read at the next open, after whatever happened to it meanwhile. */
+	cut: boolean;
+	/** The content the call was to write, when its arguments say (`write`): a cut-off call that left exactly it is known. */
+	wrote?: string;
+};
+
+async function dropCapture(harness: Harness, id: ConversationId, task: string, context: Context): Promise<void> {
+	await harness.commit(async (tx) => {
+		delete (await tx.doc(Captures, id)).pending[task];
+	}, context);
+}
+
+/**
+ * Every pass of a tracked call starts without a capture: `beforeTool` reruns after a crash before the call's intent,
+ * and the attempt that crashed may have recorded a pre-image already. If this pass then ends before the checkpoints'
+ * own hook (an earlier hook refuses or parks the call, the hook itself fails), that pre-image would be settled as a
+ * change of a call that never ran. Install it before every extension whose `beforeTool` can refuse a call.
+ */
+export function captureReset(harness: () => Harness | undefined): Extension {
+	return defineExtension({
+		name: "pi-durable-checkpoints-reset",
+		hooks: [
+			hook(ToolTask, {
+				beforeTool: async (call, api, context) => {
+					if (!TRACKED.has(call.name)) return undefined;
+					const task = String(api.taskId);
+					try {
+						const opened = harness();
+						const stale = (await api.snapshot(Captures, api.conversationId, context))?.pending[task];
+						if (stale !== undefined && opened !== undefined) await dropCapture(opened, api.conversationId, task, context);
+					} catch (error) {
+						// A throw would refuse the call; what is left is dropped by the checkpoints' own hooks.
+						if (aborted(context)) throw error;
+					}
+					return undefined;
+				},
+			}),
+		],
+	});
+}
+
 export class Checkpoints {
 	readonly history: FileHistory;
 	readonly extension: Extension;
@@ -384,6 +546,7 @@ export class Checkpoints {
 	readonly #env: EnvBuilder;
 	readonly #harness: () => Harness;
 	readonly #approvals: Approvals | undefined;
+	readonly #working: CheckpointOptions["working"];
 	readonly #maxBytes: number;
 
 	constructor(options: CheckpointOptions) {
@@ -391,6 +554,7 @@ export class Checkpoints {
 		this.#env = options.env;
 		this.#harness = options.harness;
 		this.#approvals = options.approvals;
+		this.#working = options.working;
 		this.#maxBytes = options.maxBytes ?? MAX_FILE_BYTES;
 		// Install it after every extension that may rewrite a call's arguments (the profile's hook, user hooks): the last
 		// `beforeTool` sees the arguments the tool runs with.
@@ -411,30 +575,35 @@ export class Checkpoints {
 	}
 
 	async #image(env: ExecutionEnv, path: string, context: Context): Promise<Image> {
-		const unreadable = (code: string): Image => {
-			if (code === "not_found" || code === "not_directory") return { hash: null };
-			return { skip: `unreadable (${code})` };
+		const unreadable = (error: FileError): Image => {
+			if (error.code === "aborted") throw error;
+			if (error.code === "not_found" || error.code === "not_directory") return { hash: null };
+			// What `fileInfo` has no kind for (a FIFO, a socket, a device) is never opened: a read of one can wait forever.
+			if (error.code === "invalid") return { skip: "not a regular file" };
+			return { skip: `unreadable (${error.code})` };
 		};
-		const info = await env.fileInfo(path, context);
-		if (!info.ok) {
-			if (info.error.code === "aborted") throw info.error;
-			return unreadable(info.error.code);
+		let info = await env.fileInfo(path, context);
+		if (info.ok && info.value.kind === "symlink") {
+			// `fileInfo` does not follow a link and a read does: what it leads to is looked at before it is opened. Tracked
+			// paths are canonical, so a link here dangles or was put there since.
+			const target = await env.canonicalPath(path, context);
+			if (target.ok) info = await env.fileInfo(target.value, context);
+			else if (target.error.code !== "not_supported") return unreadable(target.error);
 		}
+		if (!info.ok) return unreadable(info.error);
 		if (info.value.kind === "directory") return { skip: "a directory" };
 		const tooLarge = { skip: `larger than ${megabytes(this.#maxBytes)}` };
 		if (info.value.kind === "file" && info.value.size > this.#maxBytes) return tooLarge;
 		const bytes = await env.readBinaryFile(path, context);
-		if (!bytes.ok) {
-			if (bytes.error.code === "aborted") throw bytes.error;
-			return unreadable(bytes.error.code);
-		}
+		if (!bytes.ok) return unreadable(bytes.error);
 		if (bytes.value.byteLength > this.#maxBytes) return tooLarge;
 		return { hash: await this.history.put(bytes.value) };
 	}
 
 	/**
 	 * Before a tracked call: keep the file's content and record it against the call's task. Reruns with the phase (a
-	 * crash before intent), each time recording what is there then; it never runs once the tool may have written.
+	 * crash before intent), each time recording what is there then (`captureReset` dropped the attempt before); it never
+	 * runs once the tool may have written.
 	 */
 	async #before(call: ToolHookCall, api: HookApi, context: Context): Promise<undefined> {
 		const path = TRACKED.get(call.name)?.(call.arguments);
@@ -457,6 +626,8 @@ export class Checkpoints {
 			}, context);
 		} catch (error) {
 			if (aborted(context)) throw error;
+			// The call goes on without a pre-image of this pass, so none of an earlier pass may stand in for it.
+			await dropCapture(this.#harness(), api.conversationId, String(api.taskId), context).catch(() => {});
 			// An edit is not refused because its checkpoint failed; the user is told that this one cannot be rewound.
 			this.notice("warning", `Checkpoint: ${path} was not recorded before ${call.name} (${message(error)}); /rewind will not restore this change.`);
 		}
@@ -469,11 +640,17 @@ export class Checkpoints {
 		const task = String(api.taskId);
 		const capture = (await api.snapshot(Captures, api.conversationId, context))?.pending[task];
 		if (capture === undefined) return undefined;
+		const codes = (result.diagnostics ?? []).map((diagnostic) => diagnostic.code);
 		try {
-			await this.#settle(api, api.conversationId, task, capture, result.isError === true, context);
+			// Refused, or abandoned before it started: the tool never ran, so whatever the file holds now is not its doing.
+			if (codes.some((code) => NOT_RUN.has(code))) return void (await dropCapture(this.#harness(), api.conversationId, task, context));
+			const cut = codes.some((code) => CUT_OFF.has(code));
+			const content = cut && call.name === "write" ? call.arguments.content : undefined;
+			const ending: Ending = { failed: result.isError === true, cut, ...(typeof content === "string" ? { wrote: sha256(content) } : {}) };
+			await this.#settle(api, api.conversationId, task, capture, ending, context);
 		} catch (error) {
 			if (aborted(context)) throw error;
-			// The capture stays pending; the next open settles it from what the file holds then.
+			// The capture stays pending; the next open settles it as a call that was cut off.
 			this.notice("warning", `Checkpoint: ${capture.name} was not recorded after ${call.name} (${message(error)}).`);
 		}
 		return undefined;
@@ -488,16 +665,16 @@ export class Checkpoints {
 		conversationId: ConversationId,
 		task: string,
 		capture: PendingCapture,
-		failed: boolean,
+		ending: Ending,
 		context: Context,
 	): Promise<void> {
-		// An environment that cannot be had any more (a sandbox that is gone) ends the file's history rather than the call.
+		// An environment that cannot be had any more (a sandbox that is gone) leaves this one change unread, not the file
+		// untracked: its history before it still restores.
 		const env = await this.#envOf(read, conversationId, context).catch((error: unknown) => {
 			if (aborted(context)) throw error;
 			return undefined;
 		});
-		const after: Image =
-			env === undefined || env.id !== capture.env ? { skip: "its environment is gone" } : await this.#image(env, capture.path, context);
+		const after = env === undefined || env.id !== capture.env ? undefined : await this.#image(env, capture.path, context);
 		const targets = await sharers(read, conversationId, context);
 		let skipped: string | undefined;
 		await this.#harness().commit(async (tx) => {
@@ -505,7 +682,7 @@ export class Checkpoints {
 			if (captures.pending[task] === undefined) return;
 			delete captures.pending[task];
 			for (const target of targets) {
-				const reason = record((await tx.doc(Files, target)).files, capture, after, failed);
+				const reason = record((await tx.doc(Files, target)).files, capture, after, ending);
 				if (target === conversationId) skipped = reason;
 			}
 		}, context);
@@ -524,14 +701,18 @@ export class Checkpoints {
 			const page = await conversation.entries({ order: "ascending" }, 256, cursor, context);
 			for (const entry of page.items) {
 				const user = entry.model?.[0];
-				if (entry.kind !== "pi.user" || user?.role !== "user") continue;
+				// A Stop hook's continuation is a `pi.user` entry nobody typed: not a point to go back to.
+				if (entry.kind !== "pi.user" || user?.role !== "user" || isStopContinuation(entry)) continue;
 				const then = now === undefined ? undefined : await harness.snapshotAsOf(Files, conversation.id, entry.id, context);
+				const raw = userText(user.content);
+				const text = typed(raw);
 				points.push({
 					entry: entry.id,
-					text: userText(user.content),
+					text,
 					timestamp: user.timestamp,
 					changed: changesSince(now, then).changes.map((change) => change.file.name),
-					message: user,
+					// The selector shows the message: what a hook attached to it is not the user's.
+					message: text === raw ? user : { ...user, content: text },
 				});
 			}
 			cursor = page.next;
@@ -542,15 +723,25 @@ export class Checkpoints {
 	/**
 	 * Put the tracked files back as they were just before a user message. A file whose content is not what this history
 	 * last recorded was changed outside it (by the user, bash, another conversation): those are listed and the user
-	 * decides (overwrite, keep, cancel); without a dialog the restore is refused and nothing is touched. The plan is
-	 * committed before the first write and removed with the outcome, so a crash in between is finished on reopen.
+	 * decides (overwrite, keep, cancel); without a dialog the restore is refused and nothing is touched. Refused, too,
+	 * while anyone works on the same files (`CheckpointOptions.working`). The plan is committed before the first write
+	 * and removed with the outcome, so a crash in between is finished on reopen.
 	 */
 	async rewind(request: RewindRequest, context: Context): Promise<RewindResult> {
 		const harness = this.#harness();
 		const source = request.conversation;
 		if (request.mode === "both" && request.branch === undefined) throw new Error("A rewind of code and conversation needs its branch");
+		const working = async (): Promise<string | undefined> => this.#working?.(source.id, context);
+		const refused = (who: string, branch?: Conversation): RewindResult => ({
+			status: "refused",
+			message:
+				`Not rewound: ${who}. Files are not restored under a working agent; nothing was changed.` +
+				(branch === undefined ? "" : ` The branch made for it is conversation #${branch.id} (/switch).`),
+		});
 		// One restore at a time: an interrupted one is finished before another is planned over it.
 		if ((await harness.snapshot(Restore, context))?.pending !== undefined) {
+			const busy = await working();
+			if (busy !== undefined) return refused(busy);
 			const finished = await this.recover(context);
 			if (finished !== undefined) this.notice("warning", finished);
 		}
@@ -559,7 +750,9 @@ export class Checkpoints {
 		if (entry === undefined || entry.kind !== "pi.user" || user?.role !== "user") {
 			throw new Error(`Entry ${request.at} is not a user message of this conversation`);
 		}
-		const label = oneLine(userText(user.content), 60);
+		const label = oneLine(typed(userText(user.content)), 60);
+		// The draft for the editor is the message as typed, whatever the host read from the entry.
+		const draft = (text: string | undefined): { text?: string } => (text === undefined ? {} : { text: typed(text) });
 		const now = await harness.snapshot(Files, source.id, context);
 		const then = now === undefined ? undefined : await harness.snapshotAsOf(Files, source.id, request.at, context);
 		const { changes, untracked } = changesSince(now, then);
@@ -576,10 +769,12 @@ export class Checkpoints {
 				restored: [],
 				kept,
 				...(branched === undefined ? {} : { next: branched.next }),
-				...(branched?.text === undefined ? {} : { text: branched.text }),
+				...draft(branched?.text),
 			};
 		}
 
+		const busy = await working();
+		if (busy !== undefined) return refused(busy);
 		const env = await this.#envOf(harness, source.id, context);
 		const items: RestoreItem[] = [];
 		const conflicts: RestoreItem[] = [];
@@ -588,7 +783,7 @@ export class Checkpoints {
 				kept.push(`${file.name} (changed in another environment, ${file.env})`);
 				continue;
 			}
-			// Reading it stores it: what an overwrite replaces stays in the file history.
+			// What it holds now decides whether to ask; the write reads it again (`#apply`).
 			const disk = await this.#image(env, file.path, context);
 			if ("skip" in disk) {
 				kept.push(`${file.name} (${disk.skip} now)`);
@@ -609,7 +804,7 @@ export class Checkpoints {
 			const choice = await this.#approvals.choose(
 				{
 					title: `Rewind: ${plural(conflicts.length)} changed outside this conversation`,
-					message: `Changed since the last checkpoint (by you, a shell command or another conversation): ${listed(names)}`,
+					message: `Changed since the last checkpoint (by you, a shell command, another conversation, or a call a crash cut off): ${listed(names)}`,
 					choices: [
 						{ value: "overwrite", label: "Overwrite them", description: "Restore them too; what they hold now is kept in the session's file history" },
 						{ value: "skip", label: "Keep them", description: `Leave them as they are and restore the other ${plural(items.length)}` },
@@ -624,7 +819,12 @@ export class Checkpoints {
 			else kept.push(...names.map((name) => `${name} (changed outside, kept)`));
 		}
 
+		// The dialog waited for as long as the user took, and making the branch takes a while too: whoever started working
+		// meanwhile (a queued prompt, a schedule, a subagent's report, a `!` command) is found right before the writes.
+		let started = await working();
+		if (started !== undefined) return refused(started);
 		const branched = request.mode === "both" ? await request.branch?.() : undefined;
+		if (branched !== undefined && (started = await working()) !== undefined) return refused(started, branched.next);
 		const plan: RestorePlan = {
 			id: randomUUID(),
 			mode: request.mode,
@@ -638,7 +838,7 @@ export class Checkpoints {
 		await harness.commit(async (tx) => {
 			(await tx.doc(Restore)).pending = plan;
 		}, context);
-		const outcome = await this.#apply(plan, env, false, context);
+		const outcome = await this.#apply(plan, env, context);
 		const message = await this.#finish(plan, outcome, context);
 		return {
 			status: "done",
@@ -646,47 +846,69 @@ export class Checkpoints {
 			restored: outcome.restored,
 			kept: [...plan.kept, ...outcome.failed],
 			...(branched === undefined ? {} : { next: branched.next }),
-			...(branched?.text === undefined ? {} : { text: branched.text }),
+			...draft(branched?.text),
 		};
 	}
 
 	/**
-	 * Write the plan's files. Idempotent: an item already as wanted is left alone, so a rerun finishes what a crash cut
-	 * short. With `recheck` (a rerun, some time later) a file that is neither as planned nor as wanted changed since
-	 * and is kept. A failed file does not stop the rest; an abort does, leaving the plan for `recover`.
+	 * Write the plan's files. Each is read again right before its write, however long ago the plan was made (the dialog
+	 * may have been open for minutes, a rerun comes after a reopen): the read stores what is there, so nothing a restore
+	 * replaces is only on the disk it overwrites, and a file that is neither as planned nor as wanted changed since and
+	 * is kept. Idempotent: an item already as wanted is left alone, so a rerun finishes what a crash cut short, and the
+	 * one file whose write the crash cut (`RestorePlan.writing`) is written again. A failed file does not stop the
+	 * rest; an abort does, leaving the plan for `recover`.
 	 */
-	async #apply(plan: RestorePlan, env: ExecutionEnv | undefined, recheck: boolean, context: Context): Promise<Outcome> {
+	async #apply(plan: RestorePlan, env: ExecutionEnv | undefined, context: Context): Promise<Outcome> {
+		const harness = this.#harness();
 		const outcome: Outcome = { restored: [], failed: [], settled: [] };
+		let writing = plan.writing;
+		const mark = async (key: string | undefined): Promise<void> => {
+			await harness.commit(async (tx) => {
+				const pending = (await tx.doc(Restore)).pending;
+				if (pending?.id !== plan.id) return;
+				if (key === undefined) delete pending.writing;
+				else pending.writing = key;
+			}, context);
+			writing = key;
+		};
 		for (const item of plan.items) {
 			if (aborted(context)) throw context.abortSignal?.reason ?? new Error("aborted");
 			if (env === undefined || env.id !== item.env) {
 				outcome.failed.push(`${item.name} (its environment, ${item.env}, is not available)`);
 				continue;
 			}
-			let was = item.was;
-			if (recheck) {
+			try {
 				const disk = await this.#image(env, item.path, context);
-				if ("skip" in disk || (disk.hash !== item.want && disk.hash !== item.was)) {
+				if ("skip" in disk) {
+					outcome.failed.push(`${item.name} (${disk.skip} now, kept)`);
+					continue;
+				}
+				const name = item.want === null ? `${item.name} (removed)` : item.name;
+				if (disk.hash === item.want) {
+					// A file as wanted that was not so when planned is one a cut-off attempt wrote (or somebody put right).
+					if (item.was !== item.want) outcome.restored.push(name);
+					outcome.settled.push(item);
+					continue;
+				}
+				if (disk.hash !== item.was && writing !== item.key) {
 					outcome.failed.push(`${item.name} (changed since the restore was planned, kept)`);
 					continue;
 				}
-				was = disk.hash;
-			}
-			const name = item.want === null ? `${item.name} (removed)` : item.name;
-			if (was === item.want) {
-				// On a rerun, a file as wanted that was not so when planned is one the cut-off attempt wrote.
-				if (item.was !== item.want) outcome.restored.push(name);
-				outcome.settled.push(item);
-				continue;
-			}
-			try {
-				const result =
-					item.want === null
-						? await env.remove(item.path, { force: true }, context)
-						: await env.writeFile(item.path, await this.history.get(item.want), context);
+				// Read and checked before the file is touched: a damaged blob fails this item and leaves the file whole.
+				const bytes = item.want === null ? undefined : await this.history.get(item.want);
+				if (writing !== item.key) await mark(item.key);
+				const result = bytes === undefined ? await env.remove(item.path, { force: true }, context) : await env.writeFile(item.path, bytes, context);
 				if (!result.ok) throw result.error;
+				if (bytes !== undefined) {
+					// On disk before the plan may go; an environment that cannot flush has written all the same.
+					const flushed = await env.flushFile(item.path, context);
+					if (!flushed.ok && flushed.error.code === "aborted") throw flushed.error;
+				}
 				outcome.restored.push(name);
 				outcome.settled.push(item);
+				// Whole now: from here a different content is somebody's edit again. Left set, it only makes a rerun write
+				// this file once more.
+				await mark(undefined).catch(() => {});
 			} catch (error) {
 				if (aborted(context)) throw error;
 				outcome.failed.push(`${item.name} (${message(error)})`);
@@ -748,7 +970,8 @@ export class Checkpoints {
 
 	/**
 	 * On reopen: settle captures whose call ended without recording its result (past Durable's restart limit, or a
-	 * failed read), then finish a restore a crash interrupted. Returns what to tell the user, if anything.
+	 * failed read) as calls that were cut off, then finish a restore a crash interrupted. Returns what to tell the user,
+	 * if anything.
 	 */
 	async recover(context: Context): Promise<string | undefined> {
 		const harness = this.#harness();
@@ -767,7 +990,7 @@ export class Checkpoints {
 		const outcome =
 			env === undefined
 				? { restored: [], settled: [], failed: plan.items.map((item) => `${item.name} (no environment${unavailable})`) }
-				: await this.#apply(plan, env, true, context);
+				: await this.#apply(plan, env, context);
 		const summary = await this.#finish(plan, outcome, context);
 		const where = plan.conversation === plan.source ? "" : ` Its branch is conversation #${plan.conversation} (/switch).`;
 		return `A file restore was interrupted and has been finished. ${summary}${where}`;
@@ -785,7 +1008,7 @@ export class Checkpoints {
 					// A call still to be recovered records its own result when it resumes.
 					const record = await harness.getTask(Number(task) as TaskId, context);
 					if (record !== undefined && record.state.status !== "terminal") continue;
-					await this.#settle(harness, conversation.id, task, capture, false, bounded());
+					await this.#settle(harness, conversation.id, task, capture, { failed: false, cut: true }, bounded());
 				}
 			}
 			cursor = page.next;
@@ -794,25 +1017,36 @@ export class Checkpoints {
 }
 
 /**
- * One call's effect on one conversation's history: a call that changed the file adds its pre-image and moves
- * `current`; one that failed or wrote the same content leaves nothing, so `current` still tells a restore that the
- * file was changed outside. Returns why the file became untracked, when it just did.
+ * One call's effect on one conversation's history: a call that left the file holding something else adds its
+ * pre-image and moves `current`, whether it succeeded or failed (a failed call can have written); one that left the
+ * content it found (refused, failed before writing, or writing the same) leaves nothing, so `current` still tells a
+ * restore that the file was changed outside. `after` is what the file holds now, undefined when it could not be
+ * looked at (its environment is gone): then, and after a call a crash cut off, the change is recorded with `current`
+ * unknown. Returns why the file became untracked, when it just did.
  */
-function record(files: Record<string, TrackedFile>, capture: PendingCapture, after: Image, failed: boolean): string | undefined {
+function record(files: Record<string, TrackedFile>, capture: PendingCapture, after: Image | undefined, ending: Ending): string | undefined {
 	const known = files[capture.key];
-	const skip = capture.skip ?? ("skip" in after ? after.skip : undefined);
+	const skip = capture.skip ?? (after !== undefined && "skip" in after ? after.skip : undefined);
 	if (skip !== undefined) {
 		// A call that failed on a file that could not be read changed nothing worth a warning.
-		if (known === undefined && capture.skip !== undefined && failed) return undefined;
-		if (known?.untracked !== undefined) return undefined;
+		if (known === undefined && capture.skip !== undefined && ending.failed) return undefined;
+		if (known?.untracked !== undefined) {
+			if (!ending.failed) known.uncounted = (known.uncounted ?? 0) + 1;
+			return undefined;
+		}
 		if (known === undefined) {
 			const { env, path, name, before } = capture;
 			files[capture.key] = { env, path, name, before: [before], current: before, untracked: skip };
 		} else known.untracked = skip;
 		return skip;
 	}
-	const current = (after as { hash: string | null }).hash;
-	if (current === capture.before) return undefined;
+	let current = UNKNOWN as string | null;
+	if (after !== undefined) {
+		current = (after as { hash: string | null }).hash;
+		if (current === capture.before) return undefined;
+		// Read at the next open, the file holds the call's write and whatever was done to it while the session was down.
+		if (ending.cut && current !== ending.wrote) current = UNKNOWN;
+	}
 	if (known === undefined) {
 		const { env, path, name, before } = capture;
 		files[capture.key] = { env, path, name, before: [before], current };
