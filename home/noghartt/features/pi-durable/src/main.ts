@@ -4,6 +4,7 @@
 
 import { getAgentDir, VERSION } from "#pi/index.js";
 import { runAccounts } from "./accounts-cli.ts";
+import { runFollow } from "./follow.ts";
 import { type OpenDurableResult, openDurable } from "./runtime.ts";
 import type { SessionTarget } from "./sessions.ts";
 import { runTrace } from "./trace-cli.ts";
@@ -14,6 +15,7 @@ const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind
        pi-durable accounts list | login <name> | remove <name>
        pi-durable mcp add | remove | list | login | logout ...
        pi-durable trace [session] [--no-open] [--port <n>]
+       pi-durable follow --session <dir> --conversation <n> [--draft <file>]
 
 A durable coding agent on @earendil-works/pi-durable ${VERSION}: every partial answer,
 tool call, and queued message is committed to SQLite, so a killed process resumes
@@ -29,6 +31,8 @@ prompt templates); Pi extensions are not loaded.
   accounts              Claude accounts to fall back on at a usage limit (accounts --help)
   mcp                   MCP servers in pi's mcp.json, shared with pi: add, check, sign in (mcp --help)
   trace                 Web trace of a session's agents and tasks, live while it runs (trace --help)
+  follow                One conversation of a session another process runs, live, taking prompts
+                        (what /tree opens in a Rex split or tab; follow --help)
   -h, --help            Show this help
   -v, --version         Show the Pi/Durable version`;
 
@@ -73,6 +77,7 @@ for (const signal of ["SIGHUP", "SIGTERM"] as const) {
 
 if (process.argv[2] === "accounts") process.exit(await runAccounts(process.argv.slice(3)));
 if (process.argv[2] === "trace") process.exit(await runTrace(process.argv.slice(3)));
+if (process.argv[2] === "follow") process.exit(await runFollow(process.argv.slice(3)));
 if (process.argv[2] === "mcp") {
 	// pi's own `pi mcp`, on the same mcp.json and mcp-auth.json the sessions read (src/mcp.ts).
 	const { runMcpCommand } = await import("#pi/extensions/mcp/cli.js");

@@ -27,6 +27,8 @@ in
   home.packages = lib.optional usable (
     pkgs.writeShellScriptBin "pi-durable" ''
       export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-${agentDir}}"
+      # /tree opens `pi-durable follow` panes in Rex with this very wrapper, whatever PATH the pane gets.
+      export PI_DURABLE_BIN="''${PI_DURABLE_BIN:-$0}"
       ${lib.optionalString chrome.enable ''
         # web_fetch renders JavaScript pages in this Chrome, headless (docs/deep-research.md).
         export PI_DURABLE_CHROME="''${PI_DURABLE_CHROME:-${chrome.package}/bin/google-chrome-stable}"

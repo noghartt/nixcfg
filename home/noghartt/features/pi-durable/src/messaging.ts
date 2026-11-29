@@ -350,12 +350,27 @@ async function send(
 // ─── Other sessions ──────────────────────────────────────────────────────────
 
 export type InboxMessage = {
+	kind?: "message";
 	from: { session: string; name?: string; cwd: string; conversation: number; label: string };
 	/** The receiving conversation; main by default. */
 	conversation?: number;
 	text: string;
 	steer?: boolean;
 };
+
+/**
+ * What `pi-durable follow` (a branch opened in another Rex pane) asks of the process holding the session: the user's own
+ * prompt to a conversation, or Esc on it.
+ */
+export type InboxCommand =
+	| { kind: "prompt"; conversation: number; text: string; whenBusy: "steer" | "followUp" }
+	| { kind: "abort"; conversation: number };
+
+/** How the holding process carries out an InboxCommand; `requestId` makes a redelivered prompt a no-op. */
+export interface InboxCommands {
+	prompt(conversation: ConversationId, text: string, whenBusy: "steer" | "followUp", requestId: string): Promise<void>;
+	abort(conversation: ConversationId): Promise<void>;
+}
 
 /** Find a session by ID, ID prefix, name, or directory. */
 export async function resolveSession(ref: string): Promise<SessionListing> {
@@ -404,8 +419,28 @@ function inboxDir(directory: string): string {
 	return join(directory, "inbox");
 }
 
+function failuresDir(directory: string): string {
+	return join(directory, "inbox-failures");
+}
+
+/** Why the holding process could not carry out InboxCommands to `conversation`; each is returned once. */
+export async function readInboxFailures(directory: string, conversation: number): Promise<string[]> {
+	const dir = failuresDir(directory);
+	const errors: string[] = [];
+	for (const file of (await readdir(dir).catch(() => [] as string[])).filter((name) => name.endsWith(".json")).sort()) {
+		const path = join(dir, file);
+		try {
+			const failure = JSON.parse(await readFile(path, "utf-8")) as { conversation: number; error: string };
+			if (failure.conversation !== conversation) continue;
+			errors.push(failure.error);
+		} catch {}
+		await rm(path, { force: true });
+	}
+	return errors;
+}
+
 /** Drop a message in a session's inbox; the process holding the session delivers it, now or when it next opens. */
-export async function sendToSession(directory: string, message: InboxMessage): Promise<void> {
+export async function sendToSession(directory: string, message: InboxMessage | InboxCommand): Promise<void> {
 	const dir = inboxDir(directory);
 	await mkdir(dir, { recursive: true });
 	const name = `${String(Date.now()).padStart(13, "0")}-${randomUUID()}.json`;
@@ -418,7 +453,12 @@ export async function sendToSession(directory: string, message: InboxMessage): P
  * Deliver inbox messages to this session as inputs, until stopped. A message's file name is its request ID, so a crash
  * between delivering and deleting it never delivers it twice.
  */
-export function startInbox(directory: string, harness: Harness, report: (error: unknown) => void): () => void {
+export function startInbox(
+	directory: string,
+	harness: Harness,
+	report: (error: unknown) => void,
+	commands?: InboxCommands,
+): () => void {
 	const dir = inboxDir(directory);
 	let stopped = false;
 	let running: Promise<void> | undefined;
@@ -429,7 +469,23 @@ export function startInbox(directory: string, harness: Harness, report: (error: 
 			if (stopped) return;
 			const path = join(dir, file);
 			try {
-				const message = JSON.parse(await readFile(path, "utf-8")) as InboxMessage;
+				const message = JSON.parse(await readFile(path, "utf-8")) as InboxMessage | InboxCommand;
+				if (message.kind === "prompt" || message.kind === "abort") {
+					const target = message.conversation as ConversationId;
+					try {
+						if (commands === undefined) throw new Error("this process takes no prompts from other panes");
+						if (message.kind === "prompt") await commands.prompt(target, message.text, message.whenBusy, `inbox:${file}`);
+						else await commands.abort(target);
+					} catch (error) {
+						// The pane that sent it shows the failure (readInboxFailures); this one only counts it.
+						const text = error instanceof Error ? error.message : String(error);
+						await mkdir(failuresDir(directory), { recursive: true });
+						await writeFile(join(failuresDir(directory), file), JSON.stringify({ conversation: target, error: text }));
+						report(new Error(`A prompt from another pane to conversation ${target} failed: ${text}`));
+					}
+					await rm(path, { force: true });
+					continue;
+				}
 				const id = (message.conversation ?? ROOT_CONVERSATION_ID) as ConversationId;
 				const conversation = (await harness.conversation(id, context)) ?? (await harness.root(context));
 				const sender = `session "${message.from.name ?? message.from.session}" (${message.from.label})`;

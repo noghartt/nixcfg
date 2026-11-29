@@ -1,4 +1,7 @@
-import type { AssistantMessage, ModelThinkingLevel, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { ModelThinkingLevel, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
 	EntryRecord,
@@ -9,7 +12,6 @@ import type {
 	UsageState,
 } from "@earendil-works/pi-durable";
 import {
-	Box,
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
@@ -17,7 +19,7 @@ import {
 	fuzzyFilter,
 	getKeybindings,
 	Input,
-	Markdown,
+	matchesKey,
 	ProcessTerminal,
 	ScrollView,
 	type SelectItem,
@@ -33,35 +35,27 @@ import {
 	VStack,
 } from "@earendil-works/pi-tui";
 import {
-	AssistantMessageComponent,
 	copyToClipboard,
 	CustomEditor,
 	DynamicBorder,
 	getAgentDir,
-	getMarkdownTheme,
 	SettingsManager,
 	initTheme,
 	keyText,
 	LoginDialogComponent,
-	parseSkillBlock,
 	SessionSelectorComponent,
-	SkillInvocationMessageComponent,
-	ToolExecutionComponent,
-	type ToolRenderers,
-	UserMessageComponent,
 } from "#pi/index.js";
 import { branchTree } from "./branches.ts";
 import { KeybindingsManager } from "#pi/core/keybindings.js";
 import { editInExternalEditor } from "#pi/modes/interactive/external-editor.js";
-import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { formatTokens } from "#pi/modes/interactive/components/footer.js";
 import { type StatusIndicator, WorkingStatusIndicator } from "#pi/modes/interactive/components/status-indicator.js";
 import { getEditorTheme, theme } from "#pi/modes/interactive/theme/theme.js";
-import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { McpManagerView } from "#pi/extensions/mcp/ui.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
-import { inRex, RexStatus } from "./rex.ts";
+import { inRex, openFollower, type RexPlacement, RexStatus } from "./rex.ts";
+import { PeekComponent } from "./peek.ts";
 import { BtwComponent } from "./btw.ts";
 import { DashboardComponent, type DashboardRow } from "./dashboard.ts";
 import { ReportPanel, StatusComponent } from "./status.ts";
@@ -74,18 +68,17 @@ import {
 	parseAccountsCommand,
 } from "./accounts-view.ts";
 import { SwarmBoardComponent } from "./swarm-board.ts";
+import { Transcript } from "./transcript.ts";
 import {
 	type ActivityItem,
 	agentOf,
 	type DurableView,
-	isInput,
 	lastAnswer,
 	type LoginTarget,
 	type OpenDurableResult,
 	userText,
 } from "./runtime.ts";
 import { listAllSessions, listSessions, type SessionTarget, writeMeta } from "./sessions.ts";
-import { MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
 import { openBrowser } from "./trace-server.ts";
 
 const THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -155,99 +148,7 @@ class ListSelector extends Container implements Focusable {
 	}
 }
 
-/** The summary that replaced earlier context: collapsed to one line until expanded. */
-class CompactionComponent extends Box {
-	readonly #summary: string;
-
-	constructor(summary: string, expanded: boolean) {
-		super(1, 1, (text) => theme.bg("customMessageBg", text));
-		this.#summary = summary;
-		this.setExpanded(expanded);
-	}
-
-	setExpanded(expanded: boolean): void {
-		this.clear();
-		this.addChild(new Text(theme.fg("customMessageLabel", theme.bold("[compaction]")), 0, 0));
-		this.addChild(new Spacer(1));
-		this.addChild(
-			expanded
-				? new Markdown(this.#summary, 0, 0, getMarkdownTheme(), {
-						color: (text: string) => theme.fg("customMessageText", text),
-					})
-				: new Text(
-						theme.fg("customMessageText", "Earlier context summarized (") +
-							theme.fg("dim", keyText("app.tools.expand")) +
-							theme.fg("customMessageText", " to expand)"),
-						0,
-						0,
-					),
-		);
-	}
-}
-
-/** A report (a subagent's answer, a watcher's event) or another agent's message: collapsed to its first lines. */
-class NoteComponent extends Box {
-	readonly #title: string;
-	readonly #text: string;
-
-	constructor(kind: string, data: NoteData, expanded: boolean) {
-		super(1, 1, (text) => theme.bg("customMessageBg", text));
-		this.#title = `${kind === REPORT_KIND ? "report" : "message"} from ${data.from}`;
-		this.#text = data.text;
-		this.setExpanded(expanded);
-	}
-
-	setExpanded(expanded: boolean): void {
-		this.clear();
-		this.addChild(new Text(theme.fg("customMessageLabel", theme.bold(`[${this.#title}]`)), 0, 0));
-		this.addChild(new Spacer(1));
-		const lines = this.#text.split("\n");
-		const shown = expanded || lines.length <= 6 ? this.#text : lines.slice(0, 6).join("\n");
-		this.addChild(
-			new Markdown(shown, 0, 0, getMarkdownTheme(), { color: (text: string) => theme.fg("customMessageText", text) }),
-		);
-		if (shown !== this.#text) {
-			this.addChild(
-				new Text(theme.fg("dim", `… ${lines.length - 6} more lines (${keyText("app.tools.expand")} to expand)`), 0, 0),
-			);
-		}
-	}
-}
-
-/** Reference blocks `@session:`/`@agent:`/`@label:` attached to an input; the transcript shows only their count. */
-const REFERENCE_BLOCKS = /\n\n(<reference to="[^"]*"[\s\S]*)$/u;
-
-/** What a parked or running tool call shows before its result: a subagent's progress, or its streamed output. */
-function progressText(details: unknown, output: string | undefined): string | undefined {
-	const value = details as
-		| {
-				conversationId?: number;
-				name?: string;
-				background?: boolean;
-				runner?: string;
-				parallel?: Array<{ name: string; agent: string; status: string; conversationId?: number }>;
-		  }
-		| undefined;
-	if (value?.parallel !== undefined) {
-		const done = value.parallel.filter((child) => child.status === "done" || child.status === "failed").length;
-		const marks: Record<string, string> = { queued: "·", running: "…", done: "✓", failed: "✗" };
-		return [
-			`${done}/${value.parallel.length} subagents finished. /agents switches to one.`,
-			...value.parallel.map(
-				(child) =>
-					`${marks[child.status] ?? "?"} ${child.name} (${child.agent})${child.conversationId === undefined ? "" : ` #${child.conversationId}`} ${child.status}`,
-			),
-		].join("\n");
-	}
-	if (output !== undefined) return output;
-	if (value?.runner === "antigravity") return `Antigravity subagent ${value.name ?? ""} is working (agy).`;
-	if (value?.conversationId !== undefined) {
-		return `Subagent ${value.name ?? ""} #${value.conversationId} is working. /agents switches to it.`;
-	}
-	return undefined;
-}
-
-interface Handlers {
+export interface Handlers {
 	submit(text: string): void;
 	followUp(text: string): void;
 	abort(): void;
@@ -259,10 +160,15 @@ interface Handlers {
 	warn(message: string): void;
 }
 
-class DurableTui {
-	static readonly #renderers: Record<string, ToolRenderers> = createAllToolRenderers();
+/** `follower`: the TUI of `pi-durable follow`, a branch's pane beside the process that runs it. */
+export interface DurableTuiOptions {
+	readonly follower?: boolean;
+}
+
+export class DurableTui {
+	readonly #follower: boolean;
 	readonly #ui: TuiAltScreen;
-	readonly #chat = new Container();
+	readonly #transcriptView: Transcript;
 	readonly #tasks = new Container();
 	readonly #queue = new Container();
 	readonly #notices = new Container();
@@ -272,13 +178,6 @@ class DurableTui {
 	readonly #editorContainer = new Container();
 	readonly #editor: CustomEditor;
 	readonly #cwd: string;
-	/** The newest card per call ID; provider call IDs may repeat across turns. */
-	readonly #tools = new Map<string, ToolExecutionComponent>();
-	/** Every card shown, also older ones whose call ID a later turn reused. */
-	readonly #cards: ToolExecutionComponent[] = [];
-	/** Call IDs whose cards the streaming answer created; its entry takes them over. */
-	readonly #streamingCalls = new Set<string>();
-	readonly #summaries: Array<CompactionComponent | SkillInvocationMessageComponent | NoteComponent> = [];
 	readonly #activity = new Container();
 	/** A mounted component that refreshes itself until it leaves the screen. */
 	#mounted: { dispose(): void } | undefined;
@@ -287,14 +186,8 @@ class DurableTui {
 	#base: { component: Component; focus: Component } | undefined;
 	readonly #layers: { component: Component; focus: Component }[] = [];
 	readonly #waiting: { title: string }[] = [];
-	/** Tool output and summaries shown in full; toggled like pi. */
-	#expanded = false;
-	#renderedEntryIds: number[] = [];
-	#streaming: AssistantMessageComponent | undefined;
 	#indicator: StatusIndicator | undefined;
 	#statusText = "";
-	/** Set when the transcript was rebuilt: the next render repaints the screen and shows the end. */
-	#rebuilt = false;
 	#transcript: ScrollView;
 	/** Warnings and errors in full above the editor; collapsed, the footer only counts them. Toggled by /notices. */
 	#noticesShown = false;
@@ -304,9 +197,13 @@ class DurableTui {
 	#lastView: DurableView | undefined;
 	#rex: RexStatus | undefined;
 
-	constructor(cwd: string, handlers: Handlers) {
+	constructor(cwd: string, handlers: Handlers, options: DurableTuiOptions = {}) {
 		this.#cwd = cwd;
+		this.#follower = options.follower === true;
+		// A follower has no /notices of the session's: its own warnings (a prompt not sent) show at once.
+		this.#noticesShown = this.#follower;
 		this.#ui = new TuiAltScreen(new ProcessTerminal(), false, getAgentDir());
+		this.#transcriptView = new Transcript(this.#ui, cwd);
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
 		this.#editor = new CustomEditor(this.#ui, getEditorTheme(), keybindings, {
@@ -320,8 +217,7 @@ class DurableTui {
 		this.#editor.onAction("app.model.select", handlers.selectModel);
 		this.#editor.onAction("app.thinking.cycle", handlers.cycleThinking);
 		this.#editor.onAction("app.tools.expand", () => {
-			this.#expanded = !this.#expanded;
-			for (const component of [...this.#cards, ...this.#summaries]) component.setExpanded(this.#expanded);
+			this.#transcriptView.setExpanded(!this.#transcriptView.expanded);
 			this.#ui.requestRender();
 		});
 		this.#editor.onAction("app.editor.external", () => void this.#editExternally(handlers));
@@ -337,7 +233,7 @@ class DurableTui {
 		this.#footer.addChild(this.#footerHints);
 		// One empty line between the transcript and everything below it.
 		const content = new Container();
-		content.addChild(this.#chat);
+		content.addChild(this.#transcriptView.chat);
 		content.addChild(new Spacer(1));
 		const transcript = new ScrollView(content, { follow: "end", primary: true, overscroll: "chain" });
 		this.#transcript = transcript;
@@ -350,7 +246,7 @@ class DurableTui {
 			{ component: this.#footer, shrink: 1, minSize: 0 },
 		]);
 		for (const component of [
-			this.#chat,
+			this.#transcriptView.chat,
 			this.#tasks,
 			this.#activity,
 			this.#queue,
@@ -411,17 +307,9 @@ class DurableTui {
 		this.#rex?.close();
 		this.#rex = undefined;
 		this.#mounted?.dispose();
-		this.#discardTools();
+		this.#transcriptView.dispose();
 		this.#indicator?.dispose();
 		this.#ui.stop();
-	}
-
-	/** Finish every card: a running bash card keeps a timer until it gets a final result. */
-	#discardTools(): void {
-		for (const component of this.#cards) component.updateResult({ content: [], isError: false }, false);
-		this.#cards.length = 0;
-		this.#tools.clear();
-		this.#streamingCalls.clear();
 	}
 
 	/** Show `component` in place of the editor; `focus` is the part that takes keys, as in pi's selectors. */
@@ -486,23 +374,7 @@ class DurableTui {
 		this.#lastView = view;
 		this.#rex?.update(view);
 		const live = (view.conversation.docs["pi.live"] ?? {}) as LiveState;
-		this.#syncTranscript(view.conversation.entries);
-		const message = live.generation?.message as AssistantMessage | undefined;
-		// A partial without its entry was dropped, for example by a retry: render the transcript again.
-		if (message === undefined && this.#streaming !== undefined) this.#rebuild(view.conversation.entries);
-		if (message !== undefined) this.#syncStreaming(message);
-		for (const slot of live.tools ?? []) {
-			if (slot.status === "pending") continue;
-			const component = this.#tool(slot.name, slot.callId);
-			component.setArgsComplete();
-			// Parked calls (a subagent's answer, parallel subagents) are still at work.
-			if (slot.status === "done") continue;
-			component.markExecutionStarted();
-			const text = progressText(slot.details, slot.output);
-			if (text !== undefined) {
-				component.updateResult({ content: [{ type: "text", text }], details: slot.details, isError: false }, true);
-			}
-		}
+		this.#transcriptView.apply(view.conversation);
 		this.#syncTasks(view.tasks);
 		this.#syncActivity(view.activity);
 		this.#syncQueue((view.conversation.docs["pi.inbox"] ?? { items: [] }) as InboxState);
@@ -510,9 +382,9 @@ class DurableTui {
 		this.#editor.borderColor = theme.getThinkingBorderColor(agentOf(view.conversation).thinkingLevel ?? "off");
 		this.#syncStatus(live);
 		this.#syncFooter(view);
-		if (this.#rebuilt) this.#transcript.scrollToEnd();
-		this.#ui.requestRender(this.#rebuilt);
-		this.#rebuilt = false;
+		const rebuilt = this.#transcriptView.takeRebuilt();
+		if (rebuilt) this.#transcript.scrollToEnd();
+		this.#ui.requestRender(rebuilt);
 	}
 
 	#syncTasks(graph: TaskGraph | undefined): void {
@@ -656,6 +528,15 @@ class DurableTui {
 		const model = agent.model === undefined ? "no model" : `${agent.model.provider}/${agent.model.modelId}${agent.model.provider === "anthropic" ? account : ""}`;
 		const shown = view.conversations.find((candidate) => candidate.id === view.conversation.conversation.id);
 		const label = shown?.label ?? `conversation ${view.conversation.conversation.id}`;
+		if (this.#follower) {
+			this.#footerHints.setText(
+				`${theme.fg("accent", label)}${theme.fg(
+					"dim",
+					` · ${model} · thinking:${agent.thinkingLevel ?? "off"} · run by the main pane's process · enter prompts, steers while busy · ${keyText("app.message.followUp")} follow-up · esc aborts · ${keyText("app.clear")} close`,
+				)}`,
+			);
+			return;
+		}
 		this.#footerHints.setText(
 			`${theme.fg(label === "main" ? "dim" : "accent", label)}${theme.fg(
 				"dim",
@@ -663,139 +544,6 @@ class DurableTui {
 			)}`,
 		);
 	}
-
-	#syncTranscript(entries: readonly EntryRecord[]): void {
-		// Compaction and resets replace the head of the active transcript.
-		if (this.#renderedEntryIds.some((id, index) => entries[index]?.id !== id)) this.#rebuild(entries);
-		for (const entry of entries.slice(this.#renderedEntryIds.length)) {
-			this.#addEntry(entry);
-			this.#renderedEntryIds.push(entry.id);
-		}
-	}
-
-	#rebuild(entries: readonly EntryRecord[]): void {
-		this.#chat.clear();
-		this.#discardTools();
-		this.#summaries.length = 0;
-		this.#rebuilt = true;
-		this.#renderedEntryIds = [];
-		this.#streaming = undefined;
-		for (const entry of entries) {
-			this.#addEntry(entry);
-			this.#renderedEntryIds.push(entry.id);
-		}
-	}
-
-	#addEntry(entry: EntryRecord): void {
-		const message = entry.model?.[0];
-		if ((entry.kind === REPORT_KIND || entry.kind === MESSAGE_KIND) && entry.data !== undefined) {
-			const note = new NoteComponent(entry.kind, entry.data as NoteData, this.#expanded);
-			this.#summaries.push(note);
-			this.#chat.addChild(new Spacer(1));
-			this.#chat.addChild(note);
-		} else if (isInput(entry) && message?.role === "user") {
-			this.#addInput(userText(message.content));
-		} else if (entry.kind === "pi.assistant" && message?.role === "assistant") {
-			const component = this.#streaming ?? new AssistantMessageComponent();
-			if (this.#streaming === undefined) this.#chat.addChild(component);
-			this.#streaming = undefined;
-			component.updateContent(message, false);
-			// Only a tool-calling answer runs its calls; an aborted, failed, or truncated one never does.
-			const ran = message.stopReason === "toolUse";
-			for (const content of message.content) {
-				if (content.type !== "toolCall") continue;
-				const streamed = this.#streamingCalls.has(content.id);
-				// Only cards the stream already showed are kept for calls that never run.
-				if (!ran && !streamed) continue;
-				const card = this.#tool(content.name, content.id, content.arguments, !streamed);
-				card.setArgsComplete();
-				if (!ran) {
-					const text = "Not run: the answer was interrupted.";
-					card.updateResult({ content: [{ type: "text", text }], isError: true }, false);
-				}
-			}
-			this.#streamingCalls.clear();
-		} else if (entry.kind === "pi.tool-result" && message?.role === "toolResult") {
-			const result = message as ToolResultMessage;
-			this.#tool(result.toolName, result.toolCallId).updateResult(result);
-		} else if (entry.kind === "pi.compaction") {
-			const summary = new CompactionComponent(
-				message?.role === "user" ? userText(message.content) : "",
-				this.#expanded,
-			);
-			this.#summaries.push(summary);
-			this.#chat.addChild(new Spacer(1));
-			this.#chat.addChild(summary);
-		} else if (entry.kind === "pi.reset") this.#addText("[new context]");
-	}
-
-	/** A user input; a skill invocation shows pi's collapsed skill card, then the request that came with it. */
-	#addInput(input: string): void {
-		this.#chat.addChild(new Spacer(1));
-		const blocks = REFERENCE_BLOCKS.exec(input);
-		const text = blocks === null ? input : input.slice(0, blocks.index);
-		const skill = parseSkillBlock(text);
-		if (skill === null) {
-			this.#chat.addChild(new UserMessageComponent(text));
-			if (blocks !== null) {
-				const count = (blocks[1]!.match(/<reference to=/gu) ?? []).length;
-				this.#addText(`[${count} reference${count === 1 ? "" : "s"} attached]`);
-			}
-			return;
-		}
-		const card = new SkillInvocationMessageComponent(skill, getMarkdownTheme());
-		card.setExpanded(this.#expanded);
-		this.#summaries.push(card);
-		this.#chat.addChild(card);
-		if (skill.userMessage) this.#chat.addChild(new UserMessageComponent(skill.userMessage));
-	}
-
-	#syncStreaming(message: AssistantMessage): void {
-		if (this.#streaming === undefined) {
-			this.#streaming = new AssistantMessageComponent();
-			this.#chat.addChild(this.#streaming);
-		}
-		this.#streaming.updateContent(message, true);
-		for (const content of message.content) {
-			if (content.type !== "toolCall") continue;
-			this.#tool(content.name, content.id, content.arguments, !this.#streamingCalls.has(content.id));
-			this.#streamingCalls.add(content.id);
-		}
-	}
-
-	#addText(text: string): void {
-		this.#chat.addChild(new Spacer(1));
-		this.#chat.addChild(new Text(theme.fg("muted", text), 1, 0));
-	}
-
-	/** The card of a call; `fresh` starts a new one for a call ID an earlier turn used. */
-	#tool(name: string, callId: string, args?: unknown, fresh = false): ToolExecutionComponent {
-		const existing = fresh ? undefined : this.#tools.get(callId);
-		if (existing !== undefined) {
-			if (args !== undefined) existing.updateArgs(args);
-			return existing;
-		}
-		const component = new ToolExecutionComponent(
-			name,
-			callId,
-			args ?? {},
-			{},
-			DurableTui.#renderers[name] ?? mcpRenderers(name),
-			this.#ui,
-			this.#cwd,
-		);
-		component.setExpanded(this.#expanded);
-		this.#chat.addChild(component);
-		this.#cards.push(component);
-		this.#tools.set(callId, component);
-		return component;
-	}
-}
-
-/** pi's renderers of MCP tool calls, labelled `server/tool`, also for calls of servers not connected (yet). */
-function mcpRenderers(name: string): ToolRenderers | undefined {
-	const match = /^mcp__(.+?)__(.+)$/u.exec(name);
-	return match === null ? undefined : createMcpToolRenderers(`${match[1]}/${match[2]}`);
 }
 
 function describeTask(node: TaskGraphNode): string {
@@ -984,22 +732,100 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 		if (text !== undefined) view.editor.setText(text);
 	};
 
-	/** /tree, and /fork as the same tree filtered to user messages, both under an overview of the branches. */
+	/** Open a conversation in a Rex split or tab (`pi-durable follow`), with a draft for its editor. */
+	const openBeside = async (
+		placement: RexPlacement,
+		target: { readonly id: ConversationId; readonly label: string; readonly text?: string },
+	): Promise<void> => {
+		const session = source.current().session;
+		let draft: string | undefined;
+		if (target.text !== undefined) {
+			// A file, not an argument: the message may be long and Rex passes the command through the login shell.
+			const dir = join(session.directory, "drafts");
+			await mkdir(dir, { recursive: true });
+			// A follower deletes its draft once read; one that never started leaves it, so old ones go here.
+			for (const name of await readdir(dir).catch(() => [] as string[])) {
+				const path = join(dir, name);
+				const info = await stat(path).catch(() => undefined);
+				if (info !== undefined && Date.now() - info.mtimeMs > 3_600_000) await rm(path, { force: true });
+			}
+			draft = join(dir, `${randomUUID()}.txt`);
+			await writeFile(draft, target.text);
+		}
+		const failure = await openFollower(placement, {
+			cwd: session.cwd,
+			directory: session.directory,
+			conversation: target.id,
+			label: target.label,
+			...(draft === undefined ? {} : { draft }),
+		});
+		if (failure !== undefined) return controller.notify("error", failure);
+		controller.notify("info", `Opened ${target.label} in a Rex ${placement}; it keeps running here when you close it.`);
+	};
+
+	/** The peek: a conversation's transcript, live, above the session; Esc returns to what was under it. */
+	let peeking = false;
+	const showPeek = async (target: { readonly id: ConversationId; readonly label: string }): Promise<void> => {
+		// A second Shift+P before the first overlay is up would stack another.
+		if (peeking) return;
+		peeking = true;
+		let stop: (() => void) | undefined;
+		let closed = false;
+		const close = (): void => {
+			if (closed) return;
+			closed = true;
+			peeking = false;
+			stop?.();
+			peek.dispose();
+			handle.hide();
+		};
+		const peek: PeekComponent = new PeekComponent(view.ui, source.current().session.cwd, `Peek: ${target.label}`, rows, {
+			close,
+			switchTo: () => {
+				close();
+				view.restoreEditor();
+				void controller.switchConversation(target.id);
+			},
+			...(inRex()
+				? {
+						open: (placement: RexPlacement) => {
+							close();
+							view.restoreEditor();
+							void openBeside(placement, target);
+						},
+					}
+				: {}),
+		});
+		const handle = view.ui.showOverlay(peek, { width: "90%", maxHeight: "85%", anchor: "center" });
+		stop = await controller.peek(target.id, (conversation) => {
+			if (!closed) peek.apply(conversation);
+		});
+		if (stop === undefined) close();
+		else if (closed) stop();
+	};
+
+	/**
+	 * /tree, and /fork as the same tree without tool results, both under an overview of the branches. Besides Enter,
+	 * Shift+P peeks at the branch a node is on, and Shift+S / Shift+W continue from the node in a Rex split or tab.
+	 */
 	const showTree = async (mode: "tree" | "fork"): Promise<void> => {
 		const session = await controller.tree();
 		if (session.tree.length === 0) {
 			return controller.notify("info", mode === "fork" ? "No messages to fork from" : "No entries in session");
 		}
+		const keys = `Shift+P peeks at its branch${inRex() ? "; Shift+S / Shift+W continue there in a Rex split / tab" : ""}.`;
 		const selector = branchTree(session, {
 			...(mode === "fork"
 				? {
 						title: "Fork",
-						hint: "Enter on a message starts a branch just before it and puts the message in the editor to edit and resend.",
-						filter: "user-only" as const,
+						hint: "Enter on a user message branches just before it, its text in the editor to edit and resend; on an answer, just after it.",
+						keys,
+						filter: "no-tools" as const,
 					}
 				: {
 						title: "Session Tree",
 						hint: "Enter continues from a node: a branch's end switches to it, anything else forks there.",
+						keys,
 					}),
 			rows: rows(),
 			onSelect: (nodeId) => {
@@ -1011,6 +837,22 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 			// pi's label editor in the tree; labels are kept in the session and found by @label: references.
 			onLabelChange: (nodeId, label) => void controller.setLabel(nodeId, label),
 		});
+		const handleInput = selector.handleInput.bind(selector);
+		selector.handleInput = (data: string): void => {
+			const node = selector.getTreeList().getSelectedNode();
+			// While the label editor is open, every key is its own.
+			if (node === undefined || !selector.capturesViewportInput) return handleInput(data);
+			const nodeId = node.entry.id;
+			if (matchesKey(data, "shift+p")) {
+				void controller.nodeOwner(nodeId).then((owner) => (owner === undefined ? undefined : showPeek(owner)));
+				return;
+			}
+			const placement = matchesKey(data, "shift+s") ? "split" : matchesKey(data, "shift+w") ? "tab" : undefined;
+			if (placement === undefined) return handleInput(data);
+			if (!inRex()) return controller.notify("info", "Opening a branch in a split or tab needs Rex; Enter continues here.");
+			view.restoreEditor();
+			void controller.branchAt(nodeId).then((target) => (target === undefined ? undefined : openBeside(placement, target)));
+		};
 		view.mount(selector);
 	};
 
@@ -1314,7 +1156,7 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 				THINKING_LEVELS.filter((level) => level.startsWith(prefix)).map((level) => ({ value: level, label: level })),
 		},
 		{ name: "tree", description: "Navigate the session tree (switch branches)" },
-		{ name: "fork", description: "Branch from a previous user message (the tree, user messages only)" },
+		{ name: "fork", description: "Branch from a previous message or answer (the tree without tool results)" },
 		{ name: "clone", description: "Branch the current conversation at its current position" },
 		{ name: "agents", description: "Switch to the main conversation, a branch, or a subagent's" },
 		{ name: "stop", description: "Stop a working subagent or a watcher" },

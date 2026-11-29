@@ -1,6 +1,6 @@
 ---
 name: rex-workflows
-description: When and how to use Rex proactively while coding - background tabs for servers and long jobs, showing diffs and output to the user, reading the user's other panes and their full scrollback, checking other agents' status, running on remote Rex hosts. Read alongside the rex skill whenever you run inside Rex (REX_SESSION set); it overrides that skill's session naming.
+description: When and how to use Rex proactively while coding - background tabs for servers and long jobs, showing diffs and output to the user, reading the user's other panes and their full scrollback, checking other agents' status, running on remote Rex hosts. Read alongside the rex skill whenever you run inside Rex (REX_BLOCK set); it overrides that skill's session naming.
 ---
 
 # Rex workflows
@@ -16,13 +16,13 @@ Run `rex __internal skill` once per task if you have not read the guide yet; che
   This overrides the guide's "Name the session" section. Find your tab with
   `rex whoami --json | jq -r .window_id` (or `.block.window_id` from
   `rex block inspect "$REX_BLOCK" --json`), then
-  `rex window rename -s "$REX_SESSION" "$window" fix-login-redirect`.
+  `rex window rename -s "$REX_BLOCK" "$window" fix-login-redirect`.
   Rename again when the task changes; keep a label that already fits.
 - **Don't steal focus.** Pass `--focus=false` to everything you open unless the user asked to
   see it now. Say which tab or pane you opened ("Opened a Server tab").
 - **Never type into your own pane** (`$REX_BLOCK`), and never into a pane running another
   agent unless the user asks. Check with `program_status` (below) first.
-- **Reuse before creating.** `rex block ls -s "$REX_SESSION" --json` lists labelled panes;
+- **Reuse before creating.** `rex block ls -s "$REX_BLOCK" --json` lists labelled panes;
   restart a process in its existing `Server` or `Tests` pane instead of opening a second one.
 - **Clean up what you opened** at the end of the task (`rex block close`, `rex window close`),
   except panes the user should keep reading. Never close panes you didn't open.
@@ -37,7 +37,7 @@ tab or split instead of backgrounding them in your shell, where they die with it
 can't see them.
 
 ```sh
-rex window new -s "$REX_SESSION" Server -c "$PWD" --keep-open --focus=false --json -- npm run dev
+rex window new -s "$REX_BLOCK" Server -c "$PWD" --keep-open --focus=false --json -- npm run dev
 ```
 
 Confirm readiness by capturing the pane or requesting the served address, not by sleeping.
@@ -47,11 +47,11 @@ Confirm readiness by capturing the pane or requesting the served address, not by
 For a test suite or build the user cares about, run it in a visible pane and wait on it:
 
 ```sh
-block=$(rex run -s "$REX_SESSION" -c "$PWD" --label Tests --keep-open --focus=false --json -- nix flake check | jq -r '.block_ids[0]')
-rex wait -s "$REX_SESSION" "$block" --for 20m --json   # exit status of the job
+block=$(rex run -s "$REX_BLOCK" -c "$PWD" --label Tests --keep-open --focus=false --json -- nix flake check | jq -r '.block_ids[0]')
+rex wait -s "$REX_BLOCK" "$block" --for 20m --json   # exit status of the job
 ```
 
-In a harness with a background `watch` tool, give it `rex wait -s "$REX_SESSION" "$block"` as
+In a harness with a background `watch` tool, give it `rex wait -s "$REX_BLOCK" "$block"` as
 the command, end your turn, and act on the report: the user sees live output in Rex and you get
 woken up without polling. For short, quiet commands, plain bash is still simpler.
 
@@ -61,8 +61,8 @@ Large diffs, logs, reports, or a file you want reviewed go into a tab the user c
 instead of hundreds of lines in your answer:
 
 ```sh
-rex window new -s "$REX_SESSION" Diff -c "$PWD" --keep-open --focus=false -- git --no-pager diff --stat --patch
-rex window new -s "$REX_SESSION" Review -c "$PWD" --focus=false -- nvim -R report.md
+rex window new -s "$REX_BLOCK" Diff -c "$PWD" --keep-open --focus=false -- git --no-pager diff --stat --patch
+rex window new -s "$REX_BLOCK" Review -c "$PWD" --focus=false -- nvim -R report.md
 ```
 
 Then summarise in the answer and point at the tab.
@@ -71,13 +71,13 @@ Then summarise in the answer and point at the tab.
 
 When the user says "the server is erroring", "see the failure", or "what's in the other pane",
 read it instead of asking them to paste it. Find it in `rex block ls` (by label, or the focused
-block in `rex session inspect "$REX_SESSION" --json`), then:
+block in `rex session inspect "$REX_BLOCK" --json`), then:
 
 ```sh
-rex capture -s "$REX_SESSION" -b "$block" --trim --unwrap                         # visible screen only
-rex block call -s "$REX_SESSION" -b "$block" format '{"trim":true,"unwrap":true}' # screen + scrollback, as .content
-rex block call -s "$REX_SESSION" -b "$block" process                              # foreground program, last_exit
-rex block call -s "$REX_SESSION" -b "$block" pwd                                  # its working directory
+rex capture -s "$REX_BLOCK" -b "$block" --trim --unwrap                         # visible screen only
+rex block call -s "$REX_BLOCK" -b "$block" format '{"trim":true,"unwrap":true}' # screen + scrollback, as .content
+rex block call -s "$REX_BLOCK" -b "$block" process                              # foreground program, last_exit
+rex block call -s "$REX_BLOCK" -b "$block" pwd                                  # its working directory
 ```
 
 Use `format` whenever the error may have scrolled off; `capture` misses it.
@@ -87,7 +87,7 @@ Use `format` whenever the error may have scrolled off; `capture` misses it.
 Agent panes report Program Status: `working`, `blocked` (waiting on the user), `done`, `error`.
 
 ```sh
-rex block call -s "$REX_SESSION" -b "$block" program_status   # .records[] with state, app, msg
+rex block call -s "$REX_BLOCK" -b "$block" program_status   # .records[] with state, app, msg
 ```
 
 Use it before touching a shared checkout another agent is editing, or to tell the user which
@@ -110,11 +110,11 @@ Paths and programs must exist on the remote machine. Run `rex hosts check` if it
 - `rex split -b "$block" --split=below --ratio 25 --focus=false -- …` puts logs under an editor;
   `rex zoom`, `rex move`, `rex swap` rearrange panes without restarting them.
 - Floating panes, detached blocks and exact resizing are API-only:
-  `rex api describe session.new_layer --json`, then `rex api call -s "$REX_SESSION" METHOD '{…}'`.
+  `rex api describe session.new_layer --json`, then `rex api call -s "$REX_BLOCK" METHOD '{…}'`.
 - `rex do -e 'LUA'` or `rex do script.lua` runs several steps as one script; a script with
   `rex.on` handlers can react to events (a program exiting, a directory change) until
   `rex.stop`. See https://www.superlogical.com/rex/docs/automate/lua-events.md.
-- `rex events -s "$REX_SESSION" --json` streams changes; always bound it (`timeout`, `head`) or
+- `rex events -s "$REX_BLOCK" --json` streams changes; always bound it (`timeout`, `head`) or
   stop it when done.
 
 ## Don't

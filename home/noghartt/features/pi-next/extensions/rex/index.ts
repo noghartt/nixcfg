@@ -1,5 +1,5 @@
 /**
- * Rex integration for `pi`, active only inside a Rex terminal (REX_SESSION set) in the TUI:
+ * Rex integration for `pi`, active only inside a Rex terminal (REX_BLOCK or REX_SESSION set) in the TUI:
  *
  * - Program Status Protocol (OSC 7501): working (with the running tool), blocked while a dialog waits on the user,
  *   then done with the answer's first line, error, or idle after Esc. Rex shows it on the tab and in its session
@@ -21,7 +21,7 @@ function nameTab(text: string, window: string | undefined): string {
 	const target = window ?? "<window_id from `rex whoami --json`>";
 	const paragraph = [
 		"Name this tab (a Rex window) as part of handling the first request that identifies the work; never rename",
-		`the Rex session, which holds other tabs. Run \`rex window rename -s "$REX_SESSION" ${target} <label>\``,
+		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_BLOCK:-$REX_SESSION}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",
@@ -91,7 +91,8 @@ function outcome(messages: readonly unknown[]): Report {
 }
 
 export default function (pi: ExtensionAPI) {
-	if (!process.env.REX_SESSION) return;
+	// Rex 0.1 sets REX_BLOCK; older builds set REX_SESSION.
+	if (!process.env.REX_BLOCK && !process.env.REX_SESSION) return;
 
 	let sent = "";
 	let running = false;

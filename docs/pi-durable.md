@@ -244,14 +244,37 @@ and completions, emails, and a pool gaining and losing accounts while open; the 
 (Durable forks) and subagents. `/tree` shows main and its branches as Pi's tree, with each
 branch hanging off its fork point. Selecting a node continues from there: it switches to
 the branch that ends at that node, or forks a new one. Selecting a user message forks just
-before it and puts its text in the editor to edit and resend. `/fork` is the same tree
-opened on user messages only (Pi's `[user]` filter, which the filter keys change), and `/clone`
-forks at the current end. Both open under a branch overview (`src/branches.ts`, in place of
+before it and puts its text in the editor to edit and resend; selecting an answer forks just
+after it. `/fork` is the same tree opened without tool results (Pi's `[no-tools]` filter, which
+the filter keys change), so it lists user messages and answers, and `/clone` forks at the current end. Both open under a branch overview (`src/branches.ts`, in place of
 the tree's title): one line per branch with where it forked, how many messages it added and its
 first one, the shown branch marked; past six, the newest are listed and the rest counted. Other
 branches keep running when you switch away. `/agents` switches between branches and
 subagents. Unlike `pi`, `/fork` stays in the same session rather than starting a new file,
 and moving in the tree offers no branch summary.
+
+Besides Enter, the tree (both commands) takes three keys on the selected node, listed under the
+hint. Shift+P peeks: the branch the node shows (the one ending there, else the one that wrote
+it) opens live in an overlay above the session (`src/peek.ts`, on a conversation watch; arrows
+and page keys scroll, it follows the end until scrolled up, Ctrl+O expands, Enter switches to
+it, Esc returns to the tree). Inside Rex, Shift+S and Shift+W continue from the node as Enter
+would (reusing the branch ending there, else forking, a user message's text as the draft) but
+without switching: the branch opens in a split to the right or a new tab, running
+`pi-durable follow --session <dir> --conversation <n>` (`src/follow.ts`; the peek's S and W
+open the peeked conversation as it is). One process holds a session, so the follower does not
+open it: it reads the database read-only, re-reading whenever its files change (200 ms poll),
+and renders with the same transcript component (`src/transcript.ts`) and TUI as the session.
+What it sends goes through the session inbox as `prompt` and `abort` commands, which the
+holding process expands (skills, templates, references) and submits to that branch, so the
+branch runs there and keeps running when the pane closes. A prompt the holding process
+cannot send (a failed sandbox, a bad reference) comes back through `inbox-failures/` and shows
+in the pane. Its footer says so; the model, thinking level and session commands (`/tree`,
+`/model`, ...) stay in the main pane and are refused here (skills and templates pass, `/quit`
+closes), and a closed session is reported (prompts wait in the inbox until it reopens). A draft
+goes through a file in the session's `drafts/`, deleted once read (stale ones after an hour).
+The command is the wrapper that started the session (`PI_DURABLE_BIN`, set by `default.nix`),
+else `pi-durable` on the login shell's PATH. `tests/follow.test.ts` covers the inbox commands and a
+read-only reader seeing a branch's new turn.
 
 **Sessions.** They live in
 `~/.config/pi/agent/experimental/durable-sessions/<cwd-hash>/<session>/`: `session.sqlite`

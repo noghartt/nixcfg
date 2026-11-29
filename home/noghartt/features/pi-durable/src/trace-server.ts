@@ -55,7 +55,7 @@ const HELD_CHECK_MS = 5_000;
 const HEARTBEAT_MS = 15_000;
 
 /** The database files' sizes and times: any commit, by any process, changes one of them. */
-async function fingerprint(directory: string): Promise<string> {
+export async function fingerprint(directory: string): Promise<string> {
 	const parts: string[] = [];
 	for (const file of ["session.sqlite", "session.sqlite-wal", "meta.json"]) {
 		const info = await stat(join(directory, file)).catch(() => undefined);

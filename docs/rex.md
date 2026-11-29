@@ -4,7 +4,7 @@ Rex (Superlogical's terminal multiplexer) replaced Herdr as the terminal workspa
 and updated outside Nix (`rex skill setup` puts its skill into `~/.agents/skills/rex`, which
 Claude Code, Codex, OpenCode and Pi all read, and its SessionStart hook into Claude Code and Codex).
 Pi has no hook support, so both Pi harnesses carry their own integration, active only inside a Rex
-terminal (`REX_SESSION` set) and, for `pi`, only in the TUI (in rpc/json modes stdout is the protocol):
+terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only in the TUI (in rpc/json modes stdout is the protocol):
 
 - **Program status** ([OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)).
   The agent reports what it does, and Rex shows it on unfocused tabs and in its session picker:
@@ -13,6 +13,8 @@ terminal (`REX_SESSION` set) and, for `pi`, only in the TUI (in rpc/json modes s
   `done` and `error` stay until Rex sees the user return. Quitting clears every record.
   pi-durable adds one child record per other conversation at work (`agents/<id>`, titled
   with the subagent's name), so background subagents show while main is idle.
+- **Branches beside the session** (pi-durable). `/tree` opens a branch in a Rex split or tab
+  (`rex split` / `rex window new` running `pi-durable follow`); see `docs/pi-durable.md` Branches.
 - **Session context.** The text Rex's hook gives Claude Code (`rex __internal session-start
   --agent pi`: the Rex session and pane IDs, how to use `rex`, and to name the Rex session after
   the task) becomes a `rex` system prompt section, read once per process from the installed
@@ -34,4 +36,4 @@ Code: `features/pi-durable/src/rex.ts` (status from the TUI's view and approvals
 in `prompt.ts`) and `features/pi-next/extensions/rex/` for `pi` (Pi's agent, tool, `ui_prompt`
 and `agent_settled` events, `before_agent_start` for the section). Change both together.
 
-To watch what Rex receives: `rex events -s "$REX_SESSION" --json | grep program_status`.
+To watch what Rex receives: `rex events -s "$REX_BLOCK" --json | grep program_status`.

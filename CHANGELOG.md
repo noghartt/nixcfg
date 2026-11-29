@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `/tree` and `/fork` take Shift+P to peek at a node's branch live in an
+  overlay above the session, and, inside Rex, Shift+S / Shift+W to continue from the node in a split
+  or a new tab without switching. The pane runs `pi-durable follow`, which shows the branch from the
+  database read-only and sends prompts and Esc back through the session inbox, so the main process keeps
+  running it (`docs/pi-durable.md` Branches).
 - **home/noghartt/pi-durable**: an MCP client, on pi's own MCP modules: servers from pi's `mcp.json`
   (agent dir, trusted project's `.pi/mcp.json`) over stdio or streamable HTTP, header auth
   (`${ENV}`/`!command` values) and OAuth (sign-in through the browser or a pasted redirect URL, tokens in
@@ -109,6 +114,8 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: `/fork` lists answers as well as user messages (the tree without tool
+  results); Enter on an answer forks just after it.
 - **home/noghartt/pi-durable**: the `codex-reviewer` and `research-critic` profiles run on
   GPT-6.2 Astra (`openai-codex/gpt-6.2-astra`) instead of GPT-6 Astra.
 - **home/noghartt/pi-durable**: `/swarm` members run on models other than the coordinator's.
@@ -239,6 +246,9 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable, pi-next, rex-workflows**: the Rex integration (status, session context)
+  works again on Rex 0.1, which sets `REX_BLOCK` but no longer `REX_SESSION`; the tab-naming prompt
+  and the skill pass `-s "$REX_BLOCK"`, whose full ID also selects the session.
 - **home/noghartt/sandbox**: `sbx` works against live exe.dev, where every create failed. A token
   scoped to the tag `sbx` may give VMs only that tag and cannot run `tag`, and comments refuse HTML
   metacharacters, so VMs now carry just `sbx` and everything the extra tags held (name, kind,

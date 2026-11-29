@@ -6,7 +6,8 @@ import type { BranchSummary, SessionTree } from "./runtime.ts";
 /** Most branches listed before the rest collapse into a count; the tree below still holds them all. */
 const MAX_LISTED = 6;
 
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+const plural = (count: number, word: string): string =>
+	`${count} ${word}${count === 1 ? "" : word.endsWith("ch") ? "es" : "s"}`;
 
 /** Which branches are listed: the shown one always, then the newest. */
 function listed(branches: readonly BranchSummary[]): BranchSummary[] {
@@ -20,18 +21,20 @@ function listed(branches: readonly BranchSummary[]): BranchSummary[] {
 class BranchHeader implements Component {
 	readonly #title: string;
 	readonly #hint: string;
+	readonly #keys: string | undefined;
 	readonly #branches: readonly BranchSummary[];
 
-	constructor(title: string, hint: string, branches: readonly BranchSummary[]) {
+	constructor(title: string, hint: string, keys: string | undefined, branches: readonly BranchSummary[]) {
 		this.#title = title;
 		this.#hint = hint;
+		this.#keys = keys;
 		this.#branches = branches;
 	}
 
 	/** Lines it renders, for sizing the tree below it. */
 	get height(): number {
 		const hidden = this.#branches.length > MAX_LISTED ? 1 : 0;
-		return 3 + Math.min(this.#branches.length, MAX_LISTED) + hidden;
+		return 3 + (this.#keys === undefined ? 0 : 1) + Math.min(this.#branches.length, MAX_LISTED) + hidden;
 	}
 
 	invalidate(): void {}
@@ -43,6 +46,7 @@ class BranchHeader implements Component {
 		const lines = [
 			`  ${theme.bold(this.#title)}  ${theme.fg("muted", summary)}`,
 			theme.fg("dim", `  ${this.#hint}`),
+			...(this.#keys === undefined ? [] : [theme.fg("dim", `  ${this.#keys}`)]),
 		];
 		const items = listed(this.#branches);
 		const labelWidth = Math.max(...items.map((branch) => branch.label.length));
@@ -67,7 +71,9 @@ class BranchHeader implements Component {
 export interface BranchTreeOptions {
 	readonly title: string;
 	readonly hint: string;
-	readonly filter?: "default" | "user-only";
+	/** A second hint line, for keys besides pi's own. */
+	readonly keys?: string;
+	readonly filter?: "default" | "no-tools" | "user-only";
 	readonly rows: number;
 	readonly onSelect: (nodeId: string) => void;
 	readonly onCancel: () => void;
@@ -75,11 +81,11 @@ export interface BranchTreeOptions {
 }
 
 /**
- * pi's tree selector under a branch overview: /tree and /fork share it, /fork starting on user messages only.
+ * pi's tree selector under a branch overview: /tree and /fork share it, /fork starting without tool results.
  * The overview replaces the selector's "Session Tree" title, the child it adds third.
  */
 export function branchTree(session: SessionTree, options: BranchTreeOptions): TreeSelectorComponent {
-	const header = new BranchHeader(options.title, options.hint, session.branches);
+	const header = new BranchHeader(options.title, options.hint, options.keys, session.branches);
 	const selector = new TreeSelectorComponent(
 		session.tree,
 		session.leafId,

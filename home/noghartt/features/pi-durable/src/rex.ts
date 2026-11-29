@@ -6,12 +6,13 @@ import { lastAnswer, type DurableView } from "./runtime.ts";
 import { Identity } from "./state.ts";
 
 /**
- * Rex integration: pi-durable inside a Rex terminal (REX_SESSION set) reports what it is doing with the Program Status
+ * Rex integration: pi-durable inside a Rex terminal (REX_BLOCK or REX_SESSION set) reports what it is doing with the Program Status
  * Protocol (OSC 7501), and its prompt carries Rex's own session-start context. Outside Rex both stay off.
  * https://www.superlogical.com/rex/docs/build/program-status
  */
 export function inRex(): boolean {
-	return Boolean(process.env.REX_SESSION);
+	// Rex 0.1 sets REX_BLOCK (the pane, whose full ID also selects its session for `-s`); older builds set REX_SESSION.
+	return Boolean(process.env.REX_BLOCK || process.env.REX_SESSION);
 }
 
 const APP = "pi-durable";
@@ -144,7 +145,7 @@ export function nameTab(text: string, window: string | undefined): string {
 	const target = window ?? "<window_id from `rex whoami --json`>";
 	const paragraph = [
 		"Name this tab (a Rex window) as part of handling the first request that identifies the work; never rename",
-		`the Rex session, which holds other tabs. Run \`rex window rename -s "$REX_SESSION" ${target} <label>\``,
+		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_BLOCK:-$REX_SESSION}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",
@@ -191,4 +192,40 @@ export function createRexContext(): ((input: PromptInput, context: Context) => P
 		if (identity?.parent !== undefined) return undefined;
 		return (text ??= readRexContext());
 	};
+}
+
+/** Where /tree opens a conversation beside this pane: a split to its right, or a new tab. */
+export type RexPlacement = "split" | "tab";
+
+/**
+ * Open `pi-durable follow` on one conversation of this session in a Rex split or tab; it shows the conversation live
+ * and sends its prompts back to this process. Resolves with an error message, or undefined once Rex made the pane.
+ */
+export async function openFollower(
+	placement: RexPlacement,
+	options: { cwd: string; directory: string; conversation: number; label: string; draft?: string },
+): Promise<string | undefined> {
+	if (!inRex()) return "Not inside Rex: open the branch here with Enter, or peek at it.";
+	// By name on the login shell's PATH, as the user would start it; the outer wrapper sets the agent dir.
+	const command = [
+		process.env.PI_DURABLE_BIN || "pi-durable",
+		"follow",
+		"--session",
+		options.directory,
+		"--conversation",
+		String(options.conversation),
+		...(options.draft === undefined ? [] : ["--draft", options.draft]),
+	];
+	const block = process.env.REX_BLOCK;
+	const args =
+		placement === "split"
+			? ["split", ...(block ? ["-b", block] : []), "--split=right", "-c", options.cwd, "--label", options.label]
+			: ["window", "new", ...(block ? ["-s", block] : []), options.label, "-c", options.cwd];
+	try {
+		await promisify(execFile)("rex", [...args, "--autostart=false", "--", ...command], { timeout: 10_000 });
+		return undefined;
+	} catch (error) {
+		const stderr = (error as { stderr?: string }).stderr?.trim();
+		return `Rex could not open the ${placement === "split" ? "split" : "tab"}: ${stderr || (error instanceof Error ? error.message : String(error))}`;
+	}
 }

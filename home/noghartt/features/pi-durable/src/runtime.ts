@@ -205,6 +205,15 @@ export interface DurableController {
 	 * end. A user message is left out and returned, for the editor, so it can be edited and sent again.
 	 */
 	navigate(nodeId: string): Promise<string | undefined>;
+	/**
+	 * Continue from a tree node as `navigate` does, without showing it: for opening it in another pane
+	 * (`pi-durable follow`). The branch's ID comes back, with a user message's text when it was left out.
+	 */
+	branchAt(nodeId: string): Promise<{ readonly id: ConversationId; readonly label: string; readonly text?: string } | undefined>;
+	/** The conversation a tree node shows: the branch ending at it, else the one that wrote it. */
+	nodeOwner(nodeId: string): Promise<{ readonly id: ConversationId; readonly label: string } | undefined>;
+	/** Follow a conversation's view live (the /tree peek) without showing it; the returned stop ends it. */
+	peek(id: ConversationId, on: (view: ConversationView) => void): Promise<(() => void) | undefined>;
 	/** A fork of the shown branch at its end, switched to. */
 	clone(): Promise<void>;
 	/** Label a tree node (an entry ID), or clear its label. */
@@ -781,29 +790,80 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						: { from: { label: branchLabel(record.parent.conversationId), after: inherited } }),
 				});
 			}
-			const end = ends.get(current.id);
-			const leafId = end === undefined ? null : (nearest.get(end) ?? null);
-			return { tree: roots, leafId, entries, ends, branches: summaries };
+			const leafOf = (id: ConversationId): string | null => {
+				const end = ends.get(id);
+				return end === undefined ? null : (nearest.get(end) ?? null);
+			};
+			return { tree: roots, leafId: leafOf(current.id), leafOf, entries, ends, branches: summaries, branchLabel };
+		};
+
+		/**
+		 * Where continuing from a tree node leads, like pi's /tree: the branch already ending there, else a fork made there
+		 * (an empty conversation before the first message). A user message is re-asked from just before it, its text returned.
+		 */
+		const continueAt = async (nodeId: string): Promise<{ next: Conversation; text?: string }> => {
+			const { entries, ends } = await buildTree();
+			const entry = entries.get(nodeId);
+			if (entry === undefined) throw new Error(`No such entry: ${nodeId}`);
+			const owner = (await opened.conversation(entry.conversationId, context))!;
+			const text = isInput(entry) ? inputText(entry) : undefined;
+			const target = text === undefined ? entry : await entryBefore(owner, entry.id);
+			const withText = <T extends object>(value: T) => (text === undefined ? value : { ...value, text });
+			if (target === undefined) {
+				// Before the first message: an empty conversation with the shown one's agent.
+				const agent = agentOf(state.conversation);
+				const fresh = await opened.createConversation(
+					{
+						ownership: { kind: "ownerless" },
+						agent: {
+							cwd: location.cwd,
+							...(agent.model === undefined ? {} : { model: agent.model }),
+							...(agent.thinkingLevel === undefined ? {} : { thinkingLevel: agent.thinkingLevel }),
+						},
+					},
+					context,
+				);
+				requestScan();
+				return withText({ next: fresh });
+			}
+			// A branch already ending there is reused; the shown one first.
+			const ending = [current.id, ...ends.keys()].find((id) => ends.get(id) === target.id);
+			if (ending !== undefined) return withText({ next: (await opened.conversation(ending, context))! });
+			const next = await owner.fork(target.id, { ownership: { kind: "ownerless" } }, context);
+			requestScan();
+			return withText({ next });
+		};
+
+		/** The user's prompt to `to`: the shown conversation, or a branch a `pi-durable follow` pane talks to. */
+		const prompt = async (
+			to: Conversation,
+			text: string,
+			whenBusy: "steer" | "followUp",
+			requestId?: string,
+		): Promise<void> => {
+			// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
+			const target = await sandboxTarget(opened, to.id, context);
+			if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
+			// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
+			await servers.beforePrompt();
+			const expanded = REFERENCE_HINT.test(text)
+				? await expandReferences(resources.expandInput(text), host)
+				: resources.expandInput(text);
+			watchAnswer(
+				await to.submit(
+					{ type: "input", content: expanded, whenBusy, ...(requestId === undefined ? {} : { requestId }) },
+					context,
+				),
+			);
+			const known = await readMeta(location.directory);
+			await writeMeta(location.directory, {
+				messageCount: (known.messageCount ?? 0) + 1,
+				...(known.firstMessage === undefined ? { firstMessage: oneLine(text).slice(0, 200) } : {}),
+			});
 		};
 
 		const controller: DurableController = {
-			submit: (text, whenBusy) =>
-				command(async () => {
-					// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
-					const target = await sandboxTarget(opened, current.id, context);
-					if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
-					// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
-					await servers.beforePrompt();
-					const expanded = REFERENCE_HINT.test(text)
-						? await expandReferences(resources.expandInput(text), host)
-						: resources.expandInput(text);
-					watchAnswer(await current.submit({ type: "input", content: expanded, whenBusy }, context));
-					const known = await readMeta(location.directory);
-					await writeMeta(location.directory, {
-						messageCount: (known.messageCount ?? 0) + 1,
-						...(known.firstMessage === undefined ? { firstMessage: oneLine(text).slice(0, 200) } : {}),
-					});
-				}).then(() => {}),
+			submit: (text, whenBusy) => command(() => prompt(current, text, whenBusy)).then(() => {}),
 			compact: (instructions) =>
 				command(async () => {
 					const id = await current.compact(instructions, context);
@@ -870,36 +930,33 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			},
 			navigate: (nodeId) =>
 				command(async () => {
-					const { entries, ends } = await buildTree();
+					const { next, text } = await continueAt(nodeId);
+					await show(next);
+					return text;
+				}),
+			branchAt: (nodeId) =>
+				command(async () => {
+					const { next, text } = await continueAt(nodeId);
+					const label = next.id === ROOT_CONVERSATION_ID ? "main" : `branch ${next.id}`;
+					return text === undefined ? { id: next.id, label } : { id: next.id, label, text };
+				}),
+			nodeOwner: (nodeId) =>
+				command(async () => {
+					const { entries, ends, leafOf, branchLabel } = await buildTree();
 					const entry = entries.get(nodeId);
 					if (entry === undefined) throw new Error(`No such entry: ${nodeId}`);
-					const owner = (await opened.conversation(entry.conversationId, context))!;
-					const text = isInput(entry) ? inputText(entry) : undefined;
-					// A user message is re-asked from just before it.
-					const target = text === undefined ? entry : await entryBefore(owner, entry.id);
-					if (target === undefined) {
-						// Before the first message: an empty conversation with the shown one's agent.
-						const agent = agentOf(state.conversation);
-						const fresh = await opened.createConversation(
-							{
-								ownership: { kind: "ownerless" },
-								agent: {
-									cwd: location.cwd,
-									...(agent.model === undefined ? {} : { model: agent.model }),
-									...(agent.thinkingLevel === undefined ? {} : { thinkingLevel: agent.thinkingLevel }),
-								},
-							},
-							context,
-						);
-						await show(fresh);
-						requestScan();
-						return text;
-					}
-					// A branch already ending there is reused; the shown one first.
-					const ending = [current.id, ...ends.keys()].find((id) => ends.get(id) === target.id);
-					if (ending !== undefined) await show((await opened.conversation(ending, context))!);
-					else await fork(owner, target.id);
-					return text;
+					// The shown branch first, as navigating does, then any branch whose end is this node.
+					const id = [current.id, ...ends.keys()].find((candidate) => leafOf(candidate) === nodeId) ?? entry.conversationId;
+					return { id, label: branchLabel(id) };
+				}),
+			peek: (id, on) =>
+				command(async () => {
+					const handle = await opened.conversation(id, context);
+					if (handle === undefined) throw new Error(`Conversation ${id} does not exist`);
+					const watch = await handle.watch(context, WHOLE_TRANSCRIPT);
+					on(watch.value);
+					follow<ConversationView>(watch, on);
+					return () => void watch.stop().catch(fail);
 				}),
 			clone: () =>
 				command(async () => {
@@ -1127,7 +1184,18 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		harness.resume();
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.
-		const stopInbox = startInbox(location.directory, opened, report);
+		// Prompts and Esc from `pi-durable follow` panes (a /tree branch opened beside this one in Rex) go to their branch.
+		const stopInbox = startInbox(location.directory, opened, report, {
+			prompt: async (id, text, whenBusy, requestId) => {
+				const target = await opened.conversation(id, context);
+				if (target === undefined) throw new Error(`Conversation ${id} does not exist`);
+				await prompt(target, text, whenBusy, requestId);
+			},
+			// Not awaited: an abort waits for the run to stop, and later inbox files should not wait behind it.
+			abort: async (id) => {
+				void (async () => (await opened.conversation(id, context))?.abort(context))().catch(fail);
+			},
+		});
 		requestActivity();
 
 		return {
