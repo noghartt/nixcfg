@@ -28,7 +28,12 @@ export class Approvals {
 	}
 
 	request(request: ApprovalRequest, context: Context): Promise<boolean> {
-		if (this.#approver === undefined || context.abortSignal?.aborted) return Promise.resolve(false);
-		return this.#approver(request, context.abortSignal);
+		return this.ask(request, context.abortSignal);
+	}
+
+	/** As `request`, for callers outside a Durable task (the /btw tools) that hold only a signal. */
+	ask(request: ApprovalRequest, signal: AbortSignal | undefined): Promise<boolean> {
+		if (this.#approver === undefined || signal?.aborted) return Promise.resolve(false);
+		return this.#approver(request, signal);
 	}
 }

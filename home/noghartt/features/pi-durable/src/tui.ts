@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import type { ModelThinkingLevel, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
@@ -747,6 +748,10 @@ export async function runDurableTui(
 		if (text !== undefined) view.editor.setText(text);
 	};
 
+	/** A pane that could not be opened because its handoff file could not be written (or anything else threw). */
+	const failedOpen = (error: unknown): void =>
+		controller.notify("error", `Could not open the pane: ${error instanceof Error ? error.message : String(error)}`);
+
 	/** Open a conversation in a Rex split or tab (`pi-durable follow`), with a draft for its editor. */
 	const openBeside = async (
 		placement: RexPlacement,
@@ -761,7 +766,10 @@ export async function runDurableTui(
 			label: target.label,
 			...(draft === undefined ? {} : { draft }),
 		});
-		if (failure !== undefined) return controller.notify("error", failure);
+		if (failure !== undefined) {
+			if (draft !== undefined) await rm(draft, { force: true });
+			return controller.notify("error", failure);
+		}
 		controller.notify("info", `Opened ${target.label} in a Rex ${placement}; it keeps running here when you close it.`);
 	};
 
@@ -793,7 +801,7 @@ export async function runDurableTui(
 						open: (placement: RexPlacement) => {
 							close();
 							view.restoreEditor();
-							void openBeside(placement, target);
+							void openBeside(placement, target).catch(failedOpen);
 						},
 					}
 				: {}),
@@ -853,7 +861,10 @@ export async function runDurableTui(
 			if (placement === undefined) return handleInput(data);
 			if (!inRex()) return controller.notify("info", "Opening a branch in a split or tab needs Rex; Enter continues here.");
 			view.restoreEditor();
-			void controller.branchAt(nodeId).then((target) => (target === undefined ? undefined : openBeside(placement, target)));
+			void controller
+				.branchAt(nodeId)
+				.then((target) => (target === undefined ? undefined : openBeside(placement, target)))
+				.catch(failedOpen);
 		};
 		view.mount(selector);
 	};
@@ -954,7 +965,7 @@ export async function runDurableTui(
 				if (!inRex()) return controller.notify("info", "Forking a /btw into a new session needs Rex.");
 				if (answer === undefined) return controller.notify("info", "Wait for the answer, then fork it.");
 				view.restoreEditor();
-				void forkBtw(placement, question, answer);
+				void forkBtw(placement, question, answer).catch(failedOpen);
 			},
 		});
 		view.mount(panel);
@@ -970,7 +981,10 @@ export async function runDurableTui(
 		const session = source.current().session;
 		const draft = await writeHandoff(session.directory, btwForkDraft(session.id, question, answer));
 		const failure = await openInRex(placement, { cwd: session.cwd, label: "btw", command: [piDurableBinary(), "--draft", draft] });
-		if (failure !== undefined) return controller.notify("error", failure);
+		if (failure !== undefined) {
+			await rm(draft, { force: true });
+			return controller.notify("error", failure);
+		}
 		controller.notify("info", `Opened a new session in a Rex ${placement} with the btw in its editor.`);
 	};
 
@@ -1437,13 +1451,19 @@ export async function runDurableTui(
 	themes.applyFromSettings();
 	view.apply(source.current());
 	// `--draft` and `--prompt-file`: a /btw fork's draft for the editor, or spawn_session's first prompt sent at once.
-	if (startup.draft !== undefined) {
-		const text = await takeHandoff(startup.draft);
-		if (text !== undefined) view.editor.setText(text);
-	}
-	if (startup.prompt !== undefined) {
-		const text = (await takeHandoff(startup.prompt))?.trim();
-		if (text) dispatch(text);
+	// The prompt goes in as a prompt (skills, templates and references expand), never as a slash command of this TUI:
+	// its text came from a model, and /trust or /goal must not run from it. A bad path is a notice, not a crash.
+	try {
+		if (startup.draft !== undefined) {
+			const text = await takeHandoff(startup.draft);
+			if (text !== undefined) view.editor.setText(text);
+		}
+		if (startup.prompt !== undefined) {
+			const text = (await takeHandoff(startup.prompt))?.trim();
+			if (text) void controller.submit(text, "steer");
+		}
+	} catch (error) {
+		controller.notify("error", error instanceof Error ? error.message : String(error));
 	}
 	await exited;
 	unhandle();

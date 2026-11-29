@@ -13,9 +13,9 @@ export type MainArgs =
 			readonly target: SessionTarget;
 			/** `--sandbox[=kind[:name]]`, for the first session opened. */
 			readonly sandbox?: string;
-			/** `--draft <file>`: the file's text goes in the first session's editor, not sent; the file is deleted. */
+			/** `--draft <file>`: the file's text goes in the first session's editor, not sent; deleted when it is our handoff. */
 			readonly draft?: string;
-			/** `--prompt-file <file>`: the file's text is submitted to the first session at once; the file is deleted. */
+			/** `--prompt-file <file>`: the file's text is submitted to the first session at once; deleted when it is our handoff. */
 			readonly prompt?: string;
 	  };
 

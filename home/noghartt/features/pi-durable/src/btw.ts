@@ -80,9 +80,24 @@ export async function runBtw(
 		});
 
 	for (let round = 0; round < BTW_ROUNDS; round++) {
+		// The last request offers no tools, so every call made gets its result seen and answered. Its tool calls and
+		// results go in serialized, since some providers refuse them without tool definitions.
+		const last = round === BTW_ROUNDS - 1 && tools.length > 0;
+		const request: Message[] =
+			last && conversation.length > 1
+				? [
+						{
+							role: "user",
+							content: `${conversation[0]!.content as string}\n\n<side_work>\n${serializeConversation(conversation.slice(1))}\n</side_work>\n\nThat was all the tool use this side question gets: answer now, from the session and the side work above, without calling tools.`,
+							timestamp: Date.now(),
+						},
+					]
+				: conversation;
 		const stream = models.streamSimple(
 			model,
-			{ systemPrompt, messages: conversation, ...(tools.length === 0 ? {} : { tools: tools.map((tool) => tool.definition) }) },
+			last
+				? { systemPrompt: `${BASE_PROMPT}\n\n${NO_TOOLS}\n\nAnswer briefly and directly, in Markdown.`, messages: request }
+				: { systemPrompt, messages: request, ...(tools.length === 0 ? {} : { tools: tools.map((tool) => tool.definition) }) },
 			{ signal, ...(reasoning === undefined || reasoning === "off" ? {} : { reasoning }) },
 		);
 		texts.push("");
@@ -101,6 +116,8 @@ export async function runBtw(
 		}
 		const calls = final.content.filter((block): block is ToolCall => block.type === "toolCall");
 		if (calls.length === 0) return report(true);
+		// Offered no tools, it called some anyway: nothing runs, and its text (if any) is the answer.
+		if (last) return report(true, text ? undefined : `Stopped after ${BTW_ROUNDS} requests.`);
 		conversation.push(final);
 		for (const call of calls) {
 			if (signal.aborted) return report(true, "Stopped.");

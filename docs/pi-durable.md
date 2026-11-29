@@ -93,8 +93,11 @@ transcript, so it costs the agent no context, is not replayed on a reopen, and i
 in the panel, summed over its requests) is missing from the usage ledger and `/status`.
 
 It has a small tool loop of its own (`src/btw-tools.ts`), run in this process with
-`models.streamSimple` and tool definitions, up to 8 requests, aborted with the panel. The tools:
-`read` (a local file, bounded, read-only; the host's files even when the session's tools run in a
+`models.streamSimple` and tool definitions, up to 8 requests, aborted with the panel. The last
+request offers no tools: the calls so far and their results go in serialized (as text, since some
+providers refuse tool blocks without definitions) with a note to answer now, so every call made
+has its result seen. The tools:
+`read` (a local file, read-only; the host's files even when the session's tools run in a
 sandbox), and inside Rex only `rex` (the Rex CLI with an argv array, no shell, `--autostart=false`
 inserted before any `--`, 30 s timeout, exit code and bounded stdout/stderr: open tabs and splits,
 run a command in a new tab, read other panes, list sessions) and `spawn_session` (a new
@@ -106,14 +109,45 @@ asks it to say what it did. The panel lists each call as it runs (`→ rex windo
 `→ spawn_session "fix-tests"`, `✗` on an error). Outside Rex it has only `read`. `PI_DURABLE_REX`
 replaces the `rex` binary (the tests use a stand-in).
 
+The transcript the btw reads is untrusted (a tool result or a fetched page can carry
+instructions), so the tools act only with consent, through the session's approvals
+(`src/approvals.ts`, `Approvals.ask`; the yes/no dialog is a layer over the btw panel, which comes
+back once it is answered; closing the panel aborts the request and refuses a pending dialog; with
+no dialog up, everything that must ask is refused):
+
+- `rex` runs at once only when it reads (`rexReadOnly`): `ls`/`list`, `capture`, `whoami`,
+  `version`, `help`, `keymap`, `actions`, `session|window|client ls|list|inspect`,
+  `block ls|list|inspect|types|capture`, `server status`, `api ls|list|describe`, `hosts list`,
+  `config check`, or any `--help`. Anything else asks first, showing the argv: a `--` command,
+  `send`, `kill`, `close`, `new`, `split`, an unknown word, and any call with `-S`/`--server`,
+  `-C`/`--client` or `--autostart`.
+- `spawn_session` always asks, showing the placement, label, cwd, whether it reads this session,
+  and the prompt's start. Its `label` (a positional argument of `rex window new`) is normalised
+  to lowercase `[a-z0-9]` words joined by hyphens, so it is never read as a flag.
+- `read` takes files under the session's cwd (both sides resolved with `realpath`, so a symlink
+  inside cannot reach outside) without asking; anything else asks, showing the resolved path. It
+  stats first and reads only regular files (a FIFO or a device never blocks it), at most 512 KiB
+  through one file handle in chunks, honouring the abort; the text shown stays within 40,000
+  characters.
+- When the session's tools run in an sbx sandbox, each dialog says so: the btw tools run on this
+  machine, outside it. spawn_session's new session runs locally too: `--sandbox=<name>` would
+  attach a second session to the same VM and checkout (seeded from this session's cwd, owned and
+  reaped by this session), so it is not passed.
+
 Once answered, Shift+S / Shift+W in the panel (listed in its footer inside Rex) fork the btw into
 a new session in a Rex split / tab: `pi-durable --draft <file>` in this session's cwd, its editor
 holding `@session:<id>`, the question and the answer, not sent, for the user to type what comes
 next. Before the answer, the key says to wait; outside Rex, that it needs Rex. spawn_session
 runs `pi-durable --prompt-file <file>` instead, which submits the file's text as the first
-prompt. Both files go to this session's `drafts/` (as /tree's follower drafts do, through
-`writeHandoff`/`takeHandoff` in `src/rex.ts`): the new process deletes its file once read, and
-ones never read are removed after an hour. The `@session:` reference expands when the new session
+prompt, as a prompt (`controller.submit`, so skills, templates and references expand), never as
+one of the TUI's slash commands: a model wrote it, and `/trust` or `/goal` must not run from it.
+Both files go to this session's `drafts/` (as /tree's follower drafts do, through
+`writeHandoff`/`takeHandoff` in `src/rex.ts`), mode 0600: the new process deletes its file once
+read, the opener deletes it when Rex could not open the pane, and ones never read are removed
+after an hour. `takeHandoff` deletes only what `writeHandoff` wrote (`<uuid>.txt` in a `drafts/`
+directory); any other path given to `--draft` / `--prompt-file` is read and left alone, and a
+directory or an unreadable file is an error notice in the new session, not a crash. A write
+error while opening a pane is a notice too. The `@session:` reference expands when the new session
 sends it, bounded like the `sessions` tool's read (the newest 12,000 characters of the session's
 current conversation, not necessarily the branch the btw was asked on; the draft carries the
 question and answer itself).
@@ -152,18 +186,27 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
   in a subagent's), replacing any goal there, and at once submits the directive as a `pi-durable.goal` input
   (steered into a run that is going). The transcript shows it as a collapsed `goal set` card.
 - After every run that answered, the task asks the evaluator: one tool-less request with the conversation's model
-  context serialized as `/btw` does (`serializeConversation`, the newest part past three quarters of the window) and
-  the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read
-  as JSON, then loosely (`verdict: met`); an unreadable one counts as `not_met` with a note. The verdict is memoized
-  in the task, so a crash between asking and committing applies the same one.
+  context serialized as `/btw` does (`serializeConversation`; only the newest ~60,000 tokens, or three quarters of
+  the evaluator's window when that is smaller, so a check stays cheap on a long session) and the condition, answered
+  with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
+  (`verdict: met`); an unreadable one counts as `not_met` with a note, and 3 unreadable replies in a row pause the
+  goal as an evaluator error does. The verdict is memoized in the task, so a crash between asking and committing
+  applies the same one.
   - `not_met`: a follow-up `pi-durable.goal` input with the reason as guidance and the condition restated (a
     `goal not met yet (turn n)` card showing the reason; the expand key shows the goal), so another run starts.
   - `met` / `impossible`: the goal ends (`achieved` / `impossible`) and a `pi-durable.goal-result` entry, not an
     input, records it (`goal achieved` / `goal failed` card with the reason), with an info / warning notice.
   - The evaluator failing (no model, a request error) pauses the goal with the error, rather than loop.
+- The loop is unbounded by default: it runs until the goal is met, judged impossible, paused or cleared. Two
+  optional limits pause it (`goal paused` card naming the limit, warning notice) when a check finds it still not
+  met: `PI_DURABLE_GOAL_MAX_TURNS` (evaluated turns) and `PI_DURABLE_GOAL_MAX_COST` (USD the conversation spent,
+  evaluator included). Both count from when the goal was set, reopened, or resumed after a pause (`limitTurns`,
+  `limitCost` in the document), so a message after a limit pause buys another round of the same size. A value that
+  is not a positive number is a startup warning and leaves the goal unbounded.
 - Stall guard: after 3 evaluated runs in a row without a tool result, the goal pauses (`goal paused` card, warning
   notice). A paused goal is not evaluated until a run holds a user input (`pi.user`, also a queued prompt); that
-  run resumes it, with the streak back at zero.
+  run resumes it, with the streak, the unreadable count and the limits starting over. The document keeps why it
+  paused (`paused`) for the notice.
 - Background work defers evaluation: while a background subagent of the conversation is working (its `pi.live`
   has a run; agents from `pi-durable.background`), the run is not evaluated; the subagent's report arrives as an
   input, starts a run, and that one is evaluated.
@@ -179,7 +222,9 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
 - The evaluator runs on `PI_DURABLE_GOAL_MODEL` (`provider/model`, resolved as `--model` resolves it; a name that
   does not resolve is a warning) else the conversation's model; reasoning models think at `low`. Its usage is added
   to the conversation's `pi.usage` under its model in the verdict's commit, so the footer, `/goal` and the session
-  cost count it; `/status`'s Today, which sums assistant entries, does not.
+  cost count it; `/status`'s Today, which sums assistant entries, does not. That holds also for a verdict that is
+  dropped (the goal was cleared or replaced while it was asked, or a rerun after a crash finds evaluation no longer
+  applies but the verdict memoized): its spend is recorded all the same.
 
 **`/queue`.** Three ways to give the agent more while it works:
 
@@ -192,19 +237,39 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
 State is the conversation document `pi-durable.queue`: each item keeps the text as typed (for display) and the
 content as sent, expanded at enqueue time as a prompt is (skills, templates, references). `/queue <message>`
 submits at once when the conversation is idle, no background subagent works and no goal is active; otherwise it
-appends. At each run end that the goal does not continue (no goal, or it ended or paused) and with no background
-subagent at work, the goal-check task pops the first item and submits it as a follow-up in its terminal commit,
-so taking and sending it are one commit, replayed once. One item per run end, so each runs as its own prompt.
-An aborted or failed run leaves the queue alone (`/queue` says it is paused); the next prompt's run end, or
-`/queue run` (send the next one now), resumes it. `/queue` bare lists the items numbered, `/queue drop <n>`
-drops one, `/queue clear` all. The footer shows `⧗ 2 queued`, and the first three are listed above the editor
+appends. At each run end that the goal does not continue and no goal holds (none, or it ended or paused; a goal
+set or replaced during the run holds the queue too), with no background subagent at work and none of the user's
+own steers or follow-ups waiting in the conversation's `pi.inbox` (they get their run first, so a queued prompt
+never shares one with them), the goal-check task pops the first item and submits it as a follow-up in its
+terminal commit, so taking and sending it are one commit, replayed once. One item per run end, so each runs as
+its own prompt.
+
+A prompt can miss its run end: queued after the run's `afterRun` hook looked (the hook asks for the task only
+when there is a goal or a queue), or held while a background subagent worked that was then aborted without a
+report. So the host drains idle queues (`drainIdle`): whenever the shown conversation changes or the task graph
+does (every run is a task, in any conversation), each conversation with queued prompts that is fully idle (no
+run, no background subagent at work, no active goal, no pending steers or follow-ups, and no `runFailure` since
+its last run) sends its next one, read and submitted in one commit with `whenBusy: "reject"` and a request ID
+naming the item, so a run that started meanwhile or a replay sends nothing twice.
+
+An aborted or failed run leaves the queue alone (`/queue` says it is paused; its `runFailure` keeps the idle
+drain off too); the next prompt's run end, or `/queue run` (send the next one now), resumes it. `/queue run`
+takes the head inside its commit, so it never sends one a run end sent meanwhile. `/queue` bare lists the items
+numbered, `/queue drop <n>` drops one (picked by position from the queue as the command finds it, then removed
+by its ID, so a head sent meanwhile does not shift the drop onto its neighbour), `/queue clear` all. The footer shows `⧗ 2 queued`, and the first three are listed above the editor
 under pi's own queued steers and follow-ups. Subcommands and `/goal`'s clear words complete.
 
 Tests (`tests/goal.test.ts`) run a Harness with the goals extension and a faux model that answers the evaluator
 (its `<session>` request) and the agent apart: a goal not met once and then met (two runs, a continuation input,
 the achieved entry, the document ended), an impossible goal, the stall guard pausing and a user message resuming,
 two queued prompts that run one after another only after the run and the goal ended (then one sent at once when
-idle), and `drop`, `run` and `clear`; plus the verdict parser.
+idle), and `drop`, `run` and `clear`; unreadable verdicts pausing, the turn and spend limits pausing (and a
+message resuming with fresh limits), the evaluator's transcript budget, a dropped verdict's spend still recorded,
+a goal set during evaluation holding the queue, a queued prompt kept apart from the user's follow-ups, the idle
+drain (sending a missed prompt, nothing while busy or after an abort), and a drop that survives the head leaving;
+plus the verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
+the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
+normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
 
 ## Trace
 

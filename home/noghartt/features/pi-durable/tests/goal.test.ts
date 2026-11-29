@@ -10,7 +10,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, type FauxResponseStep, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { type Conversation, createRegistry, defineExtension, defineTool, type EntryRecord, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import {
+	type Conversation,
+	createRegistry,
+	defineExtension,
+	defineTool,
+	type EntryRecord,
+	Harness,
+	type HarnessSettings,
+	LiveDoc,
+	UsageDoc,
+} from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
@@ -18,12 +28,19 @@ import {
 	createGoals,
 	describeGoal,
 	describeQueue,
+	drainIdle,
 	editQueue,
 	enqueue,
+	EVALUATOR_TOKENS,
+	evaluatorRequest,
+	type GoalOptions,
+	parseLimit,
 	parseVerdict,
 	runNext,
 	setGoal,
 	STALL_RUNS,
+	totalCost,
+	UNREADABLE_RUNS,
 } from "./goals.ts";
 import { GOAL_KIND, GOAL_RESULT_KIND, Goal, type GoalNoteData, Queue } from "./state.ts";
 
@@ -48,9 +65,17 @@ const Noop = defineExtension({
 });
 
 /** A Harness with the goals extension; the agent's replies come from `agent` (by last message), the evaluator's in order. */
-async function session(script: { agent: (last: string) => Step; evaluator: Step[] }) {
+async function session(script: {
+	agent: (last: string) => Step;
+	evaluator: Step[];
+	goals?: GoalOptions;
+	settings?: HarnessSettings;
+	/** Model costs (USD per million tokens): the agent's faux-1 and the evaluator's judge. */
+	cost?: number;
+}) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-durable-goal-"));
-	const faux = fauxProvider();
+	const cost = { input: script.cost ?? 0, output: script.cost ?? 0, cacheRead: 0, cacheWrite: 0 };
+	const faux = fauxProvider({ models: [{ id: "faux-1", cost }, { id: "judge", cost }] });
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const evaluated: string[] = [];
@@ -77,8 +102,12 @@ async function session(script: { agent: (last: string) => Step; evaluator: Step[
 	faux.setResponses(Array.from({ length: 60 }, () => route));
 	const registry = createRegistry();
 	registry.install(Noop);
-	registry.install(createGoals());
-	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "session.sqlite")), { models, registry }, context);
+	registry.install(createGoals(script.goals));
+	const harness = await Harness.open(
+		await openNodeSqliteStorage(join(directory, "session.sqlite")),
+		{ models, registry, ...(script.settings === undefined ? {} : { settings: script.settings }) },
+		context,
+	);
 	const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
 	harness.resume();
 	return { harness, root, evaluated };
@@ -235,11 +264,11 @@ test("/queue drop, run and clear edit the queue", async () => {
 			Object.assign(await tx.doc(Goal, s.root.id), { id: 1, condition: "wait", status: "active", setAt: 1 });
 		}, context);
 		for (const text of ["a", "b", "c"]) assert.equal(await enqueue(s.root, s.harness, text, text, 1, context), false);
-		assert.equal(await editQueue(s.root, { drop: 2 }, context), "Dropped queued message 2: b");
-		assert.match(await editQueue(s.root, { drop: 5 }, context), /^No queued message 5/u);
+		assert.equal(await editQueue(s.root, s.harness, { drop: 2 }, context), "Dropped queued message 2: b");
+		assert.match(await editQueue(s.root, s.harness, { drop: 5 }, context), /^No queued message 5/u);
 		assert.deepEqual((await s.harness.snapshot(Queue, s.root.id, context))?.items.map((item) => item.text), ["a", "c"]);
 		assert.equal(await clearGoal(s.root, 2, context), "Goal cleared: wait");
-		assert.equal(await runNext(s.root, s.harness, context), "a");
+		assert.equal(await runNext(s.root, context), "a");
 		await settled(s.harness, s.root);
 		// The run "a" started drained "c" at its end: the goal is gone and nothing else works.
 		assert.deepEqual((await s.harness.snapshot(Queue, s.root.id, context))?.items, []);
@@ -252,8 +281,258 @@ test("/queue drop, run and clear edit the queue", async () => {
 				(await tx.doc(Queue, s.root.id)).items.push({ id: 10, text, content: text, added: 1 });
 			}, context);
 		}
-		assert.equal(await editQueue(s.root, "clear", context), "Cleared 2 queued messages");
-		assert.equal(await editQueue(s.root, "clear", context), "The queue is empty");
+		assert.equal(await editQueue(s.root, s.harness, "clear", context), "Cleared 2 queued messages");
+		assert.equal(await editQueue(s.root, s.harness, "clear", context), "The queue is empty");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+const judge = { provider: "faux", modelId: "judge" } as const;
+/** Every run uses a tool, then answers: the stall guard never fires. */
+const toolThenAnswer = (last: string): Step => (last === "<tool result>" ? fauxAssistantMessage("did some") : call("noop"));
+const goalOf = (s: { harness: Harness; root: Conversation }) => s.harness.snapshot(Goal, s.root.id, context);
+
+test("unreadable verdicts three in a row pause the goal, as evaluator errors do", async () => {
+	const s = await session({
+		agent: toolThenAnswer,
+		evaluator: Array.from({ length: UNREADABLE_RUNS }, () => fauxAssistantMessage("hmm, hard to say")),
+	});
+	try {
+		await setGoal(s.root, s.harness, "make it work", 1000, context);
+		await until(async () => (await goalOf(s))?.status === "paused", "the pause");
+		await settled(s.harness, s.root);
+		const goal = await goalOf(s);
+		assert.equal(goal?.turns, UNREADABLE_RUNS);
+		assert.equal(goal?.unreadable, UNREADABLE_RUNS);
+		assert.match(goal?.paused ?? "", /could not be read/u);
+		const paused = (await entries(s.root)).find((entry) => entry.kind === GOAL_RESULT_KIND);
+		assert.match((paused?.data as GoalNoteData).text, /could not be read as a verdict/u);
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("PI_DURABLE_GOAL_MAX_TURNS pauses a goal still not met, and a message resumes it with fresh limits", async () => {
+	const s = await session({
+		agent: toolThenAnswer,
+		evaluator: [verdict("not_met", "more"), verdict("not_met", "still more"), verdict("met", "done")],
+		goals: { maxTurns: () => 2 },
+	});
+	try {
+		await setGoal(s.root, s.harness, "bounded", 1000, context);
+		await until(async () => (await goalOf(s))?.status === "paused", "the turn limit");
+		await settled(s.harness, s.root);
+		let goal = await goalOf(s);
+		assert.equal(goal?.turns, 2);
+		assert.match(goal?.paused ?? "", /PI_DURABLE_GOAL_MAX_TURNS \(2 turns\)/u);
+		const result = (await entries(s.root)).find((entry) => entry.kind === GOAL_RESULT_KIND);
+		assert.match((result?.data as GoalNoteData).text, /PI_DURABLE_GOAL_MAX_TURNS=2/u);
+		await s.root.submit({ type: "input", content: "keep going" }, context);
+		await until(async () => (await goalOf(s))?.status === "achieved", "the resumed goal to end");
+		goal = await goalOf(s);
+		assert.equal(goal?.limitTurns, 2, "the limit counts from the resume");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("PI_DURABLE_GOAL_MAX_COST pauses a goal once its spend since set reaches the limit", async () => {
+	let s!: Awaited<ReturnType<typeof session>>;
+	// The faux model charges nothing: each evaluation books $0.40 of spend on the conversation, as a run would.
+	const spend = async () => {
+		await s.root.commit(async (tx) => {
+			const models = (await tx.doc(UsageDoc, s.root.id)).models as Record<string, { cost: { total: number } }>;
+			models["test/spend"] = { cost: { total: (models["test/spend"]?.cost.total ?? 0) + 0.4 } };
+		}, context);
+		return verdict("not_met", "more");
+	};
+	s = await session({
+		agent: toolThenAnswer,
+		evaluator: Array.from({ length: 10 }, () => spend),
+		goals: { maxCost: () => 1 },
+	});
+	try {
+		await setGoal(s.root, s.harness, "cheap", 1000, context);
+		await until(async () => (await goalOf(s))?.status === "paused", "the cost limit");
+		await settled(s.harness, s.root);
+		const goal = await goalOf(s);
+		assert.equal(goal?.turns, 3, "$0.80 after two turns, $1.20 after the third");
+		assert.match(goal?.paused ?? "", /PI_DURABLE_GOAL_MAX_COST \(\$1\)/u);
+		const result = (await entries(s.root)).find((entry) => entry.kind === GOAL_RESULT_KIND);
+		assert.match((result?.data as GoalNoteData).text, /^\$1\.200 spent on it/u);
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("limits parse as positive numbers, and the evaluator sees at most its token budget", () => {
+	assert.equal(parseLimit("X", undefined, true), undefined);
+	assert.equal(parseLimit("X", " 12 ", true), 12);
+	assert.equal(parseLimit("X", "0.5", false), 0.5);
+	assert.throws(() => parseLimit("X", "1.5", true), /positive whole number/u);
+	assert.throws(() => parseLimit("X", "-1", false), /positive number/u);
+	const long = [{ role: "user" as const, content: "x".repeat(2_000_000), timestamp: 0 }];
+	const request = evaluatorRequest(long, "c", 1_000_000);
+	assert.ok(request.length < EVALUATOR_TOKENS * 4 + 200, "the 60k-token budget, not 75% of a 1M window");
+	assert.match(request, /earlier part of the session omitted/u);
+	assert.ok(evaluatorRequest(long, "c", 8_000).length < 8_000 * 0.75 * 4 + 200, "75% of a small window");
+});
+
+test("a verdict for a goal cleared while it was asked is dropped, and its spend still recorded", async () => {
+	let s!: Awaited<ReturnType<typeof session>>;
+	s = await session({
+		agent: () => fauxAssistantMessage("did it"),
+		evaluator: [
+			async () => {
+				await clearGoal(s.root, 2000, context);
+				return verdict("not_met", "never applied");
+			},
+		],
+		goals: { evaluator: () => judge },
+		cost: 1,
+	});
+	try {
+		await setGoal(s.root, s.harness, "vanishing", 1000, context);
+		await until(async () => s.evaluated.length === 1, "the evaluation");
+		await settled(s.harness, s.root);
+		const goal = await goalOf(s);
+		assert.equal(goal?.status, "cleared");
+		assert.equal(goal?.turns, 0, "the verdict was not applied");
+		const usage = await s.harness.snapshot(UsageDoc, s.root.id, context);
+		assert.ok(usage?.models["faux/judge"] !== undefined, "the evaluator's usage is in pi.usage");
+		assert.equal((await entries(s.root)).filter((entry) => entry.kind === GOAL_KIND).length, 1, "no continuation");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("a goal set while the evaluator ran holds the queue until it ends", async () => {
+	let s!: Awaited<ReturnType<typeof session>>;
+	s = await session({
+		agent: (last) => fauxAssistantMessage(`answer to ${last.slice(0, 12)}`),
+		evaluator: [
+			async () => {
+				await setGoal(s.root, s.harness, "second goal", 2000, context);
+				return verdict("met", "first one done");
+			},
+			verdict("met", "second one done"),
+		],
+	});
+	try {
+		await s.root.commit(async (tx) => {
+			(await tx.doc(Queue, s.root.id)).items.push({ id: 1, text: "later", content: "later", added: 1 });
+		}, context);
+		await setGoal(s.root, s.harness, "first goal", 1000, context);
+		await until(async () => (await goalOf(s))?.condition === "second goal" && (await goalOf(s))?.status === "achieved", "the second goal");
+		await until(async () => (await s.harness.snapshot(Queue, s.root.id, context))?.items.length === 0, "the queue to drain");
+		await settled(s.harness, s.root);
+		const all = await entries(s.root);
+		const order = all
+			.map((entry) => (entry.kind === GOAL_KIND ? `goal:${(entry.data as GoalNoteData).text}` : entry.kind === "pi.assistant" ? "answer" : inputText(entry)))
+			.filter(Boolean);
+		assert.deepEqual(order, ["goal:first goal", "answer", "goal:second goal", "answer", "later", "answer"]);
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("a queued prompt does not share a run with the user's own follow-ups", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => (release = resolve));
+	const s = await session({
+		agent: (last) => async () => {
+			if (last === "first") await gate;
+			return fauxAssistantMessage(`answer to ${last}`);
+		},
+		evaluator: [],
+		settings: { followUpMode: "all" },
+	});
+	try {
+		await s.root.commit(async (tx) => {
+			(await tx.doc(Queue, s.root.id)).items.push({ id: 1, text: "queued", content: "queued", added: 1 });
+		}, context);
+		await s.root.submit({ type: "input", content: "first" }, context);
+		await until(async () => (await s.harness.snapshot(LiveDoc, s.root.id, context))?.run !== undefined, "the run");
+		await s.root.submit({ type: "input", content: "second", whenBusy: "followUp" }, context);
+		release();
+		await until(async () => (await s.harness.snapshot(Queue, s.root.id, context))?.items.length === 0, "the queue to drain");
+		await settled(s.harness, s.root);
+		const order = (await entries(s.root)).map((entry) => (entry.kind === "pi.assistant" ? "answer" : inputText(entry))).filter(Boolean);
+		assert.deepEqual(order, ["first", "answer", "second", "answer", "queued", "answer"]);
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("an idle conversation sends a queued prompt that missed its run end, but not after an abort", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => (release = resolve));
+	const s = await session({
+		agent: (last) => async (_input, options) => {
+			if (last === "stuck") {
+				await new Promise<void>((resolve) => options?.signal?.addEventListener("abort", () => resolve(), { once: true }));
+				return fauxAssistantMessage("", { stopReason: "aborted" });
+			}
+			if (last === "wait") await gate;
+			return fauxAssistantMessage(`answer to ${last}`);
+		},
+		evaluator: [],
+	});
+	const push = (id: number, text: string) =>
+		s.root.commit(async (tx) => {
+			(await tx.doc(Queue, s.root.id)).items.push({ id, text, content: text, added: 1 });
+		}, context);
+	try {
+		// Missed: queued straight into the document of an idle conversation, as after the afterRun hook looked.
+		await push(1, "missed");
+		assert.equal(await drainIdle(s.root, s.harness, context), "missed");
+		assert.equal(await drainIdle(s.root, s.harness, context), undefined, "busy now, and the queue is empty");
+		await settled(s.harness, s.root);
+		// A run going: nothing is sent.
+		await s.root.submit({ type: "input", content: "wait" }, context);
+		await until(async () => (await s.harness.snapshot(LiveDoc, s.root.id, context))?.run !== undefined, "the run");
+		await s.root.commit(async (tx) => {
+			(await tx.doc(Queue, s.root.id)).items.push({ id: 2, text: "behind", content: "behind", added: 1 });
+		}, context);
+		assert.equal(await drainIdle(s.root, s.harness, context), undefined);
+		release();
+		await until(async () => (await s.harness.snapshot(Queue, s.root.id, context))?.items.length === 0, "the run end to send it");
+		await settled(s.harness, s.root);
+		// An aborted run pauses the queue: the idle drain leaves it.
+		await s.root.submit({ type: "input", content: "stuck" }, context);
+		await until(async () => (await s.harness.snapshot(LiveDoc, s.root.id, context))?.run !== undefined, "the stuck run");
+		await s.root.abort(context);
+		await push(3, "paused");
+		assert.equal((await s.harness.snapshot(LiveDoc, s.root.id, context))?.runFailure?.reason, "aborted");
+		assert.equal(await drainIdle(s.root, s.harness, context), undefined);
+		assert.equal((await s.harness.snapshot(Queue, s.root.id, context))?.items.length, 1);
+		assert.deepEqual(
+			(await entries(s.root)).map(inputText).filter(Boolean),
+			["missed", "wait", "behind", "stuck"],
+		);
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("/queue drop removes the item the user saw, even when the head was sent meanwhile", async () => {
+	const s = await session({ agent: () => fauxAssistantMessage("ok"), evaluator: [] });
+	try {
+		await s.root.commit(async (tx) => {
+			Object.assign(await tx.doc(Goal, s.root.id), { id: 1, condition: "wait", status: "active", setAt: 1 });
+		}, context);
+		for (const text of ["a", "b", "c"]) await enqueue(s.root, s.harness, text, text, 1, context);
+		// The snapshot the command reads, then the head leaves before its commit (a run end sending it).
+		const reader = {
+			snapshot: (async (...args: Parameters<Harness["snapshot"]>) => {
+				const value = await s.harness.snapshot(...args);
+				await s.root.commit(async (tx) => void (await tx.doc(Queue, s.root.id)).items.shift(), context);
+				return value;
+			}) as Harness["snapshot"],
+		};
+		assert.equal(await editQueue(s.root, reader as never, { drop: 2 }, context), "Dropped queued message 2: b");
+		assert.deepEqual((await s.harness.snapshot(Queue, s.root.id, context))?.items.map((item) => item.text), ["c"]);
 	} finally {
 		await s.harness.close(context);
 	}

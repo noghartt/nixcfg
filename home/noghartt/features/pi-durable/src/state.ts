@@ -254,6 +254,16 @@ export type GoalState = {
 	evaluatorCost: number;
 	verdict?: GoalVerdict;
 	reason?: string;
+	/** Evaluator replies in a row that could not be read as a verdict; at `UNREADABLE_RUNS` the goal pauses. */
+	unreadable?: number;
+	/** Why it is paused (an evaluator error, the stall guard, a limit), for the notice. */
+	paused?: string;
+	/**
+	 * `turns` and the conversation's total spend when the optional limits (`PI_DURABLE_GOAL_MAX_TURNS` and `_COST`)
+	 * started counting: when the goal was set, reopened, or resumed after a pause. Absent: 0 and `costBaseline`.
+	 */
+	limitTurns?: number;
+	limitCost?: number;
 	/** When it ended (achieved, impossible, cleared). */
 	endedAt?: number;
 };

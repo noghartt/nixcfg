@@ -63,7 +63,9 @@ import {
 	describeGoal,
 	describeQueue,
 	editQueue,
+	drainIdle,
 	enqueue,
+	parseLimit,
 	resumeGoal,
 	runNext,
 	setGoal,
@@ -444,7 +446,18 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			if (resolved.model !== undefined) goalEvaluator = { provider: resolved.model.provider, modelId: resolved.model.id };
 			else pendingNotices.push(["warning", `PI_DURABLE_GOAL_MODEL: cannot resolve ${goalModel}; /goal uses the conversation's model`]);
 		}
-		registry.install(createGoals({ evaluator: () => goalEvaluator }));
+		// Optional bounds on a goal (unbounded without): evaluated turns, and USD spent since it was set or resumed.
+		const goalLimit = (name: string, integer: boolean): number | undefined => {
+			try {
+				return parseLimit(name, process.env[name], integer);
+			} catch (error) {
+				pendingNotices.push(["warning", error instanceof Error ? error.message : String(error)]);
+				return undefined;
+			}
+		};
+		const goalMaxTurns = goalLimit("PI_DURABLE_GOAL_MAX_TURNS", true);
+		const goalMaxCost = goalLimit("PI_DURABLE_GOAL_MAX_COST", false);
+		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -590,7 +603,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				if (goal.status === "achieved") notice("info", `Goal achieved: ${goal.condition}${goal.reason === undefined ? "" : ` (${goal.reason})`}`);
 				else if (goal.status === "impossible") notice("warning", `Goal judged impossible: ${goal.reason ?? goal.condition}`);
 				else if (goal.status === "paused") {
-					notice("warning", `Goal paused (${goal.streak >= 3 ? `${goal.streak} turns without tools` : (goal.reason ?? "")}); a message resumes it, /goal clear drops it.`);
+					notice("warning", `Goal paused (${goal.paused ?? goal.reason ?? ""}); a message resumes it, /goal clear drops it.`);
 				}
 			}
 			const pursued = goal?.status === "active" || goal?.status === "paused" ? goal : undefined;
@@ -615,12 +628,47 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					}
 				});
 		};
+		// A queued prompt is sent by its conversation's run end (the goal-check task); one that missed it (queued after
+		// the run's afterRun hook looked, or held for a background subagent that ended without a report) would wait for
+		// good. So whenever a conversation's state may have settled (its watch, the task graph), every conversation with
+		// queued prompts that is fully idle sends its next one (`drainIdle`, src/goals.ts).
+		let drainRun: Promise<void> | undefined;
+		let drainAgain = false;
+		const drainQueues = async (): Promise<void> => {
+			for (const summary of state.conversations) {
+				if (closing !== undefined) return;
+				if (((await opened.snapshot(Queue, summary.id, context))?.items.length ?? 0) === 0) continue;
+				const handle = await opened.conversation(summary.id, context);
+				if (handle === undefined) continue;
+				const sent = await drainIdle(handle, opened, context);
+				if (sent === undefined) continue;
+				if (summary.id === current.id) notice("info", `Sent the next queued message: ${oneLine(sent).slice(0, 120)}`);
+				requestGoal();
+			}
+		};
+		const requestDrain = (): void => {
+			if (closing !== undefined) return;
+			if (drainRun !== undefined) {
+				drainAgain = true;
+				return;
+			}
+			drainRun = drainQueues()
+				.catch((error) => report(error))
+				.finally(() => {
+					drainRun = undefined;
+					if (drainAgain) {
+						drainAgain = false;
+						requestDrain();
+					}
+				});
+		};
 		const watchConversation = (watch: ConversationWatch): void =>
 			follow<ConversationView>(watch, (value) => {
 				if (watch !== conversation) return;
 				update({ conversation: value });
 				requestActivity();
 				requestGoal();
+				requestDrain();
 			});
 		watchConversation(conversation);
 
@@ -758,6 +806,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		follow<TaskGraph>(graphWatch, (value) => {
 			requestScan();
 			requestActivity();
+			requestDrain();
 			if (showTasks) update({ tasks: value });
 		});
 
@@ -1136,7 +1185,17 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			btw: async (question, signal, onProgress) => {
 				const agent = agentOf(state.conversation);
 				const { messages } = await current.context(context);
-				const tools = createBtwTools({ cwd: location.cwd, sessionId: location.id, sessionDirectory: location.directory, rex: inRex() });
+				// The btw tools run on this machine even when the conversation's tools run in a sandbox; their dialogs say so.
+				const target = await sandboxTarget(opened, current.id, context);
+				const sandbox = target.kind === "sandbox" ? target.ref.name : target.kind === "blocked" ? "(not ready)" : undefined;
+				const tools = createBtwTools({
+					cwd: location.cwd,
+					sessionId: location.id,
+					sessionDirectory: location.directory,
+					rex: inRex(),
+					ask: (request, abort) => approvals.ask(request, abort),
+					...(sandbox === undefined ? {} : { sandbox }),
+				});
 				await runBtw(accounts.models, agentModel(), agent.thinkingLevel, messages, question, signal, onProgress, tools);
 			},
 			status: async () => {
@@ -1267,10 +1326,10 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						const idle = (await opened.snapshot(LiveDoc, current.id, context))?.run === undefined;
 						const paused = idle && goal?.status !== "active" && !(await backgroundBusy(opened, current.id, context));
 						notice("info", describeQueue(await opened.snapshot(Queue, current.id, context), paused));
-					} else if (text.toLowerCase() === "clear") notice("info", await editQueue(current, "clear", context));
-					else if (drop !== null) notice("info", await editQueue(current, { drop: Number(drop[1]) }, context));
+					} else if (text.toLowerCase() === "clear") notice("info", await editQueue(current, opened, "clear", context));
+					else if (drop !== null) notice("info", await editQueue(current, opened, { drop: Number(drop[1]) }, context));
 					else if (text.toLowerCase() === "run") {
-						const sent = await runNext(current, opened, context);
+						const sent = await runNext(current, context);
 						notice("info", sent === undefined ? "The queue is empty" : `Sent the next queued message: ${oneLine(sent).slice(0, 120)}`);
 					} else {
 						const content = await expandPrompt(current, text);
@@ -1283,6 +1342,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						}
 					}
 					requestGoal();
+					requestDrain();
 				}).then(() => {}),
 		};
 
@@ -1330,6 +1390,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		requestGoal();
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
+		requestDrain();
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.
 		// Prompts and Esc from `pi-durable follow` panes (a /tree branch opened beside this one in Rex) go to their branch.

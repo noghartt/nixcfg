@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { LiveState, PromptInput } from "@earendil-works/pi-durable";
@@ -241,7 +241,8 @@ export async function openInRex(
 /**
  * Write text for a pane opened through Rex (a draft for its editor, a first prompt) to a file under the session's
  * `drafts/`: a file, not an argument, since the text may be long and Rex passes the command through the login shell.
- * The reader deletes it (`takeHandoff`); one whose pane never started is removed here after an hour.
+ * The reader deletes it (`takeHandoff`); one whose pane never started is removed here after an hour, and the caller
+ * removes it when the pane could not be opened. Only the user can read it: it may carry the session's text.
  */
 export async function writeHandoff(sessionDirectory: string, text: string): Promise<string> {
 	const dir = join(sessionDirectory, "drafts");
@@ -252,14 +253,37 @@ export async function writeHandoff(sessionDirectory: string, text: string): Prom
 		if (info !== undefined && Date.now() - info.mtimeMs > 3_600_000) await rm(path, { force: true });
 	}
 	const path = join(dir, `${randomUUID()}.txt`);
-	await writeFile(path, text);
+	await writeFile(path, text, { mode: 0o600 });
 	return path;
 }
 
-/** Read a handoff file once: its text (undefined when it is gone), then it is deleted. */
+const HANDOFF_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.txt$/u;
+
+/** Whether `path` is a file `writeHandoff` wrote: `<uuid>.txt` in a session's `drafts/`, so it may be deleted once read. */
+export function isHandoff(path: string): boolean {
+	return HANDOFF_NAME.test(basename(path)) && basename(dirname(path)) === "drafts";
+}
+
+/**
+ * Read a handoff file once: its text (undefined when it is gone). It is deleted only when it is one `writeHandoff`
+ * wrote ({@link isHandoff}); any other path given to `--draft` / `--prompt-file` is read and left alone. A directory or
+ * an unreadable file throws, for the caller to say so.
+ */
 export async function takeHandoff(path: string): Promise<string | undefined> {
-	const text = await readFile(path, "utf-8").catch(() => undefined);
-	await rm(path, { force: true });
+	const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw new Error(`Cannot read ${path}: ${error.code ?? error.message}`);
+	});
+	if (info === undefined) return undefined;
+	const ours = info.isFile() && isHandoff(path);
+	if (!ours && !(await stat(path).then((target) => target.isFile(), () => false))) throw new Error(`Cannot read ${path}: not a regular file`);
+	let text: string;
+	try {
+		text = await readFile(path, "utf-8");
+	} catch (error) {
+		throw new Error(`Cannot read ${path}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
+	}
+	if (ours) await rm(path, { force: true });
 	return text;
 }
 

@@ -17,6 +17,8 @@ import {
 	GenerationTask,
 	hook,
 	hookTask,
+	InboxDoc,
+	type InboxState,
 	LiveDoc,
 	type ModelRef,
 	type SubmissionId,
@@ -40,6 +42,10 @@ import {
 
 /** Evaluated runs in a row without a tool call before the goal pauses (stall guard). */
 export const STALL_RUNS = 3;
+/** Evaluator replies in a row that cannot be read as a verdict before the goal pauses, as an evaluator error does. */
+export const UNREADABLE_RUNS = 3;
+/** At most this much of the session goes to the evaluator (fewer when the model's window is small), so a check stays cheap. */
+export const EVALUATOR_TOKENS = 60_000;
 /** Longest condition /goal takes, as Claude Code's. */
 export const MAX_CONDITION = 4000;
 /** /goal arguments that clear the goal instead of setting one. */
@@ -58,7 +64,8 @@ Answer with only a JSON object, no prose around it:
 - impossible: the condition cannot be met in this session (it contradicts itself, or needs something the agent cannot get or change). Say why.
 - not_met: otherwise. The reason is guidance for the agent's next turn: say what is still missing or what to check next.`;
 
-export type Verdict = { verdict: GoalVerdict; reason: string };
+/** `unreadable`: the reply held no verdict; it counts as `not_met` with a note, and repeated ones pause the goal. */
+export type Verdict = { verdict: GoalVerdict; reason: string; unreadable?: true };
 
 /** The evaluator's reply as a verdict: JSON when it is there, loosely otherwise; anything else is `not_met` with a note. */
 export function parseVerdict(text: string): Verdict {
@@ -83,13 +90,21 @@ export function parseVerdict(text: string): Verdict {
 		return { verdict, reason: reason || "(no reason given)" };
 	}
 	const snippet = text.replace(/\s+/gu, " ").trim().slice(0, 200);
-	return { verdict: "not_met", reason: `The evaluator's reply could not be read as a verdict${snippet ? `: "${snippet}"` : ""}.` };
+	return {
+		verdict: "not_met",
+		reason: `The evaluator's reply could not be read as a verdict${snippet ? `: "${snippet}"` : ""}.`,
+		unreadable: true,
+	};
 }
 
-/** What the evaluator is shown: the conversation serialized as compaction does, the newest part when it is too long. */
+/**
+ * What the evaluator is shown: the conversation serialized as compaction does, the newest part when it is longer than
+ * {@link EVALUATOR_TOKENS} or three quarters of the model's window, whichever is smaller.
+ */
 export function evaluatorRequest(messages: readonly Message[], condition: string, contextWindow: number): string {
 	let transcript = serializeConversation([...messages]);
-	const budget = Math.max(4000, Math.floor(contextWindow * 0.75 * CHARS_PER_TOKEN) - condition.length);
+	const tokens = Math.min(EVALUATOR_TOKENS, Math.floor(contextWindow * 0.75));
+	const budget = Math.max(4000, tokens * CHARS_PER_TOKEN - condition.length);
 	if (transcript.length > budget) transcript = `[earlier part of the session omitted]\n\n${transcript.slice(-budget)}`;
 	return `<session>\n${transcript || "(nothing yet)"}\n</session>\n\n<condition>\n${condition}\n</condition>`;
 }
@@ -106,7 +121,7 @@ function continuation(condition: string, reason: string): string {
 export function totalCost(usage: UsageState | undefined): number {
 	if (usage === undefined) return 0;
 	let total = 0;
-	for (const entry of [...Object.values(usage.models), ...Object.values(usage.tools)]) total += entry.cost.total;
+	for (const entry of [...Object.values(usage.models), ...Object.values(usage.tools)]) total += entry.cost?.total ?? 0;
 	return total;
 }
 
@@ -140,6 +155,7 @@ type VerdictMemo = {
 	goal: number;
 	verdict: GoalVerdict | "error";
 	reason: string;
+	unreadable?: true;
 	usage?: JsonObject;
 	model?: string;
 	cost: number;
@@ -148,6 +164,26 @@ type VerdictMemo = {
 export interface GoalOptions {
 	/** The evaluator's model (`PI_DURABLE_GOAL_MODEL`, resolved by the host); else the conversation's. */
 	readonly evaluator?: () => ModelRef | undefined;
+	/** `PI_DURABLE_GOAL_MAX_TURNS`: evaluated runs after which a goal still not met pauses; unbounded without. */
+	readonly maxTurns?: () => number | undefined;
+	/** `PI_DURABLE_GOAL_MAX_COST`: USD spent since the goal was set (or resumed) after which it pauses; unbounded without. */
+	readonly maxCost?: () => number | undefined;
+}
+
+/** A positive number from an environment variable: undefined when unset, an error when it is not one. */
+export function parseLimit(name: string, value: string | undefined, integer: boolean): number | undefined {
+	const text = value?.trim();
+	if (!text) return undefined;
+	const number = Number(text);
+	if (!Number.isFinite(number) || number <= 0 || (integer && !Number.isInteger(number))) {
+		throw new Error(`${name}: expected a positive ${integer ? "whole number" : "number"}, got ${JSON.stringify(text)}; the goal is unbounded`);
+	}
+	return number;
+}
+
+/** Whether the conversation's inbox holds the user's own steers or follow-ups: a queued prompt must not join their run. */
+export function inboxPending(inbox: InboxState | undefined): boolean {
+	return (inbox?.items ?? []).some((item) => item.mode === "steer" || item.mode === "followUp");
 }
 
 /** The goal and queue extension: one afterRun hook and the task it starts. */
@@ -225,35 +261,53 @@ export function createGoals(options: GoalOptions = {}): Extension {
 
 				const evaluating =
 					pursued(goal) && goal?.condition !== undefined && goal.id !== undefined && !busy && (goal.status === "active" || userInput);
-				let memo: VerdictMemo | undefined;
-				if (evaluating) {
-					memo = await runtime.memo<VerdictMemo>("goal.verdict", context);
-					memo ??= await runtime.memo<VerdictMemo>("goal.verdict", await evaluate(runtime, goal.condition!, goal.id!, context), context);
+				// Read whether or not evaluation applies now: a rerun after a crash may find the goal changed since its
+				// verdict was memoized, and the verdict's spend is still recorded.
+				let memo = await runtime.memo<VerdictMemo>("goal.verdict", context);
+				if (memo === undefined && evaluating) {
+					memo = await runtime.memo<VerdictMemo>("goal.verdict", await evaluate(runtime, goal.condition!, goal.id!, context), context);
 				}
 				const handle = (await runtime.conversation(id, context))!;
+				const maxTurns = options.maxTurns?.();
+				const maxCost = options.maxCost?.();
 				await runtime.commit(async (tx: Tx) => {
 					const doc = await tx.doc(Goal, id);
+					const inbox = await tx.doc(InboxDoc, id);
+					const usageDoc = memo?.usage !== undefined || maxCost !== undefined ? await tx.doc(UsageDoc, id) : undefined;
+					// The evaluator's spend counts whatever becomes of its verdict.
+					if (memo?.usage !== undefined && memo.model !== undefined && usageDoc !== undefined) {
+						const models = usageDoc.models as Record<string, unknown>;
+						const bucket = (models[memo.model] ??= {}) as Record<string, unknown>;
+						addUsage(bucket, memo.usage);
+					}
 					let continueWith: string | undefined;
 					let result: GoalNoteData | undefined;
+					const pause = (why: string, text: string, condition: string): void => {
+						doc.status = "paused";
+						doc.paused = why;
+						result = { title: "goal paused", text, condition };
+					};
 					// A goal cleared or replaced while the evaluator ran keeps its own state; the verdict is dropped.
 					if (memo !== undefined && pursued(doc) && doc.id === memo.goal && doc.condition !== undefined) {
 						const condition = doc.condition;
-						// The user spoke since a pause: the stall count starts over.
-						if (doc.status === "paused") doc.streak = 0;
+						const spent = (): number => totalCost(usageDoc as UsageState | undefined);
+						// The user spoke since a pause: the guards and the limits start over.
+						if (doc.status === "paused") {
+							doc.streak = 0;
+							doc.unreadable = 0;
+							doc.limitTurns = doc.turns;
+							if (usageDoc !== undefined) doc.limitCost = spent();
+							delete doc.paused;
+						}
 						doc.turns += 1;
 						doc.evaluatorCost += memo.cost;
-						if (memo.usage !== undefined && memo.model !== undefined) {
-							const models = (await tx.doc(UsageDoc, id)).models as Record<string, unknown>;
-							const bucket = (models[memo.model] ??= {}) as Record<string, unknown>;
-							addUsage(bucket, memo.usage);
-						}
 						if (memo.verdict === "error") {
-							doc.status = "paused";
 							doc.reason = memo.reason;
-							result = { title: "goal paused", text: `${memo.reason}. Send a message to try again, or /goal clear.`, condition };
+							pause(memo.reason, `${memo.reason}. Send a message to try again, or /goal clear.`, condition);
 						} else {
 							doc.verdict = memo.verdict;
 							doc.reason = memo.reason;
+							doc.unreadable = memo.unreadable === true ? (doc.unreadable ?? 0) + 1 : 0;
 							if (memo.verdict === "met") {
 								doc.status = "achieved";
 								doc.endedAt = runtime.now();
@@ -265,20 +319,41 @@ export function createGoals(options: GoalOptions = {}): Extension {
 							} else {
 								doc.status = "active";
 								doc.streak = usedTools ? 0 : doc.streak + 1;
-								if (doc.streak >= STALL_RUNS) {
-									doc.status = "paused";
-									result = {
-										title: "goal paused",
-										text: `${doc.streak} turns in a row used no tools; the goal is paused. Send a message to resume it, or /goal clear. Last check: ${memo.reason}`,
+								const turns = doc.turns - (doc.limitTurns ?? 0);
+								const spend = maxCost === undefined ? 0 : spent() - (doc.limitCost ?? doc.costBaseline);
+								const resume = "Send a message to resume it, or /goal clear.";
+								if (doc.unreadable >= UNREADABLE_RUNS) {
+									pause(
+										`${doc.unreadable} evaluator replies in a row could not be read`,
+										`${doc.unreadable} evaluator replies in a row could not be read as a verdict; the goal is paused. ${resume} Last reply: ${memo.reason}`,
 										condition,
-									};
+									);
+								} else if (doc.streak >= STALL_RUNS) {
+									pause(
+										`${doc.streak} turns without tools`,
+										`${doc.streak} turns in a row used no tools; the goal is paused. ${resume} Last check: ${memo.reason}`,
+										condition,
+									);
+								} else if (maxTurns !== undefined && turns >= maxTurns) {
+									pause(
+										`reached PI_DURABLE_GOAL_MAX_TURNS (${maxTurns} turns)`,
+										`${turns} turns evaluated, the limit PI_DURABLE_GOAL_MAX_TURNS=${maxTurns}; the goal is paused. ${resume} Last check: ${memo.reason}`,
+										condition,
+									);
+								} else if (maxCost !== undefined && spend >= maxCost) {
+									pause(
+										`reached PI_DURABLE_GOAL_MAX_COST ($${maxCost})`,
+										`$${spend.toFixed(3)} spent on it, the limit PI_DURABLE_GOAL_MAX_COST=${maxCost}; the goal is paused. ${resume} Last check: ${memo.reason}`,
+										condition,
+									);
 								} else continueWith = memo.reason;
 							}
 						}
 					}
 					const queue = await tx.doc(Queue, id);
-					// The goal goes on first; a queued prompt waits until it ends and no background work is left.
-					const goalHolds = continueWith !== undefined || (doc.status === "active" && busy);
+					// The goal goes on first; a queued prompt waits until it ends (a goal set or replaced meanwhile holds it
+					// too), no background work is left, and the user's own steers and follow-ups have had their run.
+					const goalHolds = continueWith !== undefined || doc.status === "active";
 					if (continueWith !== undefined && doc.condition !== undefined) {
 						await handle.submit(tx, {
 							type: "input",
@@ -290,7 +365,7 @@ export function createGoals(options: GoalOptions = {}): Extension {
 								data: { title: `goal not met yet (turn ${doc.turns})`, text: continueWith, condition: doc.condition },
 							},
 						});
-					} else if (!goalHolds && !busy && queue.items.length > 0) {
+					} else if (!goalHolds && !busy && !inboxPending(inbox) && queue.items.length > 0) {
 						const item = queue.items.shift()!;
 						await handle.submit(tx, { type: "input", content: item.content, whenBusy: "followUp", requestId: `queue:${task.id}` });
 					}
@@ -366,6 +441,9 @@ export async function resumeGoal(conversation: Pick<Conversation, "id" | "commit
 		doc.streak = 0;
 		doc.costBaseline = baseline;
 		doc.evaluatorCost = 0;
+		doc.unreadable = 0;
+		delete doc.limitTurns;
+		delete doc.limitCost;
 	}, context);
 }
 
@@ -406,7 +484,7 @@ export async function enqueue(
 	const idle = goal?.status !== "active" && !(await backgroundBusy(reader, conversation.id, context));
 	return conversation.commit(async (tx) => {
 		const queue = await tx.doc(Queue, conversation.id);
-		if (idle && queue.items.length === 0) {
+		if (idle && queue.items.length === 0 && !inboxPending(await tx.doc(InboxDoc, conversation.id))) {
 			try {
 				// Rejected when a run is going: then it waits like the others.
 				await conversation.submit(tx, { type: "input", content, whenBusy: "reject" });
@@ -422,20 +500,58 @@ export async function enqueue(
 }
 
 /** /queue run: send the next queued prompt now (a follow-up when busy). Returns its text, or undefined when empty. */
-export async function runNext(conversation: Committer, reader: DocumentReader, context: Context): Promise<string | undefined> {
-	const queue = await reader.snapshot(Queue, conversation.id, context);
-	const item = queue?.items[0];
-	if (item === undefined) return undefined;
-	await conversation.commit(async (tx) => {
+export async function runNext(conversation: Committer, context: Context): Promise<string | undefined> {
+	// Taken inside the commit: the head a run end or the idle drain left, never one they sent meanwhile.
+	return conversation.commit(async (tx) => {
+		const queue = await tx.doc(Queue, conversation.id);
+		const item = queue.items[0];
+		if (item === undefined) return undefined;
 		await conversation.submit(tx, { type: "input", content: item.content, whenBusy: "followUp", requestId: `queue-run:${conversation.id}:${item.id}` });
-		const doc = await tx.doc(Queue, conversation.id);
-		doc.items = doc.items.filter((candidate) => candidate.id !== item.id);
+		queue.items.shift();
+		return item.text;
 	}, context);
-	return item.text;
 }
 
-/** /queue drop <n> (1-based, as listed) and /queue clear. */
-export async function editQueue(conversation: Pick<Conversation, "id" | "commit">, edit: { drop: number } | "clear", context: Context): Promise<string> {
+/**
+ * Send the next queued prompt of a conversation that has gone fully idle without its run end sending it: queued in the
+ * window after the run's `afterRun` hook looked, or held for a background subagent that ended without a report. Idle
+ * means no run, no background subagent at work, no active goal, none of the user's steers or follow-ups waiting, and
+ * no failure since the last run (an aborted or failed run pauses the queue). Replayed once: the request ID names the
+ * item, and a run that started meanwhile rejects it. Returns the text sent.
+ */
+export async function drainIdle(conversation: Committer, reader: DocumentReader, context: Context): Promise<string | undefined> {
+	const id = conversation.id;
+	if (((await reader.snapshot(Queue, id, context))?.items.length ?? 0) === 0) return undefined;
+	const live = await reader.snapshot(LiveDoc, id, context);
+	if (live?.run !== undefined || live?.runFailure !== undefined) return undefined;
+	if ((await reader.snapshot(Goal, id, context))?.status === "active") return undefined;
+	if (await backgroundBusy(reader, id, context)) return undefined;
+	return conversation.commit(async (tx) => {
+		const queue = await tx.doc(Queue, id);
+		const item = queue.items[0];
+		if (item === undefined || inboxPending(await tx.doc(InboxDoc, id)) || (await tx.doc(Goal, id)).status === "active") return undefined;
+		try {
+			await conversation.submit(tx, { type: "input", content: item.content, whenBusy: "reject", requestId: `queue-idle:${id}:${item.id}` });
+		} catch (error) {
+			if (error instanceof ConversationBusy) return undefined;
+			throw error;
+		}
+		queue.items.shift();
+		return item.text;
+	}, context);
+}
+
+/**
+ * /queue drop <n> (1-based, as listed now) and /queue clear. The item to drop is picked by position from the queue as
+ * the command finds it, then removed by its ID, so one sent meanwhile does not shift the drop onto its neighbour.
+ */
+export async function editQueue(
+	conversation: Pick<Conversation, "id" | "commit">,
+	reader: DocumentReader,
+	edit: { drop: number } | "clear",
+	context: Context,
+): Promise<string> {
+	const target = edit === "clear" ? undefined : (await reader.snapshot(Queue, conversation.id, context))?.items[edit.drop - 1];
 	return conversation.commit(async (tx) => {
 		const queue = await tx.doc(Queue, conversation.id);
 		if (edit === "clear") {
@@ -443,11 +559,11 @@ export async function editQueue(conversation: Pick<Conversation, "id" | "commit"
 			queue.items = [];
 			return count === 0 ? "The queue is empty" : `Cleared ${count} queued message${count === 1 ? "" : "s"}`;
 		}
-		const index = edit.drop - 1;
-		const item = queue.items[index];
-		if (item === undefined) return `No queued message ${edit.drop} (${queue.items.length} queued)`;
+		if (target === undefined) return `No queued message ${edit.drop} (${queue.items.length} queued)`;
+		const index = queue.items.findIndex((item) => item.id === target.id);
+		if (index < 0) return `Queued message ${edit.drop} was sent meanwhile: ${target.text}`;
 		queue.items.splice(index, 1);
-		return `Dropped queued message ${edit.drop}: ${item.text}`;
+		return `Dropped queued message ${edit.drop}: ${target.text}`;
 	}, context);
 }
 

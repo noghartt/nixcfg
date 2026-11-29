@@ -174,8 +174,12 @@ export async function runFollow(argv: readonly string[]): Promise<number> {
 	await read();
 	await checkHeld();
 	if (draft !== undefined) {
-		const text = await takeHandoff(draft);
-		if (text !== undefined) view.editor.setText(text);
+		try {
+			const text = await takeHandoff(draft);
+			if (text !== undefined) view.editor.setText(text);
+		} catch (error) {
+			notify("error", error instanceof Error ? error.message : String(error));
+		}
 	}
 	const poll = setInterval(() => void read(), POLL_MS);
 	const heldPoll = setInterval(() => void checkHeld(), HELD_CHECK_MS);

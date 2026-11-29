@@ -29,10 +29,10 @@ prompt templates); Pi extensions are not loaded.
   --sandbox[=kind[:name]]
                         Run the session's tools in an sbx sandbox (default kind; reattached
                         on resume); /sandbox changes it
-  --draft <file>        Put the file's text in the editor, not sent, then delete the file
-                        (what a /btw fork opens in a Rex tab)
-  --prompt-file <file>  Send the file's text as the first prompt at once, then delete the file
-                        (what /btw's spawn_session opens in a Rex tab)
+  --draft <file>        Put the file's text in the editor, not sent (what a /btw fork opens in
+                        a Rex tab); a handoff pi-durable wrote is deleted once read
+  --prompt-file <file>  Send the file's text as the first prompt at once, as a prompt (what
+                        /btw's spawn_session opens); a handoff pi-durable wrote is deleted
   agents                Every session and its agents, by project; enter opens one
   accounts              Claude accounts to fall back on at a usage limit (accounts --help)
   mcp                   MCP servers in pi's mcp.json, shared with pi: add, check, sign in (mcp --help)

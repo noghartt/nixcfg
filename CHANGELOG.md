@@ -13,15 +13,21 @@ whenever it feels like a checkpoint.
 - **home/noghartt/pi-durable**: `/goal <condition>`, after Claude Code's: the agent keeps working, run after run,
   until an evaluator model (`PI_DURABLE_GOAL_MODEL` or the conversation's) judges the condition met or impossible;
   a durable `afterRun` hook task sends it back with the evaluator's reason, a stall guard pauses after three runs
-  without tools, Esc pauses, `/goal clear` ends it, and the footer shows `◎ goal 4m · 3 turns`. `/queue <message>`
-  holds a prompt until the conversation has finished everything (run, goal, background subagents) and runs each as
-  its own prompt (`/queue run|drop <n>|clear`, `⧗ n queued`) (`docs/pi-durable.md` Goals and the queue).
-- **home/noghartt/pi-durable**: `/btw` can act: a bounded tool loop (up to 8 requests, outside the
-  session, nothing kept) with a read-only `read`, and inside Rex `rex` (the Rex CLI by argv) and
-  `spawn_session` (a new pi-durable session in a Rex tab or split that starts on a given prompt, optionally
-  referencing this session). The panel lists the calls as they run. Shift+S / Shift+W fork an answered btw
+  without tools (or three unreadable verdicts), Esc pauses, `/goal clear` ends it, and the footer shows
+  `◎ goal 4m · 3 turns`. Unbounded by default; `PI_DURABLE_GOAL_MAX_TURNS` / `PI_DURABLE_GOAL_MAX_COST` (USD since
+  set or resumed) pause it, and the evaluator sees at most the newest ~60k tokens. `/queue <message>` holds a prompt
+  until the conversation has finished everything (run, goal, background subagents, the user's own follow-ups) and
+  runs each as its own prompt (`/queue run|drop <n>|clear`, `⧗ n queued`); idle conversations send a prompt that
+  missed its run end (`docs/pi-durable.md` Goals and the queue).
+- **home/noghartt/pi-durable**: `/btw` can act: a bounded tool loop (up to 8 requests, the last without
+  tools, outside the session, nothing kept) with a read-only `read`, and inside Rex `rex` (the Rex CLI by
+  argv) and `spawn_session` (a new pi-durable session in a Rex tab or split that starts on a given prompt,
+  optionally referencing this session). Only reads run unasked (rex's read subcommands, files under the
+  session's cwd); other rex calls, every spawn_session and reads elsewhere ask first through the session's
+  approvals, naming a sandbox the session runs in. The panel lists the calls as they run. Shift+S / Shift+W fork an answered btw
   into a new session in a Rex split / tab with `@session:`, the question and the answer as its draft.
-  `pi-durable` takes `--draft <file>` and `--prompt-file <file>` for those (`docs/pi-durable.md` Side questions).
+  `pi-durable` takes `--draft <file>` and `--prompt-file <file>` for those (the prompt sent as a prompt, never a
+  slash command; only its own 0600 handoffs deleted) (`docs/pi-durable.md` Side questions).
 - **home/noghartt/pi-durable**: `/tree` and `/fork` take Shift+P to peek at a node's branch live in an
   overlay above the session, and, inside Rex, Shift+S / Shift+W to continue from the node in a split
   or a new tab without switching. The pane runs `pi-durable follow`, which shows the branch from the
