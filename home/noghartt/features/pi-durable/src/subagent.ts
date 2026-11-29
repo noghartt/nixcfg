@@ -31,6 +31,7 @@ import type { ResolvedProfile } from "./profiles.ts";
 import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
 import { Background, Identity, type IdentityState, MESSAGE_KIND, ProfileDoc, REPORT_KIND, SandboxBinding } from "./state.ts";
 import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sandboxName, sandboxOf } from "./sandbox.ts";
+import { SCHEDULES_EXTENSION } from "./schedules.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 
 export function answerText(message: AssistantMessage | undefined): string {
@@ -80,7 +81,7 @@ export type PreparedChild = {
 /**
  * The agent and identity of a new subagent conversation: the agent's model and instructions, its profile inside the
  * parent's (and the tools filter that follows from it), in a worktree when isolated. Without the orchestration
- * extension, so subagents do not spawn subagents of their own. The worktree is made here, before the creating commit;
+ * extension, so subagents do not spawn subagents of their own, nor the schedules one. The worktree is made here, before the creating commit;
  * `key` names it, so a rerun reuses it.
  */
 export async function prepareChild(
@@ -169,7 +170,8 @@ export async function prepareChild(
 		.filter(Boolean)
 		.join("\n\n");
 	const change: AgentChange = {
-		extensions: { remove: [orchestration] },
+		// Nor schedules: once a subagent has answered, nobody waits on what a fire would do (removed by name).
+		extensions: { remove: [orchestration, defineExtension({ name: SCHEDULES_EXTENSION })] },
 		...host.agents.resolveModel(agent),
 		...(spec.thinking === undefined ? {} : { thinkingLevel: spec.thinking }),
 		// Names only: Durable stores the filter by name, so a tool that is not installed yet is left out when it is.

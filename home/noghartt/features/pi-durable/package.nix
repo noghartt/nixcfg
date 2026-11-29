@@ -54,6 +54,8 @@ let
     "btw"
     "goals"
     "todo"
+    "schedules"
+    "schedule-spec"
     "btw-tools"
     "cli-args"
     "status"

@@ -553,9 +553,10 @@ export class TraceModel {
 			};
 			if (resultRecord?.isError === true && span.status === "done") span.status = "failed";
 		} else {
-			const input = (task.input ?? {}) as { name?: string; conversationId?: number; reason?: string };
+			const input = (task.input ?? {}) as { name?: string; conversationId?: number; reason?: string; id?: string };
 			const kinds: Record<string, [TraceSpan["kind"], string]> = {
 				"pi-durable.watcher": ["watcher", `watch ${input.name ?? ""}`],
+				"pi-durable.schedule-timer": ["watcher", `schedule ${input.id ?? ""}`],
 				"pi-durable.swarm-monitor": ["monitor", "swarm monitor"],
 				"pi-durable.subagent-reporter": ["agent", `→ ${input.name ?? "subagent"}`],
 				"pi.compaction": ["compaction", `compaction${input.reason ? ` (${input.reason})` : ""}`],

@@ -55,6 +55,8 @@ import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
 import { inRex, openFollower, openInRex, piDurableBinary, type RexPlacement, RexStatus, takeHandoff, writeHandoff } from "./rex.ts";
 import { PeekComponent } from "./peek.ts";
 import { CLEAR_WORDS, formatDuration } from "./goals.ts";
+import { formatWhen } from "./schedule-spec.ts";
+import { scheduleCompletions } from "./schedules.ts";
 import { BtwComponent, btwForkDraft } from "./btw.ts";
 import { DashboardComponent, type DashboardRow } from "./dashboard.ts";
 import { ReportPanel, StatusComponent } from "./status.ts";
@@ -458,10 +460,12 @@ export class DurableTui {
 		if (activity.length === 0) return;
 		const working = activity.filter((item) => item.kind === "conversation").length;
 		const watchers = activity.filter((item) => item.kind === "watcher").length;
+		const scheduled = activity.filter((item) => item.kind === "schedule").length;
 		const counts = [
 			activity.some((item) => item.kind === "swarm") ? "swarm running" : undefined,
 			working > 0 ? `${working} at work` : undefined,
 			watchers > 0 ? `${watchers} watching` : undefined,
+			scheduled > 0 ? `${scheduled} scheduled` : undefined,
 		];
 		this.#activity.addChild(
 			new TruncatedText(
@@ -474,9 +478,11 @@ export class DurableTui {
 			const icon =
 				item.kind === "watcher"
 					? theme.fg("muted", "◇")
-					: item.kind === "swarm"
-						? theme.fg("accent", "⬢")
-						: theme.fg("warning", "●");
+					: item.kind === "schedule"
+						? theme.fg("muted", "◷")
+						: item.kind === "swarm"
+							? theme.fg("accent", "⬢")
+							: theme.fg("warning", "●");
 			const parts = [
 				item.status,
 				item.model,
@@ -634,7 +640,9 @@ function describeTask(node: TaskGraphNode): string {
 			? `waiting on ${state.on.join(", ")}`
 			: state.status === "completing"
 				? `completing (${state.outcome})`
-				: `${state.status} ${state.phase}`;
+				: state.status === "sleeping" && state.until !== undefined
+					? `sleeping ${state.phase} until ${formatWhen(state.until, Date.now())}`
+					: `${state.status} ${state.phase}`;
 	const flags = [node.background ? "background" : "", node.abortRequested ? "aborting" : ""].filter(Boolean);
 	const owned = node.conversations.length > 0 ? ` owns conversation ${node.conversations.join(", ")}` : "";
 	return `${node.kind} #${node.id}: ${status}${flags.length > 0 ? ` [${flags.join(", ")}]` : ""}${owned}`;
@@ -966,7 +974,12 @@ export async function runDurableTui(
 		const items: SelectItem[] = activity.map((item) => ({
 			value: item.key,
 			label: item.label,
-			description: item.kind === "watcher" ? `end watcher: ${item.status}` : `abort its current work: ${item.status}`,
+			description:
+				item.kind === "watcher"
+					? `end watcher: ${item.status}`
+					: item.kind === "schedule"
+						? `cancel schedule: ${item.status}`
+						: `abort its current work: ${item.status}`,
 		}));
 		view.mount(
 			new ListSelector(
@@ -1355,6 +1368,10 @@ export async function runDurableTui(
 			description: "The todo list this conversation shares with its subagents and swarm (bare: show it)",
 			argumentHint: "[add <text> | done <id> | rm <id> | clear [all]]",
 			getArgumentCompletions: (prefix) => todoCompletions(prefix, () => source.current().todo?.items ?? []),
+			name: "schedule",
+			description: "Send a prompt to this conversation at a time or on a recurrence; durable across restarts (bare: list)",
+			argumentHint: 'every <interval> | at <time> | in <delay> | cron "<expr>" <prompt> | cancel <id> | clear',
+			getArgumentCompletions: async (prefix) => scheduleCompletions(prefix, await controller.schedules()),
 		},
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
 		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
@@ -1491,6 +1508,8 @@ export async function runDurableTui(
 			case "todo":
 				if (args === "" || args === "list") return showLines("Todo list", () => todoReport(source.current().todo?.items));
 				return void controller.todo(args);
+			case "schedule":
+				return void controller.schedule(args);
 			case "status":
 				return showStatus();
 			case "trace":

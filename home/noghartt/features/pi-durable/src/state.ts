@@ -1,6 +1,7 @@
-import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, JsonObject, TaskId } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
 import type { ResolvedProfile } from "./profiles.ts";
+import type { ScheduleSpec } from "./schedule-spec.ts";
 
 /** Where a subagent works when it is isolated: its own git worktree and branch, cut from `base`. */
 export type WorktreeInfo = { path: string; branch: string; base: string };
@@ -287,8 +288,19 @@ export const Goal = defineDoc<GoalState>({
 	checkpointWhen: () => false,
 });
 
-/** One /queue message: what the user typed, for display, and what is sent (skills, templates, references expanded). */
-export type QueuedItem = { id: number; text: string; content: string; added: number };
+/**
+ * One /queue message: what the user typed, for display, and what is sent (skills, templates, references expanded). A
+ * schedule's fire (`src/schedules.ts`) names its schedule, so the next fire is skipped while this one waits, and carries
+ * the entry its input is placed as (its card).
+ */
+export type QueuedItem = {
+	id: number;
+	text: string;
+	content: string;
+	added: number;
+	schedule?: string;
+	entry?: { kind: string; data: JsonObject };
+};
 
 /** A conversation's queued prompts (/queue): each runs as its own prompt once the conversation has finished everything. */
 export type QueueState = { items: QueuedItem[]; next: number };
@@ -301,4 +313,58 @@ export const Queue = defineDoc<QueueState>({
 	fork: "initial",
 	initial: () => ({ items: [], next: 1 }),
 	checkpointWhen: () => false,
+});
+
+/** A schedule's fire, placed as an input (`src/schedules.ts`): the card shows the title and the prompt as written. */
+export const SCHEDULE_KIND = "pi-durable.schedule";
+export type ScheduleNoteData = { title: string; text: string; schedule: string };
+
+export type ScheduleStatus = "active" | "done" | "expired" | "cancelled" | "failed";
+
+/** One schedule: a prompt submitted to its conversation at a time or on a recurrence, by its background task. */
+export type ScheduleRecord = {
+	/** `s1`, `s2`, ... within its conversation. */
+	id: string;
+	name: string;
+	/** As written; expanded (skills, templates, references) at each fire. */
+	prompt: string;
+	spec: ScheduleSpec;
+	/** How it is shown: `every 30m`, `at 18:00`, `cron 0 9 * * 1-5`. */
+	text: string;
+	taskId: TaskId;
+	createdAt: number;
+	by: "user" | "model";
+	/** The tool call that made it, so a rerun after a crash finds it instead of making another. */
+	call?: TaskId;
+	maxRuns?: number;
+	until?: number;
+	/** Recurring ones end here (`until`, else seven days after they were made). */
+	expiresAt?: number;
+	/** When it fires next; absent once it ended. */
+	next?: number;
+	/** Wakes so far (request IDs count them); fires sent or queued; skipped (the previous still queued); failed to expand. */
+	fires: number;
+	runs: number;
+	skipped: number;
+	failed: number;
+	status: ScheduleStatus;
+	lastFire?: number;
+	lastError?: string;
+	endedAt?: number;
+	/** Why it ended, for the list. */
+	ended?: string;
+};
+
+/** A conversation's schedules by ID, the newest ended ones kept for the list. Forks start without them. */
+export type SchedulesState = { schedules: Record<string, ScheduleRecord>; next: number };
+
+export const Schedules = defineDoc<SchedulesState>({
+	kind: "pi-durable.schedules",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ schedules: {}, next: 1 }),
+	// Every fire is a delta; a full base now and then keeps replay short.
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });

@@ -36,6 +36,7 @@ import {
 	type GoalNoteData,
 	type GoalState,
 	type GoalVerdict,
+	type QueuedItem,
 	Queue,
 	type QueueState,
 } from "./state.ts";
@@ -193,6 +194,9 @@ export function parseLimit(name: string, value: string | undefined, integer: boo
 	}
 	return number;
 }
+
+/** The entry a queued item is placed as, when it has its own (a schedule's fire card); a typed prompt is a `pi.user`. */
+const queuedEntry = (item: QueuedItem) => (item.entry === undefined ? {} : { entry: item.entry });
 
 /** Whether the conversation's inbox holds the user's own steers or follow-ups: a queued prompt must not join their run. */
 export function inboxPending(inbox: InboxState | undefined): boolean {
@@ -385,7 +389,7 @@ export function createGoals(options: GoalOptions = {}): Extension {
 						});
 					} else if (!goalHolds && !busy && !inboxPending(inbox) && queue.items.length > 0) {
 						const item = queue.items.shift()!;
-						await handle.submit(tx, { type: "input", content: item.content, whenBusy: "followUp", requestId: `queue:${task.id}` });
+						await handle.submit(tx, { type: "input", content: item.content, whenBusy: "followUp", requestId: `queue:${task.id}`, ...queuedEntry(item) });
 					}
 					if (result !== undefined) await tx.appendEntry(id, { kind: GOAL_RESULT_KIND, data: result });
 					return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -524,7 +528,13 @@ export async function runNext(conversation: Committer, context: Context): Promis
 		const queue = await tx.doc(Queue, conversation.id);
 		const item = queue.items[0];
 		if (item === undefined) return undefined;
-		await conversation.submit(tx, { type: "input", content: item.content, whenBusy: "followUp", requestId: `queue-run:${conversation.id}:${item.id}` });
+		await conversation.submit(tx, {
+			type: "input",
+			content: item.content,
+			whenBusy: "followUp",
+			requestId: `queue-run:${conversation.id}:${item.id}`,
+			...queuedEntry(item),
+		});
 		queue.items.shift();
 		return item.text;
 	}, context);
@@ -549,7 +559,13 @@ export async function drainIdle(conversation: Committer, reader: DocumentReader,
 		const item = queue.items[0];
 		if (item === undefined || inboxPending(await tx.doc(InboxDoc, id)) || (await tx.doc(Goal, id)).status === "active") return undefined;
 		try {
-			await conversation.submit(tx, { type: "input", content: item.content, whenBusy: "reject", requestId: `queue-idle:${id}:${item.id}` });
+			await conversation.submit(tx, {
+				type: "input",
+				content: item.content,
+				whenBusy: "reject",
+				requestId: `queue-idle:${id}:${item.id}`,
+				...queuedEntry(item),
+			});
 		} catch (error) {
 			if (error instanceof ConversationBusy) return undefined;
 			throw error;
