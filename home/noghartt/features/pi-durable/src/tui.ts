@@ -79,6 +79,7 @@ import {
 } from "./accounts-view.ts";
 import { SwarmBoardComponent } from "./swarm-board.ts";
 import { Transcript } from "./transcript.ts";
+import { parseShellInput, SHELL_KIND, ShellCards, type ShellData } from "./shell.ts";
 import {
 	type ActivityItem,
 	agentOf,
@@ -179,6 +180,11 @@ export class DurableTui {
 	readonly #follower: boolean;
 	readonly #ui: TuiAltScreen;
 	readonly #transcriptView: Transcript;
+	/** `!` commands below the transcript until their entries show (`src/shell.ts`). */
+	readonly #shellCards: ShellCards;
+	/** The prompt starts with `!`: pi's bash-mode border. */
+	#bashMode = false;
+	#thinkingLevel: ModelThinkingLevel = "off";
 	readonly #tasks = new Container();
 	readonly #queue = new Container();
 	readonly #notices = new Container();
@@ -214,6 +220,7 @@ export class DurableTui {
 		this.#noticesShown = this.#follower;
 		this.#ui = new TuiAltScreen(new ProcessTerminal(), false, getAgentDir());
 		this.#transcriptView = new Transcript(this.#ui, cwd);
+		this.#shellCards = new ShellCards(this.#ui);
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
 		this.#editor = new CustomEditor(this.#ui, getEditorTheme(), keybindings, {
@@ -226,8 +233,18 @@ export class DurableTui {
 		this.#editor.onAction("app.clear", handlers.exit);
 		this.#editor.onAction("app.model.select", handlers.selectModel);
 		this.#editor.onAction("app.thinking.cycle", handlers.cycleThinking);
+		if (!this.#follower) {
+			this.#editor.onChange = (text) => {
+				const bashMode = text.trimStart().startsWith("!");
+				if (bashMode === this.#bashMode) return;
+				this.#bashMode = bashMode;
+				this.#syncBorder();
+				this.#ui.requestRender();
+			};
+		}
 		this.#editor.onAction("app.tools.expand", () => {
 			this.#transcriptView.setExpanded(!this.#transcriptView.expanded);
+			this.#shellCards.setExpanded(this.#transcriptView.expanded);
 			this.#ui.requestRender();
 		});
 		this.#editor.onAction("app.editor.external", () => void this.#editExternally(handlers));
@@ -244,6 +261,7 @@ export class DurableTui {
 		// One empty line between the transcript and everything below it.
 		const content = new Container();
 		content.addChild(this.#transcriptView.chat);
+		content.addChild(this.#shellCards.container);
 		content.addChild(new Spacer(1));
 		const transcript = new ScrollView(content, { follow: "end", primary: true, overscroll: "chain" });
 		this.#transcript = transcript;
@@ -257,6 +275,7 @@ export class DurableTui {
 		]);
 		for (const component of [
 			this.#transcriptView.chat,
+			this.#shellCards.container,
 			this.#tasks,
 			this.#activity,
 			this.#queue,
@@ -318,6 +337,7 @@ export class DurableTui {
 		this.#rex = undefined;
 		this.#mounted?.dispose();
 		this.#transcriptView.dispose();
+		this.#shellCards.dispose();
 		this.#indicator?.dispose();
 		this.#ui.stop();
 	}
@@ -385,16 +405,24 @@ export class DurableTui {
 		this.#rex?.update(view);
 		const live = (view.conversation.docs["pi.live"] ?? {}) as LiveState;
 		this.#transcriptView.apply(view.conversation);
+		this.#shellCards.sync(view.shells ?? [], view.conversation.entries);
 		this.#syncTasks(view.tasks);
 		this.#syncActivity(view.activity);
 		this.#syncQueue((view.conversation.docs["pi.inbox"] ?? { items: [] }) as InboxState, view.queued ?? []);
 		this.#syncNotices(view);
-		this.#editor.borderColor = theme.getThinkingBorderColor(agentOf(view.conversation).thinkingLevel ?? "off");
+		this.#thinkingLevel = agentOf(view.conversation).thinkingLevel ?? "off";
+		this.#syncBorder();
 		this.#syncStatus(live);
 		this.#syncFooter(view);
 		const rebuilt = this.#transcriptView.takeRebuilt();
 		if (rebuilt) this.#transcript.scrollToEnd();
 		this.#ui.requestRender(rebuilt);
+	}
+
+	#syncBorder(): void {
+		this.#editor.borderColor = this.#bashMode
+			? theme.getBashModeBorderColor()
+			: theme.getThinkingBorderColor(this.#thinkingLevel);
 	}
 
 	#syncTasks(graph: TaskGraph | undefined): void {
@@ -460,7 +488,14 @@ export class DurableTui {
 
 	#syncQueue(inbox: InboxState, queued: readonly string[]): void {
 		this.#queue.clear();
+		const cards = this.#shellCards.ids();
 		for (const item of inbox.items) {
+			// A `!` command waiting for its turn boundary: its card shows it, else (after a reopen) one line here.
+			if (item.mode === "write" && item.entry.kind === SHELL_KIND) {
+				const data = item.entry.data as ShellData;
+				if (!cards.has(data.id)) this.#queue.addChild(new TruncatedText(theme.fg("muted", `[shell] $ ${data.command}`), 1, 0));
+				continue;
+			}
 			const text =
 				item.mode === "write" ? `<${String(item.entry.kind)}>` : userText(item.content as UserMessage["content"]);
 			this.#queue.addChild(new TruncatedText(theme.fg("muted", `[${item.mode}] ${text}`), 1, 0));
@@ -1385,6 +1420,13 @@ export async function runDurableTui(
 	const FEATURE_COMMANDS = new Set(["btw", "swarm", "research"]);
 
 	const dispatch = (text: string): void => {
+		// pi's `!command` and `!!command`: run now, also while the agent works; one at a time.
+		const shell = parseShellInput(text);
+		if (shell !== undefined) {
+			if (controller.shell(shell.command, shell.excludeFromContext)) return;
+			view.editor.setText(text);
+			return controller.notify("warning", "A shell command is already running. Press Esc to cancel it first.");
+		}
 		const space = text.indexOf(" ");
 		const name = text.startsWith("/") ? (space === -1 ? text.slice(1) : text.slice(1, space)) : "";
 		const args = space === -1 ? "" : text.slice(space + 1).trim();
@@ -1490,7 +1532,14 @@ export async function runDurableTui(
 			if (trimmed) dispatch(trimmed);
 		},
 		followUp: (text) => void controller.submit(text, "followUp"),
-		abort: () => void controller.abort(),
+		abort: () => {
+			// As pi: with nothing to abort, Esc leaves bash mode by clearing the `!` prompt.
+			const snapshot = source.current();
+			const idle = (snapshot.conversation.docs["pi.live"] as LiveState | undefined)?.run === undefined;
+			const running = snapshot.shells?.some((run) => run.result === undefined) === true;
+			if (idle && !running && view.editor.getText().trimStart().startsWith("!")) return view.editor.setText("");
+			void controller.abort();
+		},
 		exit,
 		selectModel,
 		cycleThinking: () => void controller.cycleThinking(),

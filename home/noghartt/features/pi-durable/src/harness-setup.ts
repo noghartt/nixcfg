@@ -8,7 +8,7 @@ import {
 	type Registry,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import type { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { applyHttpProxySettings, configureHttpDispatcher } from "#pi/core/http-dispatcher.js";
 import { findInitialModel, resolveCliModel } from "#pi/core/model-resolver.js";
@@ -17,6 +17,7 @@ import type { SettingsManager } from "#pi/core/settings-manager.js";
 import { createPiPrompt } from "./prompt.ts";
 import type { PiResources } from "./resources.ts";
 import { type Sandboxes, sandboxTarget } from "./sandbox.ts";
+import { ScrubbedExecutionEnv } from "./shell-env.ts";
 
 /** How long a tool waits for the session's sandbox while it is being made. */
 const PENDING_WAIT_MS = 15 * 60 * 1000;
@@ -65,7 +66,8 @@ export function createCodingRegistry(resources: PiResources): Registry {
 /**
  * One execution environment per directory, shared by every conversation in it. A conversation in a sandbox (its own, or
  * the session's) gets the sandbox's environment instead, at the place its local directory maps to there
- * (`src/sandbox.ts`); its agent `cwd` stays local, so detaching the sandbox needs no change to the conversation.
+ * (`src/sandbox.ts`); its agent `cwd` stays local, so detaching the sandbox needs no change to the conversation. Local
+ * commands start without the variables that look like secrets (`src/shell-env.ts`).
  */
 export class ExecutionEnvs {
 	readonly #defaultCwd: string;
@@ -96,7 +98,7 @@ export class ExecutionEnvs {
 	local(cwd: string): NodeExecutionEnv {
 		let env = this.#envs.get(cwd);
 		if (env === undefined) {
-			env = new NodeExecutionEnv({ cwd });
+			env = new ScrubbedExecutionEnv({ cwd });
 			this.#envs.set(cwd, env);
 		}
 		return env;

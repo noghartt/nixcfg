@@ -113,6 +113,8 @@ import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
+import { envPolicy } from "./shell-env.ts";
+import { bashMessage, SHELL_KIND, ShellCommands, type ShellData, type ShellRunView } from "./shell.ts";
 import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
 import { createWatchExtension } from "./watch.ts";
 
@@ -194,6 +196,8 @@ export interface DurableView {
 	readonly queued?: readonly string[];
 	/** The shown conversation's profile, and one waiting for its turn to end. */
 	readonly profile: ShownProfile;
+	/** The shown conversation's `!` commands still on screen before their entries (`src/shell.ts`). */
+	readonly shells?: readonly ShellRunView[];
 }
 
 export interface ShownProfile {
@@ -314,6 +318,11 @@ export interface DurableController {
 	spawnAgent(agent: string, task: string): Promise<void>;
 	/** `/research`: the research skill, which the profile must allow along with the command. */
 	research(args: string): Promise<void>;
+	/**
+	 * `!command` / `!!command` in the shown conversation's environment, recorded as an entry when it ends. Not queued
+	 * behind commands, and not filtered by profiles: it is the user's own command. False when one is already running.
+	 */
+	shell(command: string, excludeFromContext: boolean): boolean;
 }
 
 export type LoginTarget =
@@ -353,6 +362,8 @@ export function agentOf(view: ConversationView): AgentState {
 /** A placed input: `pi.user`, or an application entry whose model is one user message. */
 export function isInput(entry: EntryRecord): boolean {
 	if (entry.kind === "pi.user") return true;
+	// A `!` command's output is a user message the user did not type: not a prompt to edit and resend, nor a title.
+	if (entry.kind === SHELL_KIND) return false;
 	return !entry.kind.startsWith("pi.") && entry.model?.length === 1 && entry.model[0]!.role === "user";
 }
 
@@ -406,6 +417,11 @@ const timestampOf = (entry: EntryRecord): string => {
 function treeEntry(entry: EntryRecord, id: string, parentId: string | null): SessionEntry | undefined {
 	const message = entry.model?.[0];
 	const base = { id, parentId, timestamp: timestampOf(entry) };
+	// pi's own bashExecution message, which its tree shows as `[bash]: <command>`, `!!` ones too.
+	if (entry.kind === SHELL_KIND && entry.data !== undefined) {
+		const data = entry.data as ShellData;
+		return { ...base, timestamp: new Date(data.timestamp).toISOString(), type: "message", message: bashMessage(data) } as SessionEntry;
+	}
 	if (entry.kind === "pi.compaction") {
 		return { ...base, type: "compaction", summary: inputText(entry) ?? "", firstKeptEntryId: "", tokensBefore: 0 };
 	}
@@ -536,6 +552,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 		const goalMaxTurns = goalLimit("PI_DURABLE_GOAL_MAX_TURNS", true);
 		const goalMaxCost = goalLimit("PI_DURABLE_GOAL_MAX_COST", false);
+		// Malformed secret-scrub knobs (src/shell-env.ts) are ignored at each command; said once, here.
+		for (const problem of envPolicy().problems) pendingNotices.push(["warning", problem]);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
@@ -647,6 +665,20 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			update({ notices: [...state.notices, { id: nextNotice++, level, message }].slice(-20) });
 		};
 		const fail = (error: unknown): void => notice("error", error instanceof Error ? error.message : String(error));
+		// `!` commands run where the conversation's tools run (worktree, sandbox), with the scrubbed environment there.
+		const shells: ShellCommands = new ShellCommands(
+			{
+				env: async (to, signalled) =>
+					envs.env(
+						{ conversationId: to.id, cwd: (await opened.snapshot(AgentDoc, to.id, context))?.cwd ?? location.cwd, read: opened },
+						signalled,
+					),
+				prefix: () => resources.settings.getShellCommandPrefix(),
+				notify: notice,
+				now: () => Date.now(),
+			},
+			() => update({ shells: shells.views(current.id) }),
+		);
 		report = (error) => notice("warning", error instanceof Error ? error.message : String(error));
 		for (const error of pendingReports) report(error);
 		mcpNotice = notice;
@@ -1043,7 +1075,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			conversation = nextWatch;
 			await previous.stop();
 			watchConversation(nextWatch);
-			update({ conversation: nextWatch.value });
+			update({ conversation: nextWatch.value, shells: shells.views(next.id) });
 			requestGoal();
 			requestActivity();
 			await writeMeta(location.directory, { current: next.id });
@@ -1265,7 +1297,13 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					}, fail);
 				}).then(() => {}),
 			// Not queued: it waits until the conversation is idle.
-			abort: () => current.abort(context).catch(fail),
+			// As pi's Esc: the agent's work first, then a `!` command running in the conversation.
+			abort: async () => {
+				const idle = (state.conversation.docs["pi.live"] as LiveState | undefined)?.run === undefined;
+				if (idle && shells.abort(current.id)) return;
+				await current.abort(context).catch(fail);
+			},
+			shell: (command, excludeFromContext) => shells.start(current, command, excludeFromContext),
 			cycleThinking: () =>
 				command(async () => {
 					const model = agentModel();
@@ -1710,6 +1748,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			close() {
 				closing ??= (async () => {
 					stopInbox();
+					// A `!` command still running is aborted and recorded as cancelled, as pi does on exit.
+					await shells.close();
 					unsubscribeRegistry();
 					await reconcileChain;
 					// The page loses its source with the Harness; a /trace in the next session starts a new one.

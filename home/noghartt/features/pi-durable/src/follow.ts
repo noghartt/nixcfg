@@ -10,6 +10,7 @@ import { getAgentDir, initTheme, SettingsManager } from "#pi/index.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { readInboxFailures, sendToSession, withSession } from "./messaging.ts";
 import { UNRESTRICTED } from "./profiles.ts";
+import { parseShellInput } from "./shell.ts";
 import type { DurableView, Notice } from "./runtime.ts";
 import { takeHandoff } from "./rex.ts";
 import { isSessionOpen, readMeta } from "./sessions.ts";
@@ -112,6 +113,10 @@ export async function runFollow(argv: readonly string[]): Promise<number> {
 				const command = /^\/(\S+)/u.exec(trimmed)?.[1];
 				if (command !== undefined && (MAIN_COMMANDS.has(command) || command === "notices")) {
 					return notify("info", `/${command} runs in the main pane; here, prompts, skills and templates go to this branch, /quit closes.`);
+				}
+				// Output streams only in the process that runs a command, and an inbox file would run it again after a crash.
+				if (parseShellInput(trimmed) !== undefined) {
+					return notify("info", "! commands run in the main pane (/switch shows this branch there); here, prompts go to this branch.");
 				}
 				if (trimmed) send(trimmed, "steer");
 			},
