@@ -48,6 +48,7 @@ import { type BtwProgress, runBtw } from "./btw.ts";
 import { createBtwTools } from "./btw-tools.ts";
 import { inRex } from "./rex.ts";
 import { Approvals } from "./approvals.ts";
+import { Checkpoints, pointsTree, type RewindMode, type RewindTree } from "./checkpoints.ts";
 import {
 	configureHarnessHttp,
 	createCodingRegistry,
@@ -70,7 +71,7 @@ import {
 	runNext,
 	setGoal,
 } from "./goals.ts";
-import type { Host } from "./host.ts";
+import { type Host, requireHarness } from "./host.ts";
 import { Hooks } from "./hooks.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
@@ -282,6 +283,13 @@ export interface DurableController {
 	peek(id: ConversationId, on: (view: ConversationView) => void): Promise<(() => void) | undefined>;
 	/** A fork of the shown branch at its end, switched to. */
 	clone(): Promise<void>;
+	/** /rewind's selector: the shown conversation's user messages, each with the tracked files changed after it. */
+	rewindTree(): Promise<RewindTree | undefined>;
+	/**
+	 * Put the tracked files back as they were just before a user message (`src/checkpoints.ts`): in place (`code`), or
+	 * on the branch `navigate` would continue on (`both`), whose message text comes back for the editor.
+	 */
+	rewind(nodeId: string, mode: RewindMode): Promise<string | undefined>;
 	/** Label a tree node (an entry ID), or clear its label. */
 	setLabel(nodeId: string, label: string | undefined): Promise<void>;
 	/** Label the newest entry of the shown conversation. */
@@ -617,6 +625,15 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			harness: () => host.harness,
 		});
 		registry.install(schedules.extension);
+		// File checkpoints for /rewind. After everything that may rewrite a call's arguments, so its beforeTool hook sees
+		// what the tool runs with.
+		const checkpoints = new Checkpoints({
+			directory: location.directory,
+			env: envs.env,
+			harness: () => requireHarness(host),
+			approvals,
+		});
+		registry.install(checkpoints.extension);
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -745,6 +762,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		report = (error) => notice("warning", error instanceof Error ? error.message : String(error));
 		for (const error of pendingReports) report(error);
 		mcpNotice = notice;
+		checkpoints.notice = notice;
 		for (const [level, message] of pendingNotices.splice(0)) notice(level, message);
 		{
 			const pool = accounts.pool;
@@ -1496,6 +1514,36 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					await fork(current, last.id);
 					notice("info", `Cloned into ${current.id === ROOT_CONVERSATION_ID ? "main" : `branch ${current.id}`}.`);
 				}).then(() => {}),
+			rewindTree: () =>
+				command(async () => {
+					if (await isSubagent(current.id)) {
+						throw new Error("A subagent's conversation is rewound from its parent's: switch to main or a branch");
+					}
+					return pointsTree(await checkpoints.points(current, context));
+				}),
+			rewind: (nodeId, mode) =>
+				command(async () => {
+					const source = current;
+					if ((await opened.snapshot(LiveDoc, source.id, context))?.run !== undefined) {
+						throw new Error("Stop the turn first (Esc): files are not restored under a working agent");
+					}
+					if (await backgroundBusy(opened, source.id, context)) {
+						throw new Error("A background subagent of this conversation is still working: /stop it or wait, then rewind");
+					}
+					const result = await checkpoints.rewind(
+						{
+							conversation: source,
+							at: Number(nodeId) as EntryId,
+							mode,
+							...(mode === "both" ? { branch: () => continueAt(nodeId) } : {}),
+						},
+						context,
+					);
+					notice(result.status === "refused" ? "warning" : "info", result.message);
+					if (result.status !== "done") return undefined;
+					if (result.next !== undefined) await show(result.next);
+					return result.text;
+				}),
 			rename: (name) =>
 				command(async () => {
 					await writeMeta(location.directory, { name });
@@ -1869,6 +1917,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		}
 		requestGoal();
 		todoFollow.request();
+		// A file restore a crash cut short is finished before anything runs on half-restored files.
+		const restored = await checkpoints
+			.recover(context)
+			.catch((error: unknown) => `A file restore was interrupted and could not be finished: ${error instanceof Error ? error.message : String(error)}`);
+		if (restored !== undefined) notice("warning", restored);
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		requestDrain();

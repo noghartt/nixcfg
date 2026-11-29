@@ -42,7 +42,7 @@ skill (unless `enableSkillCommands` is off). `@` completes file paths through `f
 is shown as Pi's collapsed skill card; the expand key opens it, as it does tool output.
 Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
-Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
+Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/rewind`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
 `/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
@@ -160,6 +160,9 @@ finished everything. `/todo` shows and edits the todo list the agent plans its w
 
 **Schedules.** See Schedules below: `/schedule every 30m <prompt>` (or `at`, `in`, `cron`) sends a prompt to the
 shown conversation at a time or on a recurrence, durably across restarts.
+
+**Rewind.** See Checkpoints and rewind below: `/rewind` puts the files the agent changed, the conversation, or
+both back to how they were before an earlier message.
 
 **Status.** `/status` (`src/status.ts`) shows, in place of the editor (r reloads):
 
@@ -702,6 +705,125 @@ through `openDurable`, on a project's `.pi/hooks.json`: nothing runs before `/tr
 back (`submit` resolves false), a sent one carries the hook's context, SessionEnd hears the close's reason, and a
 reopened session and one `/new` opened get their `resume` and `clear` context.
 
+## Checkpoints and rewind
+
+After Claude Code's checkpoints (`src/checkpoints.ts`): every file the agent changes is kept before and after the
+change, and `/rewind` puts the code, the conversation, or both back to how they were before an earlier message. Codex
+removed its undo and Antigravity's CLI rewinds only the chat, so restoring the files is the point.
+
+**What is tracked.** Calls of `write` and `edit`, the only Durable coding tools that change files, whoever issues them
+(the model, a code mode script). Not tracked: anything a command does through `bash`, the user's own `!` commands, MCP
+tools, and edits made outside pi-durable; the selector and every restore notice say so. A file larger than 10 MB
+(`MAX_FILE_BYTES`), a directory in a file's place, or a file that cannot be read is recorded as untracked with its
+reason and a warning notice, and never restored.
+
+**Capture.** One Durable extension (`pi-durable-checkpoints`) with two hooks on the tool task. It is installed after
+every extension that may rewrite a call's arguments (the profile's hook, user hooks) and right before the spill
+extension, so its `beforeTool` sees the arguments the tool runs with.
+
+- `beforeTool` resolves the call's `path` as the tool will (then canonically, as Durable's file mutation queue keys
+  files, so one file reached through a symlinked directory has one history), reads the file through the conversation's
+  `ExecutionEnv` (`ExecutionEnvs.env`: this machine, a worktree, or an sbx sandbox), stores the content as a blob, and
+  records the pre-image against the call's task in the conversation document `pi-durable.file-captures`. Durable hooks
+  have no commit of their own, so the hook commits through the Harness; it runs before the call's intent is committed,
+  so a rerun after a crash records what is there then, and it never runs once the tool may have written.
+- `afterTool` runs on every result the tool task writes, also an abort's or an interruption's. It reads the file again,
+  stores that blob, and in one commit removes the capture and writes the change into `pi-durable.files`. A call that
+  failed or wrote the same content leaves no history.
+- A capture that fails (an unreadable environment, a commit refused while closing) is a warning notice; the edit is not
+  refused because its checkpoint failed.
+
+**Blobs.** Contents live on this machine in `<session dir>/file-history/<sha256>`, also for files in a sandbox:
+content-addressed, so a version is stored once however often it recurs, written through a rename, mode 0600 in a 0700
+directory since edited files can hold secrets. Nothing prunes them: they go when the session directory goes (a
+session nobody wrote to is deleted on close; others stay until removed by hand). The cost is one copy of every
+version of every edited file, pre-image and post-image, so about the sum of the sizes of all versions the agent
+produced, plus each file's original; `du -sh <session dir>/file-history` shows it.
+
+**The model.** `pi-durable.files` is a rewindable conversation document with `fork: "asOf"`. It maps each tracked
+file, keyed by environment and path (`ExecutionEnv.id`, `node:local` or `sbx:<provider>:<id>`, and the canonical
+absolute path there), to `before`, the list of its pre-images, one per change, oldest first, and `current`, its content
+after the latest change; a hash names a blob and `null` means the file does not exist.
+
+- Rewindable, so the file state as of any entry is `snapshotAsOf()`, with no bookkeeping of our own per message.
+  `fork: "asOf"`, so a branch (`/fork`, `/tree`, `/rewind`) starts with the file state of its fork point and rewinds
+  through its inherited history as through its own.
+- A rewind to message M wants what each file held just before M. With `k` the changes counted as of M (the length of
+  `before` in `snapshotAsOf(M)`, 0 for a file not tracked yet), that is `now.before[k]`: the pre-image of the first
+  change after M. A file with no change after M is left alone.
+- Why a list and not `snapshotAsOf(M).current ?? origin`: the post-image of the last change before M is the file's
+  content at M only if nothing outside the agent touched it in between. A pre-image is read right before the call, so
+  it holds whatever happened since the change before: the user's own edit between two prompts, a formatter run
+  through bash. Rewinding to the second prompt therefore keeps the user's edit instead of silently replacing it with
+  the agent's older version. The price: an untracked change made after M and then edited over by the agent (a `sed`
+  through bash, then an `edit`) is part of what is restored, which is the stated limit for bash anyway.
+- A code-only restore is itself recorded as a change of each file it wrote (the content it replaced joins `before`),
+  so a later rewind to a message between the restore's target and now finds the state there: rewinding back and then
+  forward again works.
+- The document takes one small delta per change and a full base every 128 deltas; bases of a rewindable document are
+  never reclaimed, and each holds every file's list, so they are kept few.
+
+**Subagents.** A subagent without isolation works in its parent's directory, so each of its changes is written into its
+own document and, in the same commit, into every ancestor's up to the first conversation with its own worktree or
+sandbox (`sharers`, by `pi-durable.identity`'s `parent`, `worktree` and `sandbox`; swarm members follow the same rule).
+The changes land in the parent's history in commit order with its own, so rewinding main to a message before a
+`subagent` or `parallel` call restores what the children wrote, background ones included. A subagent isolated in a
+worktree or a sandbox changes its own checkout and is outside its parent's rewind: its work comes back as a git branch.
+
+**`/rewind`** is a session command. It opens pi's tree selector under the `/fork` header (`branchTree`) on a chain of
+the shown conversation's user messages (`pi.user` entries of its visible history, inherited ones included), the newest
+selected, each labelled with how many tracked files changed after it (`2 files changed`; the label editor is off
+here). Enter on a message offers, for the state just before it:
+
+- **Restore code and conversation**: the branch `/fork` would continue on (the one ending just before the message,
+  else a fork there), shown, with the message's text in the editor, and the files restored. The original conversation
+  keeps its history.
+- **Restore conversation**: exactly `/fork` on that message; files stay as they are.
+- **Restore code**: the files are restored and the conversation goes on. A passive `pi-durable.rewind` entry (a write
+  submission, as a profile switch's) tells the model which files were restored to which point and to read them again;
+  the transcript shows it as a collapsed `files restored` card.
+
+With no tracked file changed after the message only the conversation is offered. `/rewind` is refused in a subagent's
+conversation (its edits are in its parent's history), and a restore of files is refused while the conversation has a
+run or one of its background subagents works: files are not restored under a working agent. A branch made by `/fork` alone, or the
+original after a rewind onto a branch, has a history that no longer matches the disk; rewinding there finds the
+differences as outside changes and asks.
+
+Double Esc is not bound to it. Pi has a `doubleEscapeAction` setting (`tree`, `fork` or `none`) for double Escape
+with an empty editor, so the key belongs to that setting, which pi-durable does not implement, and Esc here aborts
+the run.
+
+**Safety.** A restore first reads every file it would change (storing what it finds as a blob, so what an overwrite
+replaces is still in the file history). A file already as wanted is left alone; one whose content is what the history
+last recorded is restored; any other was changed outside this conversation (by the user, a shell command, another
+conversation). Those are listed in a dialog (`Approvals.choose`, a list in place of the editor as approvals are):
+overwrite them, keep them and restore the rest, or cancel. Without a dialog (no TUI) the restore is refused and nothing
+is touched; dismissing the dialog cancels. Restoring a file that did not exist deletes it (directories the agent's
+write created stay). Files tracked in another environment than the conversation's current one (the session's sandbox
+was attached or detached since) are listed as not restored.
+
+**Crash and reopen.** The capture's two commits bracket the tool call: a crash before intent reruns `beforeTool`, a
+crash during the call ends it with Durable's `interrupted` result, whose `afterTool` records what the file holds, and
+the capture's removal and the history's change are one commit, so nothing is recorded twice. A capture whose call
+never recorded a result (cut off past Durable's restart limit, where hooks are skipped) is settled on the next open
+from what the file holds then. A restore writes its plan (the files, what each should hold, what each held when
+planned) to the session document `pi-durable.restore` before the first write, and one commit records the outcome
+(the histories' new contents, the model's entry) and removes the plan. On reopen, before recovered work resumes,
+`Checkpoints.recover` finishes a plan still there: a file already as wanted is done, one still as planned is written,
+one changed meanwhile is kept and named, and a warning notice says what was done and where its branch is. A crash
+between making the branch and writing the plan leaves an empty branch and untouched files.
+
+Tests (`tests/checkpoints.test.ts`) run a Harness with the coding tools, the orchestration and the checkpoint hooks on
+a temp checkout, the faux model scripted in order: edits across two prompts and a code-only rewind to each (blobs, the
+counts, the model's entry and the next request carrying it, the file the agent created removed, then forward again), a hand edit between two prompts
+surviving a rewind to the second, a code-and-conversation rewind onto a branch with the message as its draft and that
+branch rewinding through inherited history, a plain fork starting with its fork point's files, an outside change
+refused without a dialog and then cancelled, kept and overwritten, a non-isolated subagent's edit restored by main's
+rewind (and `sharers` stopping at a worktree), a file too large to keep, a restore cut off after its first write and
+finished on reopen with a file changed meanwhile reported, a call cut off after its write recorded by its `interrupted`
+result on reopen, a leftover capture settled, the capture seeing arguments an
+earlier hook rewrote, capture and restore inside an sbx sandbox (the fake provider), and `/rewind` through `openDurable`.
+
 ## Trace
 
 A web view of how a session is going (`src/trace.ts`, `src/trace-entries.ts`, `src/trace-server.ts`,
@@ -876,7 +998,7 @@ read-only reader seeing a branch's new turn.
 `~/.config/pi/agent/experimental/durable-sessions/<cwd-hash>/<session>/`: `session.sqlite`
 plus `meta.json` (directory, name, first message, message count, the branch last shown,
 which a reopen returns to, and the live status the dashboard reads), `inbox/` (messages from
-other sessions) and `worktrees/` (isolated subagents' checkouts). One process holds a session at a time; a lock left by a crash
+other sessions), `worktrees/` (isolated subagents' checkouts) and `file-history/` (file checkpoints, see Checkpoints and rewind). One process holds a session at a time; a lock left by a crash
 goes stale after 10 s. A session nobody wrote to is deleted on close, as `pi` only saves a
 session after its first message. `/resume` (also `--session <dir>`) and `/new` close the
 open session and reopen; its running work stays pending for the next open. Sessions from
@@ -1146,8 +1268,9 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   process checks). Session commands are never filtered: `/model`, `/thinking`, `/profiles`,
   `/agents`, `/switch`, `/tree`, `/fork`, `/clone`, `/stop`, `/reload`, `/trust`, `/quit`, `/new`,
   `/resume`, `/name`, `/session`, `/copy`, `/compact`, `/label`, `/notices`, `/tasks`, `/status`,
-  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue`, `/todo`, `/schedule` (a prompt `/queue`
-  holds is checked like a typed one, when it is queued; a schedule's when it is made and at each fire). Tools: the conversation's Durable
+  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue`, `/todo`, `/schedule`, `/hooks`, `/rewind`
+  (a prompt `/queue` holds is checked like a typed one, when it is queued; a schedule's when it is made and at each
+  fire). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
   MCP resource tools stay while some server the session has passes every layer, and list, read and
@@ -1232,7 +1355,9 @@ agent (stored as `profile`, the name it had before profiles meant capability set
 sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
 waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
 subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue),
-`pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), `pi-durable.hook-loop` per conversation (how many answers in a row its Stop hooks blocked, see Hooks), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
+`pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), `pi-durable.hook-loop` per conversation (how many answers in a row its Stop hooks blocked, see Hooks),
+`pi-durable.files` (rewindable) and `pi-durable.file-captures` per conversation (Checkpoints and rewind, defined in
+`src/checkpoints.ts`), and the session-wide `pi-durable.restore` (the same), `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
 ## MCP

@@ -17,6 +17,7 @@ import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import { PROMPT_CONTEXT, STOP_CONTINUATION } from "./hooks.ts";
+import { REWIND_KIND, type RewindNoteData } from "./checkpoints.ts";
 import { isInput, userText } from "./runtime.ts";
 import { SHELL_KIND, type ShellData, shellCard } from "./shell.ts";
 import {
@@ -260,6 +261,13 @@ export class Transcript {
 			// A SessionStart hook's context, or a Stop hook loop let go: a hook's words, collapsed.
 			const data = entry.data as HookNoteData;
 			this.#addNote(data.title, data.text);
+		} else if (entry.kind === REWIND_KIND && entry.data !== undefined) {
+			// What a code-only rewind put back; the model reads a longer note.
+			const data = entry.data as RewindNoteData;
+			const note = new NoteComponent(data.title, data.text, this.#expanded, { lines: 3 });
+			this.#summaries.push(note);
+			this.chat.addChild(new Spacer(1));
+			this.chat.addChild(note);
 		} else if (entry.kind === PROFILE_KIND && entry.data !== undefined) {
 			// A switch is a marker, not something the user typed.
 			const data = entry.data as ProfileSwitchData;
