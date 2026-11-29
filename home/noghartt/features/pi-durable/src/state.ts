@@ -221,3 +221,65 @@ export const MESSAGE_KIND = "pi-durable.message";
 
 /** What the TUI shows for a report or message input. */
 export type NoteData = { from: string; text: string; conversationId?: number; session?: string };
+
+/** A /goal input: the directive that starts work on a goal, or a continuation carrying the evaluator's reason. */
+export const GOAL_KIND = "pi-durable.goal";
+/** A goal's ending (achieved, impossible) or pause, recorded in the transcript; not an input. */
+export const GOAL_RESULT_KIND = "pi-durable.goal-result";
+
+/** What the TUI shows for a goal input or result: a title line, and the text it expands to. */
+export type GoalNoteData = { title: string; text: string; condition?: string };
+
+export type GoalStatus = "active" | "paused" | "achieved" | "impossible" | "cleared";
+export type GoalVerdict = "met" | "not_met" | "impossible";
+
+/**
+ * A conversation's goal (/goal, `src/goals.ts`): a completion condition an evaluator checks after every run that
+ * answered, sending the agent back to work until it holds. Ended goals stay as the last one until another is set.
+ */
+export type GoalState = {
+	/** Which goal this is (its set time); a verdict for a goal since replaced or cleared is dropped. */
+	id?: number;
+	condition?: string;
+	status?: GoalStatus;
+	/** When it was set, or when a reopen resumed it (the counters restart then). */
+	setAt?: number;
+	/** Runs evaluated since `setAt`. */
+	turns: number;
+	/** Evaluated runs in a row that used no tools; the stall guard pauses the goal at `STALL_RUNS`. */
+	streak: number;
+	/** The conversation's total spend when it was set, so status shows the spend since. */
+	costBaseline: number;
+	/** The evaluator's spend on this goal; also added to the conversation's `pi.usage`. */
+	evaluatorCost: number;
+	verdict?: GoalVerdict;
+	reason?: string;
+	/** When it ended (achieved, impossible, cleared). */
+	endedAt?: number;
+};
+
+export const Goal = defineDoc<GoalState>({
+	kind: "pi-durable.goal",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ turns: 0, streak: 0, costBaseline: 0, evaluatorCost: 0 }),
+	checkpointWhen: () => false,
+});
+
+/** One /queue message: what the user typed, for display, and what is sent (skills, templates, references expanded). */
+export type QueuedItem = { id: number; text: string; content: string; added: number };
+
+/** A conversation's queued prompts (/queue): each runs as its own prompt once the conversation has finished everything. */
+export type QueueState = { items: QueuedItem[]; next: number };
+
+export const Queue = defineDoc<QueueState>({
+	kind: "pi-durable.queue",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: [], next: 1 }),
+	checkpointWhen: () => false,
+});

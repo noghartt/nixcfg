@@ -120,6 +120,8 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [x] `/swarm` members on other models than the coordinator (required profile, model-picking guide) and Antigravity members (agy runs per mention)
 - [ ] Verify a mixed `/swarm` for real: Fable coordinator, Sonnet/Codex authors, a Codex or Opus verifier, a Gemini member through agy
 - [ ] `/swarm` follow-ups: board channels, forked workers, uncommitted changes in worktrees, workers adding helpers
+- [x] `pi-durable` `/goal` (evaluator-judged completion condition, continued through an `afterRun` hook task, stall guard, footer indicator) and `/queue` (prompts that run once the conversation finished everything) (`docs/pi-durable.md` Goals and the queue)
+- [ ] Try `pi-durable` `/goal` with a real model: a condition met after a few turns, `PI_DURABLE_GOAL_MODEL` on a cheaper model, Esc mid-loop and resume, a background subagent deferring evaluation
 - [x] `pi-durable` trace viewer: `/trace` and `pi-durable trace [session]` serve a live web timeline of agents, tasks, transcripts and interactions (`docs/pi-durable.md` Trace)
 - [ ] Trace viewer: try `/trace` from the TUI on a real swarm (browser opening, follow while it runs, a /resume stopping it)
 - [ ] `pi-durable` headless mode (`run "<prompt>"`, resumable) for unattended jobs

@@ -10,6 +10,13 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `/goal <condition>`, after Claude Code's: the agent keeps working, run after run,
+  until an evaluator model (`PI_DURABLE_GOAL_MODEL` or the conversation's) judges the condition met or impossible;
+  a durable `afterRun` hook task sends it back with the evaluator's reason, a stall guard pauses after three runs
+  without tools, Esc pauses, `/goal clear` ends it, and the footer shows `◎ goal 4m · 3 turns`. `/queue <message>`
+  holds a prompt until the conversation has finished everything (run, goal, background subagents) and runs each as
+  its own prompt (`/queue run|drop <n>|clear`, `⧗ n queued`) (`docs/pi-durable.md` Goals and the queue).
+
 - **home/noghartt/pi-durable**: `/tree` and `/fork` take Shift+P to peek at a node's branch live in an
   overlay above the session, and, inside Rex, Shift+S / Shift+W to continue from the node in a split
   or a new tab without switching. The pane runs `pi-durable follow`, which shows the branch from the

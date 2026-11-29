@@ -53,6 +53,19 @@ import {
 	ExecutionEnvs,
 	findInitialAgentModel,
 } from "./harness-setup.ts";
+import {
+	backgroundBusy,
+	CLEAR_WORDS,
+	clearGoal,
+	createGoals,
+	describeGoal,
+	describeQueue,
+	editQueue,
+	enqueue,
+	resumeGoal,
+	runNext,
+	setGoal,
+} from "./goals.ts";
 import type { Host } from "./host.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
@@ -78,7 +91,8 @@ import {
 	setSessionSandbox,
 } from "./sandbox.ts";
 import { createSandboxTools } from "./sandbox-tools.ts";
-import { Background, Identity, Labels, SessionSandbox } from "./state.ts";
+import { Background, Goal, type GoalState, Identity, Labels, Queue, SessionSandbox } from "./state.ts";
+import { resolveCliModel } from "#pi/core/model-resolver.js";
 import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
@@ -158,6 +172,10 @@ export interface DurableView {
 	readonly activity: readonly ActivityItem[];
 	/** The Claude account requests go to; set only with more than one account (`pi-durable accounts`). */
 	readonly account?: string;
+	/** The shown conversation's goal while it is pursued (active or paused), for the footer. */
+	readonly goal?: GoalState;
+	/** The shown conversation's /queue, as typed, oldest first. */
+	readonly queued?: readonly string[];
 }
 
 export interface DurableViewSource {
@@ -260,6 +278,10 @@ export interface DurableController {
 	sandboxKinds(): readonly string[];
 	/** The URL of this session's trace viewer (/trace), started on first use. */
 	trace(): Promise<string>;
+	/** /goal: "" shows it, a clear word (`CLEAR_WORDS`) clears it, anything else sets it and starts work on it. */
+	goal(argument: string): Promise<void>;
+	/** /queue: "" lists it, `clear`, `drop <n>`, `run`, anything else queues a prompt. */
+	queue(argument: string): Promise<void>;
 }
 
 export type LoginTarget =
@@ -412,6 +434,15 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		});
 		mcp = servers;
 		servers.start();
+		// /goal's evaluator: PI_DURABLE_GOAL_MODEL (as --model takes it), else each conversation's own model.
+		const goalModel = process.env.PI_DURABLE_GOAL_MODEL?.trim();
+		let goalEvaluator: ModelRef | undefined;
+		if (goalModel) {
+			const resolved = resolveCliModel({ cliModel: goalModel, modelRuntime });
+			if (resolved.model !== undefined) goalEvaluator = { provider: resolved.model.provider, modelId: resolved.model.id };
+			else pendingNotices.push(["warning", `PI_DURABLE_GOAL_MODEL: cannot resolve ${goalModel}; /goal uses the conversation's model`]);
+		}
+		registry.install(createGoals({ evaluator: () => goalEvaluator }));
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -541,11 +572,53 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		let closing: Promise<void> | undefined;
 		/** The /trace server, started by the first /trace and stopped with the session. */
 		let traceServer: Promise<TraceServer> | undefined;
+		// The shown conversation's goal and queue (src/goals.ts), for the footer. App documents are not in the view, so
+		// they are read after each change of it and after the commands that write them; a goal ending is said as a notice.
+		let goalSeen: { conversation: ConversationId; id?: number; status?: string } | undefined;
+		let goalRun: Promise<void> | undefined;
+		let goalAgain = false;
+		const refreshGoal = async (): Promise<void> => {
+			const id = current.id;
+			const goal = await opened.snapshot(Goal, id, context);
+			const queue = await opened.snapshot(Queue, id, context);
+			if (id !== current.id) return;
+			const previous = goalSeen;
+			goalSeen = { conversation: id, ...(goal?.id === undefined ? {} : { id: goal.id }), ...(goal?.status === undefined ? {} : { status: goal.status }) };
+			if (previous?.conversation === id && previous.id === goal?.id && previous.status !== goal?.status && goal?.condition !== undefined) {
+				if (goal.status === "achieved") notice("info", `Goal achieved: ${goal.condition}${goal.reason === undefined ? "" : ` (${goal.reason})`}`);
+				else if (goal.status === "impossible") notice("warning", `Goal judged impossible: ${goal.reason ?? goal.condition}`);
+				else if (goal.status === "paused") {
+					notice("warning", `Goal paused (${goal.streak >= 3 ? `${goal.streak} turns without tools` : (goal.reason ?? "")}); a message resumes it, /goal clear drops it.`);
+				}
+			}
+			const pursued = goal?.status === "active" || goal?.status === "paused" ? goal : undefined;
+			const queued = queue?.items.map((item) => item.text) ?? [];
+			if (JSON.stringify(pursued) !== JSON.stringify(state.goal) || JSON.stringify(queued) !== JSON.stringify(state.queued ?? [])) {
+				update({ goal: pursued, queued } as Partial<DurableView>);
+			}
+		};
+		const requestGoal = (): void => {
+			if (closing !== undefined) return;
+			if (goalRun !== undefined) {
+				goalAgain = true;
+				return;
+			}
+			goalRun = refreshGoal()
+				.catch((error) => report(error))
+				.finally(() => {
+					goalRun = undefined;
+					if (goalAgain) {
+						goalAgain = false;
+						requestGoal();
+					}
+				});
+		};
 		const watchConversation = (watch: ConversationWatch): void =>
 			follow<ConversationView>(watch, (value) => {
 				if (watch !== conversation) return;
 				update({ conversation: value });
 				requestActivity();
+				requestGoal();
 			});
 		watchConversation(conversation);
 
@@ -725,6 +798,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			await previous.stop();
 			watchConversation(nextWatch);
 			update({ conversation: nextWatch.value });
+			requestGoal();
 			await writeMeta(location.directory, { current: next.id });
 		};
 		const fork = async (from: Conversation, at: EntryId): Promise<void> => {
@@ -834,6 +908,25 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			return withText({ next });
 		};
 
+		/** A prompt's content as sent: skills, templates and references expanded, once it may be sent at all. */
+		const expandPrompt = async (to: Conversation, text: string): Promise<string> => {
+			// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
+			const target = await sandboxTarget(opened, to.id, context);
+			if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
+			// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
+			await servers.beforePrompt();
+			return REFERENCE_HINT.test(text) ? await expandReferences(resources.expandInput(text), host) : resources.expandInput(text);
+		};
+		const countMessage = async (text: string): Promise<void> => {
+			const known = await readMeta(location.directory);
+			await writeMeta(location.directory, {
+				messageCount: (known.messageCount ?? 0) + 1,
+				...(known.firstMessage === undefined ? { firstMessage: oneLine(text).slice(0, 200) } : {}),
+			});
+		};
+		const isSubagent = async (id: ConversationId): Promise<boolean> =>
+			(await records()).find((candidate) => candidate.id === id)?.owner !== undefined;
+
 		/** The user's prompt to `to`: the shown conversation, or a branch a `pi-durable follow` pane talks to. */
 		const prompt = async (
 			to: Conversation,
@@ -841,14 +934,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			whenBusy: "steer" | "followUp",
 			requestId?: string,
 		): Promise<void> => {
-			// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
-			const target = await sandboxTarget(opened, to.id, context);
-			if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
-			// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
-			await servers.beforePrompt();
-			const expanded = REFERENCE_HINT.test(text)
-				? await expandReferences(resources.expandInput(text), host)
-				: resources.expandInput(text);
+			const expanded = await expandPrompt(to, text);
 			watchAnswer(
 				await to.submit(
 					{ type: "input", content: expanded, whenBusy, ...(requestId === undefined ? {} : { requestId }) },
@@ -1145,6 +1231,56 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					throw error;
 				}
 			},
+			goal: (argument) =>
+				command(async () => {
+					const text = argument.trim();
+					if (!text) {
+						const goal = await opened.snapshot(Goal, current.id, context);
+						notice("info", describeGoal(goal, totalCost(await opened.snapshot(UsageDoc, current.id, context)), Date.now()));
+						return;
+					}
+					if ((CLEAR_WORDS as readonly string[]).includes(text.toLowerCase())) {
+						notice("info", await clearGoal(current, Date.now(), context));
+						requestGoal();
+						return;
+					}
+					if (await isSubagent(current.id)) throw new Error("A subagent's conversation cannot take a goal; switch to main or a branch");
+					const target = await sandboxTarget(opened, current.id, context);
+					if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
+					await servers.beforePrompt();
+					const { message, submission } = await setGoal(current, opened, text, Date.now(), context);
+					notice("info", message);
+					const admitted = await opened.submission(submission, context);
+					if (admitted !== undefined) watchAnswer(admitted);
+					await countMessage(`/goal ${text}`);
+					requestGoal();
+				}).then(() => {}),
+			queue: (argument) =>
+				command(async () => {
+					const text = argument.trim();
+					const drop = /^drop\s+(\d+)$/iu.exec(text);
+					if (!text) {
+						const goal = await opened.snapshot(Goal, current.id, context);
+						const idle = (await opened.snapshot(LiveDoc, current.id, context))?.run === undefined;
+						const paused = idle && goal?.status !== "active" && !(await backgroundBusy(opened, current.id, context));
+						notice("info", describeQueue(await opened.snapshot(Queue, current.id, context), paused));
+					} else if (text.toLowerCase() === "clear") notice("info", await editQueue(current, "clear", context));
+					else if (drop !== null) notice("info", await editQueue(current, { drop: Number(drop[1]) }, context));
+					else if (text.toLowerCase() === "run") {
+						const sent = await runNext(current, opened, context);
+						notice("info", sent === undefined ? "The queue is empty" : `Sent the next queued message: ${oneLine(sent).slice(0, 120)}`);
+					} else {
+						const content = await expandPrompt(current, text);
+						const sent = await enqueue(current, opened, text, content, Date.now(), context);
+						await countMessage(text);
+						if (sent) notice("info", "Nothing to wait for: sent now.");
+						else {
+							const count = (await opened.snapshot(Queue, current.id, context))?.items.length ?? 0;
+							notice("info", `Queued (${count} waiting); it runs once this conversation has finished everything.`);
+						}
+					}
+					requestGoal();
+				}).then(() => {}),
 		};
 
 		const savedModel = agentOf(state.conversation).model;
@@ -1180,6 +1316,15 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const problem = sessionSandboxProblem(await opened.snapshot(SessionSandbox, context));
 			if (problem !== undefined) notice("warning", problem);
 		}
+		// A goal still pursued when the session closed goes on, with its time, turns and spend counted from now.
+		for (const summary of state.conversations) {
+			const goal = await opened.snapshot(Goal, summary.id, context);
+			if (goal?.status !== "active" && goal?.status !== "paused") continue;
+			const handle = await opened.conversation(summary.id, context);
+			const baseline = totalCost(await opened.snapshot(UsageDoc, summary.id, context));
+			if (handle !== undefined) await resumeGoal(handle, Date.now(), baseline, context);
+		}
+		requestGoal();
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
@@ -1221,6 +1366,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					await graphWatch.stop();
 					await scanning;
 					await activityRun;
+					await goalRun;
 					// The dashboard shows a closed session without live status.
 					await writeMeta(location.directory, { live: undefined }).catch(() => {});
 					// The TUI is gone by now, so anything left behind is said on stderr.

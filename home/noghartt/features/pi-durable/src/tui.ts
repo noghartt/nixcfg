@@ -57,6 +57,7 @@ import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
 import { inRex, openFollower, type RexPlacement, RexStatus } from "./rex.ts";
 import { PeekComponent } from "./peek.ts";
 import { BtwComponent } from "./btw.ts";
+import { CLEAR_WORDS, formatDuration } from "./goals.ts";
 import { DashboardComponent, type DashboardRow } from "./dashboard.ts";
 import { ReportPanel, StatusComponent } from "./status.ts";
 import { validAccountName } from "./accounts.ts";
@@ -377,7 +378,7 @@ export class DurableTui {
 		this.#transcriptView.apply(view.conversation);
 		this.#syncTasks(view.tasks);
 		this.#syncActivity(view.activity);
-		this.#syncQueue((view.conversation.docs["pi.inbox"] ?? { items: [] }) as InboxState);
+		this.#syncQueue((view.conversation.docs["pi.inbox"] ?? { items: [] }) as InboxState, view.queued ?? []);
 		this.#syncNotices(view);
 		this.#editor.borderColor = theme.getThinkingBorderColor(agentOf(view.conversation).thinkingLevel ?? "off");
 		this.#syncStatus(live);
@@ -448,13 +449,18 @@ export class DurableTui {
 		}
 	}
 
-	#syncQueue(inbox: InboxState): void {
+	#syncQueue(inbox: InboxState, queued: readonly string[]): void {
 		this.#queue.clear();
 		for (const item of inbox.items) {
 			const text =
 				item.mode === "write" ? `<${String(item.entry.kind)}>` : userText(item.content as UserMessage["content"]);
 			this.#queue.addChild(new TruncatedText(theme.fg("muted", `[${item.mode}] ${text}`), 1, 0));
 		}
+		// /queue: prompts that wait until the conversation has finished everything.
+		for (const [index, text] of queued.slice(0, 3).entries()) {
+			this.#queue.addChild(new TruncatedText(theme.fg("muted", `[queued ${index + 1}] ${text.replace(/\s+/gu, " ")}`), 1, 0));
+		}
+		if (queued.length > 3) this.#queue.addChild(new TruncatedText(theme.fg("dim", `  … ${queued.length - 3} more (/queue lists them)`), 1, 0));
 	}
 
 	#syncNotices(view: DurableView): void {
@@ -523,7 +529,16 @@ export class DurableTui {
 		}
 		const name = view.session.name === undefined ? "" : ` • ${view.session.name}`;
 		const counts = this.#noticeCounts === "" ? "" : `${this.#noticeCounts}  `;
-		this.#footerStats.setText(counts + theme.fg("dim", `${stats.join(" ")}  ${view.session.cwd}${name}`));
+		const goal = view.goal;
+		const goalText =
+			goal === undefined
+				? ""
+				: theme.fg(
+						goal.status === "paused" ? "warning" : "accent",
+						`◎ goal ${goal.status === "paused" ? "paused" : formatDuration(Date.now() - (goal.setAt ?? Date.now()))} · ${goal.turns} turn${goal.turns === 1 ? "" : "s"}`,
+					) + "  ";
+		const queued = (view.queued?.length ?? 0) > 0 ? `${theme.fg("accent", `⧗ ${view.queued!.length} queued`)}  ` : "";
+		this.#footerStats.setText(counts + goalText + queued + theme.fg("dim", `${stats.join(" ")}  ${view.session.cwd}${name}`));
 		const account = view.account === undefined ? "" : ` (${view.account})`;
 		const model = agent.model === undefined ? "no model" : `${agent.model.provider}/${agent.model.modelId}${agent.model.provider === "anthropic" ? account : ""}`;
 		const shown = view.conversations.find((candidate) => candidate.id === view.conversation.conversation.id);
@@ -1167,6 +1182,28 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 			description: "Ask a quick side question about this conversation without steering it (no tools, not kept)",
 			argumentHint: "<question>",
 		},
+		{
+			name: "goal",
+			description: "Set a completion condition; the agent keeps working until an evaluator judges it met (bare: status)",
+			argumentHint: "<condition> | clear",
+			getArgumentCompletions: (prefix) =>
+				CLEAR_WORDS.filter((word) => word.startsWith(prefix.toLowerCase())).map((word) => ({
+					value: word,
+					label: word,
+					description: "Clear the goal",
+				})),
+		},
+		{
+			name: "queue",
+			description: "Queue a prompt to run once this conversation has finished everything (bare: list)",
+			argumentHint: "<message> | run | drop <n> | clear",
+			getArgumentCompletions: (prefix) =>
+				[
+					{ value: "run", label: "run", description: "Send the next queued prompt now" },
+					{ value: "drop ", label: "drop", description: "Drop queued prompt <n> (as /queue lists them)" },
+					{ value: "clear", label: "clear", description: "Drop every queued prompt" },
+				].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+		},
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
 		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
 		{
@@ -1276,6 +1313,10 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 			case "btw":
 				if (!args) return controller.notify("info", "Usage: /btw <question>");
 				return showBtw(args);
+			case "goal":
+				return void controller.goal(args);
+			case "queue":
+				return void controller.queue(args);
 			case "status":
 				return showStatus();
 			case "trace":

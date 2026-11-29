@@ -50,6 +50,7 @@ let
     "swarm-board"
     "research"
     "btw"
+    "goals"
     "status"
     "limits"
     "accounts"

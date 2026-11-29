@@ -17,7 +17,7 @@ import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import { isInput, userText } from "./runtime.ts";
-import { MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
+import { GOAL_KIND, GOAL_RESULT_KIND, type GoalNoteData, MESSAGE_KIND, type NoteData, REPORT_KIND } from "./state.ts";
 
 /** The summary that replaced earlier context: collapsed to one line until expanded. */
 class CompactionComponent extends Box {
@@ -49,15 +49,23 @@ class CompactionComponent extends Box {
 	}
 }
 
-/** A report (a subagent's answer, a watcher's event) or another agent's message: collapsed to its first lines. */
+/**
+ * A report (a subagent's answer, a watcher's event), another agent's message, or a /goal card (the directive, a
+ * continuation with the evaluator's reason, the goal's end): collapsed to its first lines.
+ */
 class NoteComponent extends Box {
 	readonly #title: string;
 	readonly #text: string;
+	/** Shown only expanded: a goal continuation's condition. */
+	readonly #more: string | undefined;
+	readonly #lines: number;
 
-	constructor(kind: string, data: NoteData, expanded: boolean) {
+	constructor(title: string, text: string, expanded: boolean, options: { lines?: number; more?: string } = {}) {
 		super(1, 1, (text) => theme.bg("customMessageBg", text));
-		this.#title = `${kind === REPORT_KIND ? "report" : "message"} from ${data.from}`;
-		this.#text = data.text;
+		this.#title = title;
+		this.#text = text;
+		this.#more = options.more;
+		this.#lines = options.lines ?? 6;
 		this.setExpanded(expanded);
 	}
 
@@ -65,15 +73,19 @@ class NoteComponent extends Box {
 		this.clear();
 		this.addChild(new Text(theme.fg("customMessageLabel", theme.bold(`[${this.#title}]`)), 0, 0));
 		this.addChild(new Spacer(1));
-		const lines = this.#text.split("\n");
-		const shown = expanded || lines.length <= 6 ? this.#text : lines.slice(0, 6).join("\n");
+		const full = expanded && this.#more !== undefined ? `${this.#text}\n\n${this.#more}` : this.#text;
+		const lines = full.split("\n");
+		const limit = this.#lines;
+		const shown = expanded || lines.length <= limit ? full : lines.slice(0, limit).join("\n");
 		this.addChild(
 			new Markdown(shown, 0, 0, getMarkdownTheme(), { color: (text: string) => theme.fg("customMessageText", text) }),
 		);
 		if (shown !== this.#text) {
 			this.addChild(
-				new Text(theme.fg("dim", `… ${lines.length - 6} more lines (${keyText("app.tools.expand")} to expand)`), 0, 0),
+				new Text(theme.fg("dim", `… ${lines.length - limit} more lines (${keyText("app.tools.expand")} to expand)`), 0, 0),
 			);
+		} else if (!expanded && this.#more !== undefined) {
+			this.addChild(new Text(theme.fg("dim", `(${keyText("app.tools.expand")} shows the goal)`), 0, 0));
 		}
 	}
 }
@@ -216,7 +228,18 @@ export class Transcript {
 	#addEntry(entry: EntryRecord): void {
 		const message = entry.model?.[0];
 		if ((entry.kind === REPORT_KIND || entry.kind === MESSAGE_KIND) && entry.data !== undefined) {
-			const note = new NoteComponent(entry.kind, entry.data as NoteData, this.#expanded);
+			const data = entry.data as NoteData;
+			const note = new NoteComponent(`${entry.kind === REPORT_KIND ? "report" : "message"} from ${data.from}`, data.text, this.#expanded);
+			this.#summaries.push(note);
+			this.chat.addChild(new Spacer(1));
+			this.chat.addChild(note);
+		} else if ((entry.kind === GOAL_KIND || entry.kind === GOAL_RESULT_KIND) && entry.data !== undefined) {
+			const data = entry.data as GoalNoteData;
+			const continued = entry.kind === GOAL_KIND && data.condition !== undefined && data.condition !== data.text;
+			const note = new NoteComponent(data.title, data.text, this.#expanded, {
+				lines: 3,
+				...(continued || entry.kind === GOAL_RESULT_KIND ? { more: `Goal: ${data.condition ?? ""}` } : {}),
+			});
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);

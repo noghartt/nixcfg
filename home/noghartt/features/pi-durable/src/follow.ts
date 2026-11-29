@@ -28,7 +28,7 @@ const HELD_CHECK_MS = 3_000;
 const WHOLE_TRANSCRIPT = { min: 1_000_000, max: 1_000_000 };
 /** The session's own commands: they act on the main pane's process, so here they are refused rather than sent. */
 const MAIN_COMMANDS = new Set(
-	"model thinking tree fork clone agents stop profiles dashboard btw status trace accounts mcp swarm research sandbox label tasks compact new resume name session copy reload trust".split(" "),
+	"model thinking tree fork clone agents stop profiles dashboard btw goal queue status trace accounts mcp swarm research sandbox label tasks compact new resume name session copy reload trust".split(" "),
 );
 
 export async function runFollow(argv: readonly string[]): Promise<number> {

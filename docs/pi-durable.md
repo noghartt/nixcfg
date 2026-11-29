@@ -43,9 +43,9 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model.
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/agents`, `/stop`, `/profiles`,
-`/dashboard`, `/btw`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
-queues; Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
+queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
 `$EDITOR`, else nano) through pi's own `editInExternalEditor`; the saved text replaces the prompt,
 and an editor that fails or exits non-zero leaves it unchanged with a warning.
@@ -92,6 +92,10 @@ once answered) closes it and aborts a request still running. Nothing is written 
 transcript, so it costs the agent no context, is not replayed on a reopen, and its spend (shown
 in the panel) is missing from the usage ledger and `/status`.
 
+**Goals and the queue.** See the section below: `/goal <condition>` keeps the agent working until an
+evaluator model judges the condition met, and `/queue <message>` holds a prompt until the conversation has
+finished everything.
+
 **Status.** `/status` (`src/status.ts`) shows, in place of the editor (r reloads):
 
 - Accounts: Claude and ChatGPT subscription windows with bars and reset times, and the
@@ -104,6 +108,77 @@ in the panel) is missing from the usage ledger and `/status`.
 - Sessions: totals, projects, open and working, and this session's cost and conversations.
 - Claude fallback (only with more than one account, see Accounts): each account, the active one
   marked, free or limited/skipped until when.
+
+## Goals and the queue
+
+Both act at the end of a run, in one Durable extension (`src/goals.ts`, `pi-durable-goals`): an `afterRun` hook
+asks for a `pi-durable.goal-check` hook task whenever the run's conversation has a goal or queued prompts. The
+generation keeps the run (and the conversation busy) until that task ends, and the input it submits in its
+terminal commit is placed when the run ends and starts the next run (spec §8.3). One task decides both, so the
+order is fixed: the goal first, then the queue. `afterRun` never fires after an abort or a failure, which gives
+both their pause: Esc stops the loop, and nothing is lost.
+
+**`/goal`**, after Claude Code's `/goal`. State is the conversation document `pi-durable.goal` (`src/state.ts`:
+condition, status `active|paused|achieved|impossible|cleared`, set time, turns evaluated, no-tool streak, the
+conversation's spend when set, the evaluator's spend, the last verdict and reason). Forks start without it.
+
+- `/goal <condition>` (at most 4000 characters) sets the goal on the shown conversation, main or a branch (refused
+  in a subagent's), replacing any goal there, and at once submits the directive as a `pi-durable.goal` input
+  (steered into a run that is going). The transcript shows it as a collapsed `goal set` card.
+- After every run that answered, the task asks the evaluator: one tool-less request with the conversation's model
+  context serialized as `/btw` does (`serializeConversation`, the newest part past three quarters of the window) and
+  the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read
+  as JSON, then loosely (`verdict: met`); an unreadable one counts as `not_met` with a note. The verdict is memoized
+  in the task, so a crash between asking and committing applies the same one.
+  - `not_met`: a follow-up `pi-durable.goal` input with the reason as guidance and the condition restated (a
+    `goal not met yet (turn n)` card showing the reason; the expand key shows the goal), so another run starts.
+  - `met` / `impossible`: the goal ends (`achieved` / `impossible`) and a `pi-durable.goal-result` entry, not an
+    input, records it (`goal achieved` / `goal failed` card with the reason), with an info / warning notice.
+  - The evaluator failing (no model, a request error) pauses the goal with the error, rather than loop.
+- Stall guard: after 3 evaluated runs in a row without a tool result, the goal pauses (`goal paused` card, warning
+  notice). A paused goal is not evaluated until a run holds a user input (`pi.user`, also a queued prompt); that
+  run resumes it, with the streak back at zero.
+- Background work defers evaluation: while a background subagent of the conversation is working (its `pi.live`
+  has a run; agents from `pi-durable.background`), the run is not evaluated; the subagent's report arrives as an
+  input, starts a run, and that one is evaluated.
+- Esc pauses the loop with the goal still set (no `afterRun` after an abort, and an evaluation under way is
+  aborted with the run's tasks); the next prompt's run is evaluated again. `/goal clear` (or `stop`, `off`,
+  `reset`, `none`, `cancel`) ends it: `Goal cleared: <condition>` or `No goal set`. A verdict for a goal cleared
+  or replaced while the evaluator ran is dropped.
+- `/goal` bare is a notice: condition, running time, turns evaluated, spend since set (with the evaluator's part)
+  and the last reason; with no goal, the last one that ended. While a goal is pursued the footer shows
+  `◎ goal 4m · 3 turns` (`◎ goal paused` when paused).
+- A reopen keeps a pursued goal (it is in the database) and, as Claude Code does on resume, restarts its time,
+  turns, streak and spend from then.
+- The evaluator runs on `PI_DURABLE_GOAL_MODEL` (`provider/model`, resolved as `--model` resolves it; a name that
+  does not resolve is a warning) else the conversation's model; reasoning models think at `low`. Its usage is added
+  to the conversation's `pi.usage` under its model in the verdict's commit, so the footer, `/goal` and the session
+  cost count it; `/status`'s Today, which sums assistant entries, does not.
+
+**`/queue`.** Three ways to give the agent more while it works:
+
+- Enter while busy **steers**: the message joins the current run at its next turn boundary.
+- The follow-up key queues a **follow-up** (Durable's `whenBusy: "followUp"`): placed when the current run ends,
+  even if a goal would continue or background subagents are still at work, and Esc withdraws it.
+- `/queue <message>` waits until the conversation has finished **everything** (the run, a goal's continuations,
+  its background subagents), then runs as its own prompt.
+
+State is the conversation document `pi-durable.queue`: each item keeps the text as typed (for display) and the
+content as sent, expanded at enqueue time as a prompt is (skills, templates, references). `/queue <message>`
+submits at once when the conversation is idle, no background subagent works and no goal is active; otherwise it
+appends. At each run end that the goal does not continue (no goal, or it ended or paused) and with no background
+subagent at work, the goal-check task pops the first item and submits it as a follow-up in its terminal commit,
+so taking and sending it are one commit, replayed once. One item per run end, so each runs as its own prompt.
+An aborted or failed run leaves the queue alone (`/queue` says it is paused); the next prompt's run end, or
+`/queue run` (send the next one now), resumes it. `/queue` bare lists the items numbered, `/queue drop <n>`
+drops one, `/queue clear` all. The footer shows `⧗ 2 queued`, and the first three are listed above the editor
+under pi's own queued steers and follow-ups. Subcommands and `/goal`'s clear words complete.
+
+Tests (`tests/goal.test.ts`) run a Harness with the goals extension and a faux model that answers the evaluator
+(its `<session>` request) and the agent apart: a goal not met once and then met (two runs, a continuation input,
+the achieved entry, the document ended), an impossible goal, the stall guard pausing and a user message resuming,
+two queued prompts that run one after another only after the run and the goal ended (then one sent at once when
+idle), and `drop`, `run` and `clear`; plus the verdict parser.
 
 ## Trace
 
@@ -498,7 +573,7 @@ that changed nothing has its worktree and branch removed.
 
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
 profile, parent, worktree or sandbox), `pi-durable.background` per conversation (background
-subagents by name, watchers), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
+subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
 ## MCP
