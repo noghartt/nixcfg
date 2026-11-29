@@ -59,6 +59,7 @@ let
     "trace-entries"
     "trace-server"
     "trace-cli"
+    "mcp"
   ];
 in
 stdenvNoCC.mkDerivation {

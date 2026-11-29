@@ -57,6 +57,8 @@ import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { formatTokens } from "#pi/modes/interactive/components/footer.js";
 import { type StatusIndicator, WorkingStatusIndicator } from "#pi/modes/interactive/components/status-indicator.js";
 import { getEditorTheme, theme } from "#pi/modes/interactive/theme/theme.js";
+import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
+import { McpManagerView } from "#pi/extensions/mcp/ui.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
 import { inRex, RexStatus } from "./rex.ts";
@@ -778,7 +780,7 @@ class DurableTui {
 			callId,
 			args ?? {},
 			{},
-			DurableTui.#renderers[name],
+			DurableTui.#renderers[name] ?? mcpRenderers(name),
 			this.#ui,
 			this.#cwd,
 		);
@@ -788,6 +790,12 @@ class DurableTui {
 		this.#tools.set(callId, component);
 		return component;
 	}
+}
+
+/** pi's renderers of MCP tool calls, labelled `server/tool`, also for calls of servers not connected (yet). */
+function mcpRenderers(name: string): ToolRenderers | undefined {
+	const match = /^mcp__(.+?)__(.+)$/u.exec(name);
+	return match === null ? undefined : createMcpToolRenderers(`${match[1]}/${match[2]}`);
 }
 
 function describeTask(node: TaskGraphNode): string {
@@ -886,7 +894,7 @@ export async function runDashboard(): Promise<SessionTarget | undefined> {
  * session to open next is returned, and the caller reopens with it.
  */
 export async function runDurableTui(durable: OpenDurableResult): Promise<SessionTarget | undefined> {
-	const { view: source, controller, resources, approvals } = durable;
+	const { view: source, controller, resources, approvals, mcp } = durable;
 	const settings = resources.settings;
 	setCapabilityOverrides(settings.getTerminalCapabilityOverrides());
 	// The system theme until the controller resolves the user's theme against the terminal's colors.
@@ -1105,6 +1113,26 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 			);
 	};
 
+	/** `/mcp`: pi's MCP manager view in place of the editor (a layer, so an approval asked meanwhile shows over it). */
+	const mcpCommand = (args: string): void => {
+		// Bare /mcp opens at once (its menus follow the servers as they connect); a subcommand first waits for the startup
+		// connections, so it knows its candidates and never leaves a view that takes no keys meanwhile.
+		if (args.trim() === "") return openMcp(args);
+		void mcp.ready().then(() => (mcp.needsView(args) ? openMcp(args) : mcp.command(args)));
+	};
+	const openMcp = (args: string): void => {
+		const manager = new McpManagerView(view.ui, theme, getKeybindings() as never);
+		const close = view.layer(manager);
+		const release = view.waiting("MCP servers");
+		void mcp
+			.command(args, manager)
+			.catch((error: unknown) => controller.notify("error", error instanceof Error ? error.message : String(error)))
+			.finally(() => {
+				release();
+				close();
+			});
+	};
+
 	const showStatus = (): void => {
 		view.mount(new StatusComponent(() => controller.status(), () => view.restoreEditor(), () => view.ui.requestRender()));
 	};
@@ -1310,6 +1338,12 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 				}),
 		},
 		{
+			name: "mcp",
+			description: "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+			argumentHint: "[login | logout | reconnect [server] | status]",
+			getArgumentCompletions: (prefix) => mcp.completions(prefix),
+		},
+		{
 			name: "swarm",
 			description: "Run a task as a swarm: this conversation coordinates workers on a shared board (quota heavy)",
 			argumentHint: "<task> | board | end",
@@ -1411,6 +1445,8 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 					.catch((error: unknown) => controller.notify("error", `Trace failed: ${error instanceof Error ? error.message : String(error)}`));
 			case "accounts":
 				return accountsCommand(args);
+			case "mcp":
+				return mcpCommand(args);
 			case "swarm":
 				return swarmCommand(args);
 			case "research":

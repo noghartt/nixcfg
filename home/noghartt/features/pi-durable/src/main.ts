@@ -2,7 +2,7 @@
 // pi-durable: a durable coding agent on the Durable library inside the installed Pi package, with pi's TUI pieces,
 // settings, skills, and prompt templates. See docs/pi-durable.md.
 
-import { VERSION } from "#pi/index.js";
+import { getAgentDir, VERSION } from "#pi/index.js";
 import { runAccounts } from "./accounts-cli.ts";
 import { type OpenDurableResult, openDurable } from "./runtime.ts";
 import type { SessionTarget } from "./sessions.ts";
@@ -12,6 +12,7 @@ import { runDashboard, runDurableTui } from "./tui.ts";
 const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind[:name]]]
        pi-durable agents
        pi-durable accounts list | login <name> | remove <name>
+       pi-durable mcp add | remove | list | login | logout ...
        pi-durable trace [session] [--no-open] [--port <n>]
 
 A durable coding agent on @earendil-works/pi-durable ${VERSION}: every partial answer,
@@ -26,6 +27,7 @@ prompt templates); Pi extensions are not loaded.
                         on resume); /sandbox changes it
   agents                Every session and its agents, by project; enter opens one
   accounts              Claude accounts to fall back on at a usage limit (accounts --help)
+  mcp                   MCP servers in pi's mcp.json, shared with pi: add, check, sign in (mcp --help)
   trace                 Web trace of a session's agents and tasks, live while it runs (trace --help)
   -h, --help            Show this help
   -v, --version         Show the Pi/Durable version`;
@@ -71,6 +73,11 @@ for (const signal of ["SIGHUP", "SIGTERM"] as const) {
 
 if (process.argv[2] === "accounts") process.exit(await runAccounts(process.argv.slice(3)));
 if (process.argv[2] === "trace") process.exit(await runTrace(process.argv.slice(3)));
+if (process.argv[2] === "mcp") {
+	// pi's own `pi mcp`, on the same mcp.json and mcp-auth.json the sessions read (src/mcp.ts).
+	const { runMcpCommand } = await import("#pi/extensions/mcp/cli.js");
+	process.exit(await runMcpCommand(process.argv.slice(3), { cwd: process.cwd(), agentDir: getAgentDir() }));
+}
 
 // /new and /resume end the TUI with the session to open next; the open one closes first, its work kept for later.
 const parsed = parseArgs(process.argv.slice(2));

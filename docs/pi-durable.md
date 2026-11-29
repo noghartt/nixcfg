@@ -43,7 +43,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model.
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/agents`, `/stop`, `/profiles`,
-`/dashboard`, `/btw`, `/status`, `/trace`, `/accounts`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues; Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -477,6 +477,74 @@ State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per chi
 profile, parent, worktree or sandbox), `pi-durable.background` per conversation (background
 subagents by name, watchers), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
+
+## MCP
+
+pi-durable is an MCP client (`src/mcp.ts`): pi's built-in MCP support (`dist/extensions/mcp`, see pi's
+`docs/mcp.md`) carried over to Durable. Everything but the mapping onto Durable is pi's own code, imported from
+`#pi/extensions/mcp/*`: the config loader, `McpServerConnection` (stdio and streamable HTTP, lazy reconnects,
+retries), the OAuth credential store and sign-in, the tool and resource adapters, the `mcp_servers` prompt section
+and the `/mcp` manager view. So it reads the same files as `pi`, and either can configure and sign in for both:
+
+- Servers: `<agent dir>/mcp.json` and, in a trusted project, `.pi/mcp.json` (`mcpServers`, the shape Claude Code
+  and Cursor use). `pi-durable mcp add|remove|list|login|logout` is pi's `pi mcp` on those files (its help still
+  says `pi mcp`). After editing them, `/reload` (or `/trust` for the project file) applies the change: new servers
+  connect in the background, removed ones close, changed ones start over, the rest are kept as they are (a server
+  that failed with an unchanged config is not retried: `/mcp reconnect` does that).
+- Header auth: `headers` on an HTTP server, with `${ENV}` or a whole-value `!command` (`"Authorization": "Bearer
+  ${TOKEN}"`). `auth.provider` sends a pi provider's token instead (`ModelRuntime.getAuth`).
+- OAuth: an HTTP server without an `Authorization` header (any case) or `auth` that answers 401 shows "needs
+  sign-in";
+  `/mcp login <server>` (or Sign in in `/mcp`) runs pi's sign-in (protected resource and authorization server
+  metadata, pi's Client ID Metadata Document or dynamic registration, PKCE) on a loopback callback, opening the
+  browser (not over SSH, where the screen takes the redirected URL pasted from the browser instead). Tokens land
+  in `<agent dir>/mcp-auth.json`, shared with `pi`, refreshed when they expire. A sign-in done elsewhere (`pi-durable
+  mcp login` run by the agent) is picked up before the next prompt. `/mcp logout <server>` deletes them.
+
+**Tools.** Each enabled server with any tool not hidden is a Durable extension `mcp:<server>` whose code mode namespace is
+`mcp__<server>` (description from the config, else the server's instructions), re-installed whenever its tools
+or config change, uninstalled when the server is disabled or removed; the core extension `mcp` holds the
+`mcp_servers` section and the resource tools (`list_mcp_resources`, `list_mcp_resource_templates`,
+`read_mcp_resource`, at the widest exposure of the servers with resources). Tools are `mcp__<server>__<tool>`,
+and exposure maps onto Durable's own:
+
+- `direct`: an ordinary tool, offered to the model.
+- `codemode` (pi's default) and `deferred`: both `deferred: true`, as pi's `toToolExposure` maps them, so they
+  stay out of the declared tools and of the codemode section's declarations (which lists only the `mcp__*`
+  namespaces for them, so the prompt does not change as servers connect). Scripts call them and find them with
+  `searchTools()`; `tool_search` loads them for the model. The two differ only in what they install while any
+  server needs it: `codemode`, Durable's `codemode` extension (QuickJS in a worker, `models` off) unless
+  `autoEnableCodemode` is false; `deferred`, Durable's `tool-search` extension. With neither installed, a warning
+  says the tools cannot be reached.
+- `hidden`: not registered. `toolExposure` overrides per tool, as in pi.
+
+Results are pi's: text over 20 KB keeps its start and end and saves the whole to a temp file (on this machine,
+also in a sandboxed session), and scripts get the whole `CallToolResult` as `structuredOutput` when Durable can
+compile its schema (else its text); a `structuredContent` that breaks the server's own output schema is left
+out rather than failing the call, since pi never checks it. Calls with `readOnlyHint` replay safely after a crash; others are reported
+interrupted. Servers run on this machine, like the research tools, also when the session's tools are in a
+sandbox. Profiles with a `tools` list (the read-only ones) do not get MCP tools.
+
+**Startup.** Servers connect in the background as the session opens. pi's MCP runtime is loaded only once a server is
+enabled, after the first frame. The first prompt waits up to 10 s for the first attempts of servers with tools
+not hidden (pi waits only for `direct` ones; a Durable codemode script sees the tools registered when it
+starts), saying so after a quarter second, then goes on; later servers join once connected. Config errors and servers that failed or
+need a sign-in are one warning notice. Server log messages go to `<agent dir>/mcp.log`.
+
+**`/mcp`.** Bare, pi's manager in place of the editor: servers by what needs attention, then per server its
+transport, config file, how it authenticates and its state, with Sign in, Tools, Reconnect, Sign out, Exposure,
+Disable (and Enable/Disable in this project for a global server). Changes are saved to the `mcp.json` that
+defines (or overrides) the server. `/mcp login|logout|reconnect [server]` act directly once the startup
+connections settled: only `login` and an ambiguous unnamed choice open the view; `logout` answers with a notice
+and `reconnect` runs in the background and notices its outcome. `/mcp status` is one notice with every server's
+state.
+
+Tests (`tests/mcp.test.ts`) run a fake stdio server and a fake streamable-HTTP server that is also its own OAuth
+authorization server: the exposure mapping, a Harness turn whose faux model calls a direct tool and a codemode
+script that calls codemode-exposed tools (one breaking its own output schema), an `Authorization` header from the environment, a 401 server shown as
+needing sign-in, `/mcp login` through registration, an approved authorization and the loopback callback to a
+connected server with stored tokens, `/mcp logout`, enable/disable saved to `mcp.json`, and `/reload` dropping a
+removed server.
 
 ## Sandboxes
 

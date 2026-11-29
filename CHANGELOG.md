@@ -10,6 +10,13 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: an MCP client, on pi's own MCP modules: servers from pi's `mcp.json`
+  (agent dir, trusted project's `.pi/mcp.json`) over stdio or streamable HTTP, header auth
+  (`${ENV}`/`!command` values) and OAuth (sign-in through the browser or a pasted redirect URL, tokens in
+  the shared `mcp-auth.json`). Tools join as `mcp__<server>__<tool>` with pi's exposures (direct, codemode
+  through Durable's code mode, deferred through tool search, hidden), plus the resource tools. `/mcp` opens
+  pi's manager (sign in/out, reconnect, tools, exposure, enable/disable); `/mcp login|logout|reconnect|status`;
+  `pi-durable mcp add|list|login|...` is pi's `pi mcp` (`docs/pi-durable.md` MCP).
 - **home/noghartt/pi-durable**: Ctrl+G (pi's `app.editor.external`) opens the prompt in the
   external editor (`externalEditor` setting, else `$VISUAL`/`$EDITOR`) and puts the saved text back.
 - **home/noghartt/pi-durable**: a web trace viewer. `/trace` (from a session) and `pi-durable trace

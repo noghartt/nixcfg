@@ -54,6 +54,7 @@ import {
 	findInitialAgentModel,
 } from "./harness-setup.ts";
 import type { Host } from "./host.ts";
+import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
 import { createResearch } from "./research.ts";
 import { AgentProfiles } from "./profiles.ts";
@@ -82,7 +83,7 @@ import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
-import { liveBackend, startTraceServer, type TraceServer } from "./trace-server.ts";
+import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
 import { createWatchExtension } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -271,6 +272,8 @@ export interface OpenDurableResult {
 	/** Questions tools put to the user; the TUI answers them. */
 	readonly approvals: Approvals;
 	readonly profiles: AgentProfiles;
+	/** The session's MCP servers, for /mcp. */
+	readonly mcp: McpServers;
 	close(): Promise<void>;
 }
 
@@ -350,6 +353,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 	const sandboxes = new Sandboxes();
 	const envs = new ExecutionEnvs(location.cwd, sandboxes);
 	let harness: Harness | undefined;
+	let mcp: McpServers | undefined;
 	try {
 		const modelRuntime = await ModelRuntime.create();
 		const resources = await PiResources.load(location.cwd);
@@ -379,6 +383,26 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const approvals = new Approvals();
 		registry.install(createSandboxTools(host, approvals));
 		registry.install(createAntigravity(approvals));
+		// MCP servers connect in the background from here; their notices wait for the view.
+		const pendingNotices: [Notice["level"], string][] = [];
+		let mcpNotice = (level: Notice["level"], message: string): void => void pendingNotices.push([level, message]);
+		const servers = new McpServers({
+			registry,
+			cwd: location.cwd,
+			agentDir: resources.agentDir,
+			projectTrusted: () => resources.trusted,
+			notice: (level, message) => mcpNotice(level, message),
+			providerToken: async (provider) => {
+				try {
+					return (await modelRuntime.getAuth(provider))?.auth.apiKey;
+				} catch {
+					return undefined;
+				}
+			},
+			openUrl: (url) => void openBrowser(url),
+		});
+		mcp = servers;
+		servers.start();
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -486,6 +510,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const fail = (error: unknown): void => notice("error", error instanceof Error ? error.message : String(error));
 		report = (error) => notice("warning", error instanceof Error ? error.message : String(error));
 		for (const error of pendingReports) report(error);
+		mcpNotice = notice;
+		for (const [level, message] of pendingNotices.splice(0)) notice(level, message);
 		{
 			const pool = accounts.pool;
 			pool.onNotice = notice;
@@ -766,6 +792,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
 					const target = await sandboxTarget(opened, current.id, context);
 					if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
+					// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
+					await servers.beforePrompt();
 					const expanded = REFERENCE_HINT.test(text)
 						? await expandReferences(resources.expandInput(text), host)
 						: resources.expandInput(text);
@@ -923,15 +951,18 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					profiles.reload();
 					update({ models: models() });
 					warnResources();
+					await servers.reload();
 					notice(
 						"info",
-						`Reloaded: ${resources.skills.length} skills, ${resources.prompts.length} prompt templates, ${profiles.all.length} agent profiles.`,
+						`Reloaded: ${resources.skills.length} skills, ${resources.prompts.length} prompt templates, ${profiles.all.length} agent profiles, ${servers.servers.length} MCP servers.`,
 					);
 				}).then(() => {}),
 			trust: () =>
 				command(async () => {
 					await resources.trust();
 					profiles.reload();
+					// The project's .pi/mcp.json is read only once the project is trusted.
+					await servers.reload();
 					notice("info", `Trusted ${location.cwd}: ${resources.skills.length} skills loaded.`);
 				}).then(() => {}),
 			notify: notice,
@@ -939,6 +970,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				command(async () => {
 					const record = (await records()).find((candidate) => candidate.id === current.id);
 					if (record?.owner !== undefined) throw new Error("A subagent cannot coordinate a swarm; switch to main or a branch");
+					await servers.beforePrompt();
 					await startSwarm(opened, current.id, task, swarm.tools);
 					const expanded = REFERENCE_HINT.test(task) ? await expandReferences(task, host) : task;
 					watchAnswer(await current.submit({ type: "input", content: swarmInput(expanded), whenBusy: "followUp" }, context));
@@ -1110,6 +1142,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			resources,
 			approvals,
 			profiles,
+			mcp: servers,
 			close() {
 				closing ??= (async () => {
 					stopInbox();
@@ -1137,6 +1170,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						await accounts.pool.settle();
 						await envs.cleanup(context);
 					} finally {
+						// After the Harness, so no call is left on a closed server; always, so no stdio server outlives us.
+						await servers.close().catch(() => {});
 						await location.release();
 					}
 					// Like pi, a session nobody wrote to is not kept, so /new and plain starts leave nothing behind.
@@ -1149,6 +1184,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 	} catch (error) {
 		await harness?.close(context).catch(() => {});
+		await mcp?.close().catch(() => {});
 		await location.release().catch(() => {});
 		throw error;
 	}
