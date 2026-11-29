@@ -31,8 +31,10 @@ import {
 	drainIdle,
 	editQueue,
 	enqueue,
+	continuation,
 	EVALUATOR_TOKENS,
 	evaluatorRequest,
+	goalDirective,
 	type GoalOptions,
 	parseLimit,
 	parseVerdict,
@@ -43,6 +45,7 @@ import {
 	UNREADABLE_RUNS,
 } from "./goals.ts";
 import { GOAL_KIND, GOAL_RESULT_KIND, Goal, type GoalNoteData, Queue } from "./state.ts";
+import { commitTodo } from "./todo.ts";
 
 const context = BACKGROUND_CONTEXT;
 const WHOLE = { min: 1_000_000, max: 1_000_000 };
@@ -377,6 +380,33 @@ test("limits parse as positive numbers, and the evaluator sees at most its token
 	assert.ok(request.length < EVALUATOR_TOKENS * 4 + 200, "the 60k-token budget, not 75% of a 1M window");
 	assert.match(request, /earlier part of the session omitted/u);
 	assert.ok(evaluatorRequest(long, "c", 8_000).length < 8_000 * 0.75 * 4 + 200, "75% of a small window");
+});
+
+test("the evaluator sees the todo list, open and done apart, and a continuation lists the open items", async () => {
+	const s = await session({
+		agent: toolThenAnswer,
+		evaluator: [verdict("not_met", "item 2 is still open"), verdict("met", "all there")],
+	});
+	try {
+		const todo = (action: Parameters<typeof commitTodo>[2]) => commitTodo(s.harness, s.root.id, action, { name: "main", now: 1 }, context);
+		await todo({ kind: "add", items: [{ text: "write the parser" }, { text: "document it" }] });
+		await todo({ kind: "update", ids: [1], status: "done", note: "tests pass" });
+		await setGoal(s.root, s.harness, "parser shipped", 1000, context);
+		await until(async () => (await goalOf(s))?.status === "achieved", "the goal");
+		await settled(s.harness, s.root);
+		assert.match(s.evaluated[0]!, /<\/session>\n\n<todo>\n1\/2 done, 1 pending\.\nOpen:\n#2 \[ \] document it\nDone or cancelled:\n#1 \[x\] write the parser — tests pass\n<\/todo>\n\n<condition>/u);
+		const goals = (await entries(s.root)).filter((entry) => entry.kind === GOAL_KIND);
+		assert.match(inputText(goals[0]!), /plan it first as items with the todo tool/u, "the directive suggests a plan");
+		assert.match(inputText(goals[1]!), /item 2 is still open\n\nOpen todo items:\n#2 \[ \] document it\n\nThe goal: parser shipped/u);
+		// The verdict, not the list, ends it: the item is still open when the evaluator says met.
+		assert.equal((await goalOf(s))?.verdict, "met");
+	} finally {
+		await s.harness.close(context);
+	}
+	// Without a list nothing changes, and the prompt's own parts say what the list is for.
+	assert.doesNotMatch(evaluatorRequest([], "c", 100_000), /<todo>/u);
+	assert.equal(continuation("c", "r"), "[goal not met yet] r\n\nThe goal: c\n\nKeep working toward it.");
+	assert.match(goalDirective("c"), /todo tool/u);
 });
 
 test("a verdict for a goal cleared while it was asked is dropped, and its spend still recorded", async () => {

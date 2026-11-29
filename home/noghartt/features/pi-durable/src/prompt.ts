@@ -57,6 +57,10 @@ const CONTRIBUTIONS = {
 		snippet: "List, read (also at a label), or message other pi-durable sessions on this machine",
 		guidelines: [],
 	},
+	todo: {
+		snippet: "Plan and track multi-step work as a todo list shared with your subagents and swarm members (see the todo section)",
+		guidelines: [],
+	},
 };
 
 /**

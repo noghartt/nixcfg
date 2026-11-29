@@ -80,17 +80,20 @@ const BUILT_IN_MAIN: Profile = {
 export const SESSION_COMMANDS: ReadonlySet<string> = new Set(
 	(
 		"model thinking profiles agents switch tree fork clone stop reload trust quit new resume name session copy compact " +
-		"label notices tasks status accounts mcp dashboard trace sandbox goal queue"
+		"label notices tasks status accounts mcp dashboard trace sandbox goal queue todo"
 	).split(" "),
 );
 
 /**
- * Tools every conversation keeps whatever its profile: talking to other agents is how a subagent reports mid-task, and
- * the swarm's tools are what /swarm gave a coordinator or member (the `swarm` command is what profiles filter).
+ * Tools every conversation keeps whatever its profile: talking to other agents is how a subagent reports mid-task, the
+ * shared todo list is how it claims and closes the items it works on (a read-only reviewer marks its verification
+ * items), and the swarm's tools are what /swarm gave a coordinator or member (the `swarm` command is what profiles
+ * filter). Coordination, not capabilities.
  */
 export const ALWAYS_OFFERED: ReadonlySet<string> = new Set([
 	"conversations",
 	"sessions",
+	"todo",
 	"swarm",
 	"post_message",
 	"read_board",

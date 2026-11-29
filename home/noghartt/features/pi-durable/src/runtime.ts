@@ -115,6 +115,7 @@ import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView,
 import { createSpillExtension } from "./spill.ts";
 import { envPolicy } from "./shell-env.ts";
 import { bashMessage, SHELL_KIND, ShellCommands, type ShellData, type ShellRunView } from "./shell.ts";
+import { createTodo, followTodo, todoBadge, todoCommand, type TodoView } from "./todo.ts";
 import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
 import { createWatchExtension } from "./watch.ts";
 
@@ -194,6 +195,8 @@ export interface DurableView {
 	readonly goal?: GoalState;
 	/** The shown conversation's /queue, as typed, oldest first. */
 	readonly queued?: readonly string[];
+	/** The todo list of the shown conversation's root (main or a branch), while it has items. */
+	readonly todo?: TodoView;
 	/** The shown conversation's profile, and one waiting for its turn to end. */
 	readonly profile: ShownProfile;
 	/** The shown conversation's `!` commands still on screen before their entries (`src/shell.ts`). */
@@ -309,6 +312,8 @@ export interface DurableController {
 	goal(argument: string): Promise<void>;
 	/** /queue: "" lists it, `clear`, `drop <n>`, `run`, anything else queues a prompt. */
 	queue(argument: string): Promise<void>;
+	/** /todo subcommands on the shown conversation's root list: `add <text>`, `done <id>…`, `rm <id>…`, `clear [all]`. */
+	todo(argument: string): Promise<void>;
 	/**
 	 * Switch the shown conversation's profile (`/profiles use`): at once when idle, else when its turn ends. Within its
 	 * parent's for a subagent, and narrowed by the conversation's agent as before.
@@ -555,6 +560,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// Malformed secret-scrub knobs (src/shell-env.ts) are ignored at each command; said once, here.
 		for (const problem of envPolicy().problems) pendingNotices.push(["warning", problem]);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
+		registry.install(createTodo());
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -788,6 +794,18 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					}
 				});
 		};
+		// The shown conversation's root todo list (src/todo.ts), for the panel and the dashboard. Any conversation's tool call
+		// may change it, and every tool call moves the task graph, so it is read again on that too.
+		const todoFollow = followTodo(
+			opened,
+			() => current.id,
+			(todo) => {
+				update({ todo } as Partial<DurableView>);
+				requestActivity();
+			},
+			(error) => report(error),
+			context,
+		);
 		const watchConversation = (watch: ConversationWatch): void =>
 			follow<ConversationView>(watch, (value) => {
 				if (watch !== conversation) return;
@@ -795,6 +813,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				requestActivity();
 				requestGoal();
 				requestDrain();
+				todoFollow.request();
 			});
 		watchConversation(conversation);
 
@@ -852,6 +871,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const shown = state.conversation.docs["pi.live"] as LiveState | undefined;
 			const model = agentOf(state.conversation).model;
 			const answer = lastAnswer(state.conversation);
+			const doing = shown?.run !== undefined ? liveStatus(shown) : answer === undefined ? undefined : oneLine(answer).slice(0, 160);
+			// The shown root's open todo count leads, so the dashboard shows how far the plan is.
+			const activity = [todoBadge(state.todo?.items), doing].filter(Boolean).join(" · ");
 			const status: Omit<LiveStatus, "updated"> = {
 				pid: process.pid,
 				busy: running > 0,
@@ -860,11 +882,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				watchers,
 				...(model === undefined ? {} : { model: `${model.provider}/${model.modelId}` }),
 				cost: totalCost(await opened.usage(context)),
-				...(shown?.run !== undefined
-					? { activity: liveStatus(shown) }
-					: answer === undefined
-						? {}
-						: { activity: oneLine(answer).slice(0, 160) }),
+				...(activity ? { activity } : {}),
 			};
 			const key = JSON.stringify(status);
 			if (key !== lastLive) {
@@ -1032,6 +1050,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			requestScan();
 			requestActivity();
 			requestDrain();
+			todoFollow.request();
 			// A waiting switch whose run ended without its after-run step is applied once the conversation is idle.
 			if (pendingSwitches.size > 0) void requestReconcile();
 			if (showTasks) update({ tasks: value });
@@ -1078,6 +1097,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			update({ conversation: nextWatch.value, shells: shells.views(next.id) });
 			requestGoal();
 			requestActivity();
+			todoFollow.request();
 			await writeMeta(location.directory, { current: next.id });
 		};
 		const fork = async (from: Conversation, at: EntryId): Promise<void> => {
@@ -1658,6 +1678,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					requestGoal();
 					requestDrain();
 				}).then(() => {}),
+			todo: (argument) =>
+				command(async () => {
+					notice("info", await todoCommand(opened, current.id, argument, Date.now(), context));
+					todoFollow.request();
+				}).then(() => {}),
 		};
 
 		const savedModel = agentOf(state.conversation).model;
@@ -1712,6 +1737,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			if (handle !== undefined) await resumeGoal(handle, Date.now(), baseline, context);
 		}
 		requestGoal();
+		todoFollow.request();
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		requestDrain();
@@ -1760,6 +1786,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					await scanning;
 					await activityRun;
 					await goalRun;
+					await todoFollow.stop();
 					// The dashboard shows a closed session without live status.
 					await writeMeta(location.directory, { live: undefined }).catch(() => {});
 					// The TUI is gone by now, so anything left behind is said on stderr.

@@ -24,6 +24,7 @@ import type { AgentDefinition } from "./agents.ts";
 import { Identity, MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
 import { Anchor, type ChildSpec, createChild, parentOf, prepareChild, wrapUp } from "./subagent.ts";
 import { summarizeWorktree } from "./worktrees.ts";
+import { rootOf, TodoDoc, type TodoItem, todoSummary } from "./todo.ts";
 
 /** Who wrote a post: a member's name, or the coordinator. */
 const COORDINATOR = "coordinator";
@@ -46,7 +47,8 @@ Do not do the work yourself: split it, brief the workers, judge their results, l
 
 Start it:
 - Size the task. Split only along independent boundaries, one worker per file, module or question, and say in each brief who owns what, so no two workers ever edit the same file. Keep the swarm lean.
-- In one turn: name the swarm (swarm title), add every initial worker (swarm add), and record the plan (swarm plan: a goal and up to six threads of members, for the board's overview). Then end your turn: call swarm_wait alone, as the only call of your last step.
+- In one turn: name the swarm (swarm title), break the task into todo items with owners (todo add: one item per deliverable, its owner the member who will do it, plus verification items for the verifiers), add every initial worker (swarm add), and record the plan (swarm plan: a goal and up to six threads of members, for the board's overview). Then end your turn: call swarm_wait alone, as the only call of your last step.
+- The todo list is shared: you and every member read and edit the same items. Members claim and update theirs; you add, reassign (owner) and cancel items as the plan changes, and close what you land. todo list shows where things stand, and swarm status counts the open items.
 - swarm add takes a name, a brief, an agent (from the agents list), and optionally thinking, workspace and tasks. workspace "worktree" gives an author its own git worktree and branch, for workers that edit files at the same time; "inherit" shares the main checkout and suits readers and verifiers. tasks shards one brief: one worker per item, named <name>-1..n, all on that agent.
 - A brief is all a worker knows: the goal, its part, the files it owns, who it hands off to (@name), and what done means. It is posted on the board as "@name <brief>" and wakes the worker.
 - Add verifiers, about one per two to four authors, with workspace inherit: authors hand them work ("@verifier check #12"), and they report findings to the author rather than edit.
@@ -75,6 +77,7 @@ const WORKER_GUIDE = `You are a member of a swarm: worker agents, each its own c
 - Only board posts reach anyone: your plain answers go nowhere. Post with post_message; read with read_board, which starts after the newest post you have read.
 - @name wakes that member, @coordinator the coordinator, @all everyone. Mention only who must act. Hand work straight to the peer who needs it (for example "@verifier check #12") rather than through the coordinator.
 - Keep posts short and concrete. Refer to earlier posts as #seq instead of quoting them. No greetings, thanks or acknowledgements.
+- The swarm shares one todo list with the coordinator. Claim the items that are yours (todo update, status in_progress) when you start them, mark each done with a note on how you checked it, or blocked with what you need. Leave other members' items alone; add an item for work you find that nobody owns yet.
 - When your part is finished (committed, if you have a worktree), post "@coordinator [done] <what you did, where, how you checked it>". When blocked, post "@coordinator [blocked] <what you need>".
 - Change only the files your brief gives you.
 - Members may run on other models.
@@ -213,7 +216,16 @@ async function statusText(reader: DocumentReader, swarm: Readonly<SwarmState>, c
 		lines.push(`- ${name}: ${traits.join("; ")}`);
 	}
 	for (const thread of swarm.threads) lines.push(`Thread "${thread.title}": ${thread.members.join(", ")}`);
+	const todo = await swarmTodo(reader, swarm, context);
+	const summary = todoSummary(todo);
+	if (summary !== undefined) lines.push(`Shared ${summary}; todo list shows the items.`);
 	return lines.filter(Boolean).join("\n");
+}
+
+/** The todo list the swarm shares: its coordinator's root's (the coordinator is main or a branch, so its own). */
+async function swarmTodo(reader: DocumentReader, swarm: Readonly<SwarmState>, context: Context): Promise<readonly TodoItem[]> {
+	if (swarm.coordinator === undefined) return [];
+	return (await reader.snapshot(TodoDoc, await rootOf(reader, swarm.coordinator, context), context))?.items ?? [];
 }
 
 // ─── Monitor ─────────────────────────────────────────────────────────────────
@@ -816,6 +828,8 @@ export interface SwarmBoardView {
 	readonly members: readonly SwarmBoardMember[];
 	readonly threads: readonly { title: string; members: string[] }[];
 	readonly posts: readonly SwarmPost[];
+	/** The todo list the swarm shares (the coordinator's root's). */
+	readonly todo: readonly TodoItem[];
 }
 
 /** The board as the TUI shows it; undefined when the session has no swarm. */
@@ -848,6 +862,7 @@ export async function loadSwarmBoard(harness: Harness): Promise<SwarmBoardView |
 		members,
 		threads: swarm.threads,
 		posts: swarm.posts,
+		todo: await swarmTodo(harness, swarm, context),
 	};
 }
 

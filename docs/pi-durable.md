@@ -43,7 +43,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
-`/dashboard`, `/btw`, `/goal`, `/queue`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -59,7 +59,8 @@ While other conversations work (subagents, background subagents) or watchers run
 panel above the editor lists each with what it is doing, its model and its cost; `/stop` aborts
 one's work or ends a watcher, `/switch` switches to it. Reports and messages from other agents
 show as collapsed cards. A subagent or `parallel` call shows its children's progress in its tool
-card while it waits.
+card while it waits. Under the agents panel, the todo panel shows the shown conversation's todo
+list while it has open items (see Todo list).
 
 **Labels.** `/label <text>` labels the newest entry; in `/tree`, Pi's label key labels any
 node, and the tree's labelled-only filter lists them. Labels are a session document
@@ -155,7 +156,7 @@ question and answer itself).
 
 **Goals and the queue.** See the section below: `/goal <condition>` keeps the agent working until an
 evaluator model judges the condition met, and `/queue <message>` holds a prompt until the conversation has
-finished everything.
+finished everything. `/todo` shows and edits the todo list the agent plans its work in (see Todo list).
 
 **Status.** `/status` (`src/status.ts`) shows, in place of the editor (r reloads):
 
@@ -231,16 +232,22 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
 
 - `/goal <condition>` (at most 4000 characters) sets the goal on the shown conversation, main or a branch (refused
   in a subagent's), replacing any goal there, and at once submits the directive as a `pi-durable.goal` input
-  (steered into a run that is going). The transcript shows it as a collapsed `goal set` card.
+  (steered into a run that is going). The transcript shows it as a collapsed `goal set` card. The directive
+  suggests planning work of several steps as todo items first (see Todo list).
 - After every run that answered, the task asks the evaluator: one tool-less request with the conversation's model
   context serialized as `/btw` does (`serializeConversation`; only the newest ~60,000 tokens, or three quarters of
-  the evaluator's window when that is smaller, so a check stays cheap on a long session) and the condition, answered
-  with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
+  the evaluator's window when that is smaller, so a check stays cheap on a long session), the conversation's todo
+  list when it has one (in `<todo>` tags, open and done items apart, outside the transcript budget so it is never
+  cut off), and the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
   (`verdict: met`); an unreadable one counts as `not_met` with a note, and 3 unreadable replies in a row pause the
   goal as an evaluator error does. The verdict is memoized in the task, so a crash between asking and committing
-  applies the same one.
-  - `not_met`: a follow-up `pi-durable.goal` input with the reason as guidance and the condition restated (a
-    `goal not met yet (turn n)` card showing the reason; the expand key shows the goal), so another run starts.
+  applies the same one. The evaluator is told that open items are what the agent itself still planned (so it can
+  say "not met: items 3 and 5 are still open") and that items marked done are claims like any other: every item
+  done never ends a goal by itself, only a `met` verdict does.
+  - `not_met`: a follow-up `pi-durable.goal` input with the reason as guidance, the open todo items (at most 20)
+    and the condition restated (a `goal not met yet (turn n)` card showing the reason; the expand key shows the
+    goal), so another run starts. The open items are read before the commit; a rerun's continuation has the same
+    request ID, so only one is ever placed.
   - `met` / `impossible`: the goal ends (`achieved` / `impossible`) and a `pi-durable.goal-result` entry, not an
     input, records it (`goal achieved` / `goal failed` card with the reason), with an info / warning notice.
   - The evaluator failing (no model, a request error) pauses the goal with the error, rather than loop.
@@ -313,10 +320,98 @@ two queued prompts that run one after another only after the run and the goal en
 idle), and `drop`, `run` and `clear`; unreadable verdicts pausing, the turn and spend limits pausing (and a
 message resuming with fresh limits), the evaluator's transcript budget, a dropped verdict's spend still recorded,
 a goal set during evaluation holding the queue, a queued prompt kept apart from the user's follow-ups, the idle
-drain (sending a missed prompt, nothing while busy or after an abort), and a drop that survives the head leaving;
-plus the verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
+drain (sending a missed prompt, nothing while busy or after an abort), a drop that survives the head leaving, and
+the todo list in the evaluator's request (open and done apart) and in a continuation (the open items); plus the
+verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
 the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
 normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
+
+## Todo list
+
+The agent plans implementation work as a list it keeps up to date (`src/todo.ts`, the `pi-durable-todo`
+extension), after Claude Code's todo tool, with one difference: several agents edit one list at once, so the tool
+has granular actions instead of replacing the whole list, and each action is one Durable commit.
+
+**Scope.** One list per root conversation: main, and each `/tree` branch (a fork, also `/fork` and `/clone`), has
+its own. Every subagent (foreground, background, `parallel` children, worktree- or sandbox-isolated, `/agents
+spawn`), every swarm member and the coordinator use the list of the root they descend from, found by following
+`pi-durable.identity` parents up to a conversation that has none (a swarm member's parent is the coordinator, which
+is main or a branch). A branch of a subagent has no Identity (forks start without it), so it is a root of its own,
+with an empty list.
+
+**State.** The conversation document `pi-durable.todo` of the root: the items and the next id. It is rewindable and
+forks as of the fork point, like `pi-durable.capability-profile`: a branch starts with the list as it was at the
+entry it forks from (its later items continue the root's numbering from there) and goes its own way after; a
+checkpoint or rewind reads it as of any entry with `snapshotAsOf`. Subagents and swarm members write the root's
+document from their own tool calls: Durable ties a conversation document's history to commits, not to the
+conversation whose task made them, so the root's history holds their edits at the point they were made, and a
+fork of the root sees exactly those committed before its fork point. A base is stored every 32 edits.
+
+An item has a stable id (`#n`, a per-list sequence never reused, also after removals and clears), its text (one
+line, up to 300 characters), status `pending | in_progress | done | blocked | cancelled`, an owner, who created it,
+when and by whom it was last updated, and an optional note (why it is blocked, how it was verified). Owners are
+names: `main` for the list's own conversation (also in a branch, which carries main's items on from its fork point),
+a subagent's or swarm member's name, `user` for `/todo`. A list holds at most 200 items.
+
+**The tool.** `todo`, offered to every conversation (and always kept by profiles, below):
+
+- `list`: the whole list.
+- `add`: one or more items (`items`, or `text` for one), each with an optional owner and note; they start
+  `pending`.
+- `update`: by `id` (or `ids`): `status`, `text` (one item), `owner` (`""` unassigns), `note` (`""` clears it).
+  Moving an item to `in_progress` without an owner claims it: an unowned item becomes the caller's; one someone
+  else owns is refused ("#2 is in progress by worker-1; leave it, or pass owner to take it over"), so of two agents
+  starting the same item at once, the second sees the first's claim. The result notes when the owner already has
+  another item in progress.
+- `remove`: by `id` (or `ids`).
+
+Every result ends with the compact current list (`#3 [>] write the tool (worker-1) — note`), all open items first
+and the newest closed ones in what room is left, at most 30 lines (`list` shows them all), so the model always sees
+the state. A refused action changes nothing and is an error result that still shows the list. Each action reads
+and writes the list inside one commit, and Durable runs commits one at a time, so a parent and its subagents
+editing at once never overwrite each other.
+
+**Replay.** The tool is replay-safe. A crash between an action's commit and its result commit reruns it on the
+next open: an `add` finds the items its first run made (each item records the call's task ID) and adds nothing; an
+`update` sets the same values again; a `remove` finds its items gone and says so.
+
+**Prompt.** A `todo` section with the guidance: use it for work of about three or more steps or when asked, plan
+the items up front, keep one `in_progress` item per owner, mark an item done right after finishing it with a note
+on how it was verified, use `blocked` and `cancelled` with notes, skip it for a single trivial step, and leave
+items another agent has in progress alone unless asked. Subagents and members are told their name in the list and
+to claim the items they take on. The items never go into the system prompt: a section that changed with every
+edit would append a system delta each time, and on providers that fold the system prompt into one leading message
+cost the prompt cache too. The section changes only in one line, which says the list has open items (and that
+`todo list` shows them); it flips only when the list goes from no open items to some and back. A compaction's
+system baseline carries that line, so after one the model knows to list the items; so does a new subagent, whose
+context starts with its task alone. A /goal continuation lists the open items too (Goals and the queue). The
+`tools` section lists `todo` with a snippet.
+
+**TUI.** While the shown conversation's root list has open items, a panel under the agents panel shows it: `☐ 3/7
+· ⊘ 1 blocked · ▸ #4 write the tool (worker-1)` (the first item in progress, else the next pending one), then up
+to three more items in progress. The host reads the list after every change of the shown conversation's view and
+of the task graph (every tool call is a task, in any conversation), so a subagent's edit shows at once. The
+dashboard's activity line starts with the count (`☐ 3/7`). `/todo` is a session command (never filtered by
+profiles) on the shown conversation's root list, as the user:
+
+- `/todo` (or `/todo list`): the whole list in a panel in place of the editor.
+- `/todo add <text>`, `/todo done <id>…`, `/todo rm <id>…` (ids as `3`, `#3` or `3,5`).
+- `/todo clear`: removes done and cancelled items; `/todo clear all` every item. Ids keep counting.
+
+Subcommands complete, then ids with their text (open items for `done`, any for `rm`), then `all` after `clear`.
+The trace viewer does not show the list.
+
+Tests (`tests/todo.test.ts`) run a Harness with the todo, orchestration, swarm and capability extensions and a
+faux model scripted per conversation: adding, claiming, closing with a note, a refused claim on another's item,
+removing, the section's open-items line flipping once and never carrying items, the panel; a parent and a
+background subagent adding at once, 30 concurrent commits from both landing with distinct ids, and two claims of
+one item of which one wins; a read-only `explore` subagent offered `todo` (and nothing its profile denies), reading
+main's list and closing its item, and the rule itself (`todo` passes a `tools: [read]` profile, `/todo` a
+`commands: none` one); a swarm member claiming and closing the item the coordinator assigned it, with `swarm status`
+and the board counting the list; a fork starting with the list as of its fork point (and `snapshotAsOf` agreeing)
+and diverging; a close cut between an `add`'s commit and its result, whose rerun after the reopen adds nothing
+twice; `/todo` parsing, completions and host commands on a subagent's root list; bounded results; and through
+`openDurable`, `/todo` edits followed by the view and the dashboard's count.
 
 ## Trace
 
@@ -519,6 +614,12 @@ only the guide for its role, so the guide survives compaction. The rules follow 
 - The coordinator merges worker branches itself and never pushes on its own.
 - A `[done] <summary>` post from the coordinator closes the swarm.
 
+The swarm shares one todo list, the coordinator's (see Todo list): the coordinator's guide says to break the task
+into todo items with owners (the member who will do each, plus verification items for the verifiers) in its first
+turn, and to add, reassign, cancel and close items as the plan changes; the workers' guide says to claim their
+items, mark each done with a note on how it was checked or blocked with what is needed, and leave other members'
+items alone. `swarm plan` (the board's threads) stays as it was.
+
 Members need not run on the coordinator's model. `add` requires an agent, and the coordinator's
 guide says how to pick one:
 
@@ -539,7 +640,8 @@ A Fable coordinator can therefore run Sonnet and Codex authors and Opus and Code
 The swarm's tools are deferred: only the coordinator (configured by `/swarm`) and the members (when
 added) are offered them, so a model never starts a swarm on its own.
 
-- `swarm`: `status` (everyone); `add`, `kill`, `title`, `plan` (coordinator only).
+- `swarm`: `status` (everyone; it ends with the shared todo list's counts); `add`, `kill`, `title`, `plan`
+  (coordinator only).
   - `add` takes a name, a brief, an `agent` (required), and optionally `thinking`,
     `workspace` and `tasks`. Its result names each member's model and thinking level.
     - `workspace`: `inherit` shares the checkout; `worktree` gives the worker its own git worktree.
@@ -565,6 +667,7 @@ swarm is not done, it sends the coordinator one `[swarm monitor]` stall alert pe
 
 - the title, status and goal;
 - an overview of the threads with each member's state;
+- the shared todo list: done of total, and up to six open items, in progress first;
 - one filterable list of the roster and the posts, newest first. Enter on a member opens its
   conversation; Enter on a post shows it in full.
 
@@ -672,6 +775,7 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   A message is a file in the receiver's `inbox/`; the process holding that session delivers it
   (watched, plus a 5 s poll) as an input to main or a named conversation, with the file name as
   request ID, then deletes it. A closed session gets it when it next opens.
+- **`todo`** (`src/todo.ts`, everywhere) keeps the shared todo list of the conversation's root; see Todo list.
 
 **Research tools** (`src/research.ts`, everywhere, subagents included): `web_search` (Exa, Kagi),
 `web_fetch` (a ladder of readers, cached under `$XDG_CACHE_HOME/pi-durable/research/`), `lookup`
@@ -749,14 +853,15 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   process checks). Session commands are never filtered: `/model`, `/thinking`, `/profiles`,
   `/agents`, `/switch`, `/tree`, `/fork`, `/clone`, `/stop`, `/reload`, `/trust`, `/quit`, `/new`,
   `/resume`, `/name`, `/session`, `/copy`, `/compact`, `/label`, `/notices`, `/tasks`, `/status`,
-  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue` (a prompt `/queue` holds is
+  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue`, `/todo` (a prompt `/queue` holds is
   checked like a typed one, when it is queued). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
   MCP resource tools stay while some server the session has passes every layer, and list, read and
   name in the `mcp_servers` section only such servers; code mode (`codemode`) and tool search
   (`tool_search`) need that and the `tools` rule too, since a script calls tools;
-  `conversations`, `sessions` and the swarm's tools are always kept. Tools only other tools call are
+  `conversations`, `sessions`, `todo` and the swarm's tools are always kept: they coordinate, they give no
+  capability, so a read-only reviewer or scout still claims and closes its verification items. Tools only other tools call are
   owned by one: code mode's internal `pi.codemode.*` by `codemode`; they are not filtered, but the
   hook refuses them under any other caller, whatever the profile. A tools-only tool nobody owns follows the `tools` rule. A
   `beforeTool` hook refuses every call the profile denies, a model's or a nested one (a code mode
@@ -833,7 +938,8 @@ State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per chi
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or
 sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
 waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
-subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
+subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue),
+`pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
 ## MCP

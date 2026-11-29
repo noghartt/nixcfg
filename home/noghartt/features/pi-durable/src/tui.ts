@@ -78,6 +78,7 @@ import {
 	parseAccountsCommand,
 } from "./accounts-view.ts";
 import { SwarmBoardComponent } from "./swarm-board.ts";
+import { todoCompletions, todoPanel, todoReport, type TodoView } from "./todo.ts";
 import { Transcript } from "./transcript.ts";
 import { parseShellInput, SHELL_KIND, ShellCards, type ShellData } from "./shell.ts";
 import {
@@ -195,6 +196,7 @@ export class DurableTui {
 	readonly #editor: CustomEditor;
 	readonly #cwd: string;
 	readonly #activity = new Container();
+	readonly #todo = new Container();
 	/** A mounted component that refreshes itself until it leaves the screen. */
 	#mounted: { dispose(): void } | undefined;
 	// What mount() last showed, and prompts layered over it: a login can run while an approval is asked, and
@@ -268,6 +270,7 @@ export class DurableTui {
 		const dock = new VStack([
 			{ component: this.#tasks, shrink: 1, minSize: 0 },
 			{ component: this.#activity, shrink: 1, minSize: 0 },
+			{ component: this.#todo, shrink: 1, minSize: 0 },
 			{ component: this.#queue, shrink: 1, minSize: 0 },
 			{ component: this.#notices, shrink: 1, minSize: 0 },
 			{ component: this.#editorContainer, shrink: 1, minSize: 3 },
@@ -278,6 +281,7 @@ export class DurableTui {
 			this.#shellCards.container,
 			this.#tasks,
 			this.#activity,
+			this.#todo,
 			this.#queue,
 			this.#notices,
 			this.#editorContainer,
@@ -408,6 +412,7 @@ export class DurableTui {
 		this.#shellCards.sync(view.shells ?? [], view.conversation.entries);
 		this.#syncTasks(view.tasks);
 		this.#syncActivity(view.activity);
+		this.#syncTodo(view.todo);
 		this.#syncQueue((view.conversation.docs["pi.inbox"] ?? { items: [] }) as InboxState, view.queued ?? []);
 		this.#syncNotices(view);
 		this.#thinkingLevel = agentOf(view.conversation).thinkingLevel ?? "off";
@@ -484,6 +489,15 @@ export class DurableTui {
 		if (activity.length > 6) {
 			this.#activity.addChild(new TruncatedText(theme.fg("dim", `  … ${activity.length - 6} more`), 1, 0));
 		}
+	}
+
+	/** The shown conversation's root todo list, while it has open items: the count and the items in progress. */
+	#syncTodo(todo: TodoView | undefined): void {
+		this.#todo.clear();
+		const panel = todoPanel(todo?.items);
+		if (panel === undefined) return;
+		this.#todo.addChild(new TruncatedText(theme.fg("accent", panel.head) + theme.fg("dim", " · /todo"), 1, 0));
+		for (const row of panel.rows) this.#todo.addChild(new TruncatedText(theme.fg("muted", row), 1, 0));
 	}
 
 	#syncQueue(inbox: InboxState, queued: readonly string[]): void {
@@ -1336,6 +1350,12 @@ export async function runDurableTui(
 					{ value: "clear", label: "clear", description: "Drop every queued prompt" },
 				].filter((item) => item.value.startsWith(prefix.toLowerCase())),
 		},
+		{
+			name: "todo",
+			description: "The todo list this conversation shares with its subagents and swarm (bare: show it)",
+			argumentHint: "[add <text> | done <id> | rm <id> | clear [all]]",
+			getArgumentCompletions: (prefix) => todoCompletions(prefix, () => source.current().todo?.items ?? []),
+		},
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
 		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
 		{
@@ -1468,6 +1488,9 @@ export async function runDurableTui(
 				return void controller.goal(args);
 			case "queue":
 				return void controller.queue(args);
+			case "todo":
+				if (args === "" || args === "list") return showLines("Todo list", () => todoReport(source.current().todo?.items));
+				return void controller.todo(args);
 			case "status":
 				return showStatus();
 			case "trace":
