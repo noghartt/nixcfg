@@ -48,6 +48,7 @@ let
     "peek"
     "follow"
     "spill"
+    "checkpoints"
     "swarm"
     "swarm-board"
     "research"

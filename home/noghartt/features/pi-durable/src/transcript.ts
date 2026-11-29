@@ -16,6 +16,7 @@ import {
 import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
+import { REWIND_KIND, type RewindNoteData } from "./checkpoints.ts";
 import { isInput, userText } from "./runtime.ts";
 import {
 	GOAL_KIND,
@@ -247,6 +248,13 @@ export class Transcript {
 				lines: 3,
 				...(continued || entry.kind === GOAL_RESULT_KIND ? { more: `Goal: ${data.condition ?? ""}` } : {}),
 			});
+			this.#summaries.push(note);
+			this.chat.addChild(new Spacer(1));
+			this.chat.addChild(note);
+		} else if (entry.kind === REWIND_KIND && entry.data !== undefined) {
+			// What a code-only rewind put back; the model reads a longer note.
+			const data = entry.data as RewindNoteData;
+			const note = new NoteComponent(data.title, data.text, this.#expanded, { lines: 3 });
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);

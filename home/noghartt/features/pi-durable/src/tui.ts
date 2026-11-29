@@ -888,6 +888,82 @@ export async function runDurableTui(
 		view.mount(selector);
 	};
 
+	/**
+	 * /rewind: the shown conversation's user messages (pi's tree as a chain, each labelled with the tracked files changed
+	 * after it), then what to restore to just before the chosen one: code and conversation, either alone.
+	 */
+	const showRewind = async (): Promise<void> => {
+		const session = await controller.rewindTree();
+		if (session === undefined) return;
+		if (session.tree.length === 0) return controller.notify("info", "No user messages to rewind to");
+		const selector = branchTree(
+			{ ...session, branches: [] },
+			{
+				title: "Rewind",
+				summary: "this conversation's messages; the label counts tracked files changed after each",
+				hint: "Enter on a message restores the code, the conversation, or both to just before it.",
+				keys: "Only files changed through write and edit are tracked; bash and ! commands are not.",
+				rows: rows(),
+				onSelect: (nodeId) => chooseRewind(nodeId, session.points[nodeId]),
+				onCancel: () => view.restoreEditor(),
+				onLabelChange: () => {},
+			},
+		);
+		const handleInput = selector.handleInput.bind(selector);
+		// The labels here are file counts, not the session's labels: the label editor stays closed.
+		selector.handleInput = (data: string): void => {
+			if (!getKeybindings().matches(data, "app.tree.editLabel")) handleInput(data);
+		};
+		view.mount(selector);
+	};
+
+	const chooseRewind = (nodeId: string, point: { text: string; changed: readonly string[] } | undefined): void => {
+		const count = point?.changed.length ?? 0;
+		const files = `${count} tracked file${count === 1 ? "" : "s"}`;
+		const names = count === 0 ? "" : `: ${point!.changed.slice(0, 4).join(", ")}${count > 4 ? ", …" : ""}`;
+		const items: SelectItem[] = [
+			...(count === 0
+				? []
+				: [
+						{
+							value: "both",
+							label: "Restore code and conversation",
+							description: `Branch just before this message, its text in the editor, and restore ${files}${names}`,
+						},
+					]),
+			{
+				value: "conversation",
+				label: "Restore conversation",
+				description: `As /fork: branch just before this message${count === 0 ? "; no tracked file changed after it" : "; files stay as they are"}`,
+			},
+			...(count === 0
+				? []
+				: [
+						{
+							value: "code",
+							label: "Restore code",
+							description: `Restore ${files}${names}; the conversation goes on, told what changed`,
+						},
+					]),
+			{ value: "cancel", label: "Never mind" },
+		];
+		view.mount(
+			new ListSelector(
+				`Rewind to before “${point?.text ?? "this message"}”`,
+				items,
+				(value) => {
+					view.restoreEditor();
+					if (value === "conversation") return void navigate(nodeId);
+					if (value !== "both" && value !== "code") return;
+					void controller.rewind(nodeId, value).then((text) => {
+						if (text !== undefined) view.editor.setText(text);
+					});
+				},
+				() => view.restoreEditor(),
+			),
+		);
+	};
+
 	const showSwarmBoard = (): void => {
 		const board: SwarmBoardComponent = new SwarmBoardComponent(
 			() => controller.swarmBoard(),
@@ -1258,6 +1334,7 @@ export async function runDurableTui(
 		},
 		{ name: "tree", description: "Navigate the session tree (switch branches)" },
 		{ name: "fork", description: "Branch from a previous message or answer (the tree without tool results)" },
+		{ name: "rewind", description: "Restore the code, the conversation, or both to before a previous message (file checkpoints)" },
 		{ name: "clone", description: "Branch the current conversation at its current position" },
 		{ name: "switch", description: "Switch to the main conversation, a branch, or a subagent's" },
 		{ name: "stop", description: "Stop a working subagent or a watcher" },
@@ -1407,6 +1484,8 @@ export async function runDurableTui(
 				return void showTree("tree");
 			case "fork":
 				return void showTree("fork");
+			case "rewind":
+				return void showRewind();
 			case "clone":
 				return void controller.clone();
 			case "switch":
@@ -1499,36 +1578,34 @@ export async function runDurableTui(
 	});
 	view.setCommands(commands(), references);
 
-	// Tools that must ask the user get a yes/no list in place of the editor.
+	// Tools that must ask the user get a list in place of the editor: yes/no, or a restore's choices (/rewind).
+	const ask = (title: string, heading: string, items: SelectItem[], signal: AbortSignal | undefined): Promise<string | undefined> =>
+		new Promise<string | undefined>((resolve) => {
+			let settled = false;
+			let close = (): void => {};
+			const release = view.waiting(title);
+			const settle = (answer: string | undefined): void => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
+				release();
+				close();
+				resolve(answer);
+			};
+			const onAbort = (): void => settle(undefined);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			// A layer, so a login dialog under it comes back once this is answered.
+			close = view.layer(new ListSelector(heading, items, settle, () => settle(undefined)));
+		});
 	const unhandle = approvals.handle(
-		(request, signal) =>
-			new Promise<boolean>((resolve) => {
-				let settled = false;
-				let close = (): void => {};
-				const release = view.waiting(request.title);
-				const settle = (answer: boolean): void => {
-					if (settled) return;
-					settled = true;
-					signal?.removeEventListener("abort", onAbort);
-					release();
-					close();
-					resolve(answer);
-				};
-				const onAbort = (): void => settle(false);
-				signal?.addEventListener("abort", onAbort, { once: true });
-				// A layer, so a login dialog under it comes back once this is answered.
-				close = view.layer(
-					new ListSelector(
-						request.title,
-						[
-							{ value: "yes", label: "Allow", description: request.message },
-							{ value: "no", label: "Deny" },
-						],
-						(value) => settle(value === "yes"),
-						() => settle(false),
-					),
-				);
-			}),
+		async (request, signal) => {
+			const items = [
+				{ value: "yes", label: "Allow", description: request.message },
+				{ value: "no", label: "Deny" },
+			];
+			return (await ask(request.title, request.title, items, signal)) === "yes";
+		},
+		(request, signal) => ask(request.title, `${request.title}\n${request.message}`, [...request.choices], signal),
 	);
 
 	// pi's theme handling: the theme setting (also light/dark pairs) resolved against the terminal's reported colors.

@@ -23,8 +23,10 @@ class BranchHeader implements Component {
 	readonly #hint: string;
 	readonly #keys: string | undefined;
 	readonly #branches: readonly BranchSummary[];
+	readonly #summary: string | undefined;
 
-	constructor(title: string, hint: string, keys: string | undefined, branches: readonly BranchSummary[]) {
+	constructor(title: string, hint: string, keys: string | undefined, branches: readonly BranchSummary[], summary?: string) {
+		this.#summary = summary;
 		this.#title = title;
 		this.#hint = hint;
 		this.#keys = keys;
@@ -42,7 +44,8 @@ class BranchHeader implements Component {
 	render(width: number): string[] {
 		const shown = this.#branches.find((branch) => branch.shown);
 		const count = Math.max(0, this.#branches.length - 1);
-		const summary = `${plural(count, "branch")} besides main${shown === undefined ? "" : ` · showing ${shown.label}`}`;
+		const summary =
+			this.#summary ?? `${plural(count, "branch")} besides main${shown === undefined ? "" : ` · showing ${shown.label}`}`;
 		const lines = [
 			`  ${theme.bold(this.#title)}  ${theme.fg("muted", summary)}`,
 			theme.fg("dim", `  ${this.#hint}`),
@@ -73,6 +76,8 @@ export interface BranchTreeOptions {
 	readonly hint: string;
 	/** A second hint line, for keys besides pi's own. */
 	readonly keys?: string;
+	/** In place of the branch count beside the title, for a tree that is not the session's (/rewind). */
+	readonly summary?: string;
 	readonly filter?: "default" | "no-tools" | "user-only";
 	readonly rows: number;
 	readonly onSelect: (nodeId: string) => void;
@@ -85,7 +90,7 @@ export interface BranchTreeOptions {
  * The overview replaces the selector's "Session Tree" title, the child it adds third.
  */
 export function branchTree(session: SessionTree, options: BranchTreeOptions): TreeSelectorComponent {
-	const header = new BranchHeader(options.title, options.hint, options.keys, session.branches);
+	const header = new BranchHeader(options.title, options.hint, options.keys, session.branches, options.summary);
 	const selector = new TreeSelectorComponent(
 		session.tree,
 		session.leafId,
