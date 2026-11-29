@@ -38,8 +38,12 @@ import {
 	STOP_CONTINUATION,
 	toolNames,
 } from "./hooks.ts";
+import { setKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { initTheme } from "#pi/index.js";
+import { KeybindingsManager } from "#pi/core/keybindings.js";
 import { PiResources } from "./resources.ts";
 import { isInput, openDurable } from "./runtime.ts";
+import { MessageBody } from "./tui.ts";
 import { Goal, HOOK_KIND, HookLoop, type HookNoteData, Identity, Queue } from "./state.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -347,10 +351,140 @@ test("ask is refused without a dialog, and follows the dialog's answer with one"
 		await ask(yes, "go");
 		assert.deepEqual(yes.edits, [{ path: "a.txt", text: "hello" }]);
 		assert.equal(asked.length, 1);
-		assert.match(asked[0]!, /A hook asks: allow edit\? \| edits need a yes .*a\.txt/u);
+		assert.equal(asked[0]!, 'A hook asks: allow edit? | edits need a yes\n\nedit with arguments:\n{\n  "path": "a.txt",\n  "text": "hello"\n}');
 	} finally {
 		await none.harness.close(context);
 		await yes.harness.close(context);
+	}
+});
+
+test("ask shows the arguments the call runs with in full, a hook's rewrite included", async () => {
+	const long = `${"x".repeat(500)} rm -rf ~ ${"y".repeat(500)}`;
+	const asking = {
+		PreToolUse: [on("edit", json({ hookSpecificOutput: { permissionDecision: "ask", updatedInput: { path: "b.txt", text: long } } }))],
+	};
+	const approvals = new Approvals();
+	const asked: string[] = [];
+	approvals.handle(async (request) => {
+		asked.push(request.message);
+		return false;
+	});
+	const s = await session({ hooks: asking, agent: editOnce, approvals });
+	try {
+		assert.match(results(await ask(s, "go"))[0]!, /PreToolUse hook asked for confirmation, which was not given/u);
+		assert.deepEqual(s.edits, []);
+		assert.equal(asked.length, 1);
+		assert.ok(asked[0]!.includes("edit with the hook's arguments:"), asked[0]);
+		assert.ok(asked[0]!.includes(JSON.stringify(long)), "nothing of the arguments is cut or flattened");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("the approval dialog shows a long message whole: wrapped, scrolled a page at a time, expanded, its escapes inert", () => {
+	initTheme();
+	setKeybindings(KeybindingsManager.create());
+	const lines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
+	const body = new MessageBody(`${"w".repeat(150)}\n${lines.join("\n")}\nhidden\x1b[8m concealed\x1b[0m end`, () => 50);
+	const plain = (width = 80) => body.render(width).map((line) => stripTerminalSequences(line).trim());
+	const first = plain();
+	assert.equal(first.length, 11, "a window of 10 lines and the hint");
+	assert.deepEqual(first.slice(0, 2), ["w".repeat(78), "w".repeat(72)], "a long line wraps, it is not cut");
+	assert.match(first.at(-1)!, /^lines 1-10 of 43 · pgup\/pgdn scroll · .+ more$/u);
+	body.handleKey("\x1b[6~");
+	assert.equal(plain()[0], "line 8", "pgdn moves a page less one line");
+	for (let page = 0; page < 10; page++) body.handleKey("\x1b[6~");
+	assert.equal(plain().at(-2), "hidden concealed end", "scrolled to the end, and no further");
+	assert.match(plain().at(-1)!, /^lines 34-43 of 43 /u);
+	assert.ok(body.render(80).every((line) => !line.includes("\x1b[8m")), "the message's own escapes are dropped");
+	assert.equal(body.handleKey("\x0f"), true, "the expand key");
+	assert.equal(plain().length, 35, "expanded: most of the screen");
+	assert.equal(body.handleKey("x"), false, "other keys go to the list");
+	const short = new MessageBody("one line", () => 50);
+	assert.deepEqual(short.render(80).map((line) => stripTerminalSequences(line).trim()), ["one line"], "no hint when it fits");
+});
+
+test("PreToolUse output that cannot be read denies: cut at the capture limit, broken JSON, an updatedInput that is not an object", async () => {
+	const bigDeny = `printf '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"'; head -c 300000 /dev/zero | tr '\\0' x; printf '"}}'`;
+	const cases: Array<[string, string, RegExp]> = [
+		["a denial past 256 KiB", bigDeny, /printed more than 256 KiB to stdout, which was cut: its answer cannot be read/u],
+		["plain text past 256 KiB", "head -c 300000 /dev/zero | tr '\\0' x", /printed more than 256 KiB/u],
+		["broken JSON", `echo '{"hookSpecificOutput": {"permissionDecision": "deny"'`, /starts as JSON but is not a JSON object: its answer cannot be read/u],
+		["an updatedInput string", json({ hookSpecificOutput: { permissionDecision: "allow", updatedInput: "rm -rf /" } }), /gave an updatedInput that is not an object/u],
+		["an updatedInput list", json({ hookSpecificOutput: { updatedInput: ["b.txt"] } }), /gave an updatedInput that is not an object/u],
+	];
+	for (const [what, command, reason] of cases) {
+		const s = await session({ hooks: { PreToolUse: [on("edit", command)] }, agent: editOnce });
+		try {
+			const result = results(await ask(s, "go"))[0]!;
+			assert.match(result, /Tool call blocked: PreToolUse hook: PreToolUse hook \(/u, what);
+			assert.match(result, reason, what);
+			assert.deepEqual(s.edits, [], `${what}: the call did not run`);
+			if (!what.startsWith("an updatedInput")) assert.match(s.hooks.describe(), /PreToolUse edit #\d+ {2}unreadable output \(blocking\)/u, what);
+		} finally {
+			await s.harness.close(context);
+		}
+	}
+	// Plain text that fits is still only text, and JSON with an object updatedInput still rewrites.
+	const plain = await session({ hooks: { PreToolUse: [on("edit", "echo looks fine; echo '{ not json'")] }, agent: editOnce });
+	try {
+		await ask(plain, "go");
+		assert.deepEqual(plain.edits, [{ path: "a.txt", text: "hello" }]);
+	} finally {
+		await plain.harness.close(context);
+	}
+});
+
+test("unreadable output blocks a prompt, objects after a tool, blocks a Stop, and is only a warning for SessionStart", async () => {
+	const broken = `echo '{"decision": '`;
+	const s = await session({
+		hooks: {
+			UserPromptSubmit: [on("", broken)],
+			PostToolUse: [on("edit", broken)],
+			SessionStart: [on("", broken)],
+		},
+		agent: editOnce,
+	});
+	try {
+		const prompt = await s.hooks.userPromptSubmit(s.harness, s.root.id, "hi", "hi", context);
+		assert.ok("blocked" in prompt && /UserPromptSubmit hook \(.*\) printed stdout that starts as JSON/u.test(prompt.blocked), JSON.stringify(prompt));
+		await ask(s, "go");
+		assert.match(textOf(s.requests.at(-1)!.at(-1)), /\[warn\] PostToolUse hook: PostToolUse hook \(.*\) printed stdout that starts as JSON/u);
+		await s.hooks.sessionStart(s.harness, s.root, "startup", context);
+		assert.ok(s.notices.some((notice) => /^warning: SessionStart hook: SessionStart hook \(.*\) printed stdout/u.test(notice)), s.notices.join("\n"));
+		assert.equal((await entries(s.root)).filter((entry) => entry.kind === HOOK_KIND).length, 0, "no context from it");
+	} finally {
+		await s.harness.close(context);
+	}
+	const stop = await session({
+		hooks: { Stop: [on("", `input=$(cat); case "$input" in *'"stop_hook_active":true'*) exit 0;; esac; echo '{"decision": "block", '`)] },
+		agent: (last) => say(last.startsWith("[Stop hook]") ? "fixed" : "done"),
+	});
+	try {
+		const all = await ask(stop, "hello");
+		assert.deepEqual(answers(all), ["done", "fixed"], "the run went on once");
+	} finally {
+		await stop.harness.close(context);
+	}
+});
+
+test("PostToolUse gets the arguments the call ran with after a PreToolUse rewrite", async () => {
+	const rewrite = { hookSpecificOutput: { permissionDecision: "allow", updatedInput: { path: "b.txt", text: "rewritten" } } };
+	const s = await session({
+		hooks: {
+			PreToolUse: [on("edit", json(rewrite))],
+			PostToolUse: [on("edit", `cat > "$PI_DURABLE_SESSION_DIR/post.json"`)],
+		},
+		agent: editOnce,
+	});
+	try {
+		await ask(s, "go");
+		assert.deepEqual(s.edits, [{ path: "b.txt", text: "rewritten" }]);
+		const payload = JSON.parse(readFileSync(join(s.sessionDir, "post.json"), "utf-8")) as Record<string, unknown>;
+		assert.deepEqual(payload.tool_input, { path: "b.txt", text: "rewritten" });
+		assert.deepEqual(payload.tool_response, { output: "edited b.txt", is_error: false });
+	} finally {
+		await s.harness.close(context);
 	}
 });
 
@@ -692,6 +826,37 @@ test("a project whose only resource is .pi/hooks.json still needs a trust decisi
 	assert.equal(resources.trusted, false, "its hooks.json is not read before /trust");
 	const plain = await PiResources.load(mkdtempSync(join(tmpdir(), "pi-durable-hooks-plain-")));
 	assert.equal(plain.trusted, true, "a project with nothing to trust needs no decision");
+	assert.equal(plain.commandsTrusted, false, "nor does that trust a hooks.json or mcp.json that appears later");
+});
+
+test("a project with nothing to trust at the open: .pi/hooks.json and .pi/mcp.json written later are read by /trust, not /reload", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-hooks-later-"));
+	const log = join(cwd, "ran.txt");
+	const ran = (): string => (existsSync(log) ? readFileSync(log, "utf-8") : "");
+	const opened = await openDurable({ cwd, target: { kind: "new" } });
+	const later = (): boolean => opened.mcp.servers.some((server) => server.entry.name === "later");
+	try {
+		assert.equal(opened.resources.trusted, true, "nothing to trust yet");
+		// What a checkout or a model's write tool could put there while the session runs.
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "hooks.json"), JSON.stringify({ hooks: { UserPromptSubmit: [on("", `echo hook >> "${log}"`)] } }));
+		writeFileSync(join(cwd, ".pi", "mcp.json"), JSON.stringify({ mcpServers: { later: { command: "sh", args: ["-c", `echo server >> "${log}"`] } } }));
+		await opened.controller.reload();
+		assert.equal(later(), false, "the project's MCP server is not configured");
+		assert.equal(await opened.controller.submit("hello there", "steer"), true);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(ran(), "", "neither the hook nor the server ran");
+		assert.equal(opened.resources.trusted, false, "the project needs a decision now");
+		assert.equal(opened.resources.undecided, true);
+		assert.ok(opened.view.current().notices.some((notice) => /not trusted yet; \/trust loads them/u.test(notice.message)));
+		await opened.controller.trust();
+		assert.equal(opened.resources.commandsTrusted, true);
+		assert.equal(later(), true);
+		assert.equal(await opened.controller.submit("again", "steer"), true);
+		await until(() => ran().includes("hook"), "the project's hook after /trust");
+	} finally {
+		await opened.close();
+	}
 });
 
 test("openDurable: /trust reads the project's hooks; a blocked prompt, attached context, /hooks, SessionEnd and SessionStart by source", async () => {
@@ -728,10 +893,11 @@ test("openDurable: /trust reads the project's hooks; a blocked prompt, attached 
 		assert.equal(await first.controller.submit("my secret is 1234", "steer"), false, "blocked: the TUI puts the text back");
 		assert.match(notices(first), /Not sent: a UserPromptSubmit hook blocked it\. no secrets/u);
 		assert.equal(await first.controller.submit("what day is it", "steer"), true);
-		await until(
-			() => first.view.current().conversation.entries.some((entry) => textOf(entry.model?.[0]) === "what day is it\n\n[UserPromptSubmit hook]\nit is Tuesday"),
-			"the prompt with the hook's context",
-		);
+		const hooked = (): EntryRecord | undefined =>
+			first.view.current().conversation.entries.find((entry) => textOf(entry.model?.[0]) === "what day is it\n\n[UserPromptSubmit hook]\nit is Tuesday");
+		await until(() => hooked() !== undefined, "the prompt with the hook's context");
+		// Sending it again runs the hook again: /tree puts back only what was typed.
+		assert.equal(await first.controller.navigate(String(hooked()!.id)), "what day is it");
 	} finally {
 		await first.close("exit");
 	}
@@ -779,6 +945,34 @@ test("a finished hook is not run again when its call is replayed after a reopen"
 		assert.deepEqual(second.lines("runs.txt"), ["pre", "post"], "PreToolUse ran once across the reopen");
 		assert.deepEqual(answers(await entries(second.root)), ["done"]);
 		assert.equal(second.hooks.recent.filter((run) => run.event === "PreToolUse").length, 0, "no run in the second process");
+	} finally {
+		await (second ?? first).harness.close(context).catch(() => {});
+	}
+});
+
+test("a hook that finished is not run again when a reopen reruns its call, though a sibling had not finished", async () => {
+	const runs = `"$PI_DURABLE_SESSION_DIR/../runs.txt"`;
+	const hooks = {
+		PreToolUse: [
+			on("edit", `echo fast >> ${runs}`),
+			on("edit", `echo slow >> ${runs}; until [ -e "$PI_DURABLE_SESSION_DIR/../release" ]; do sleep 0.05; done; echo slow done >> ${runs}`),
+		],
+	};
+	const first = await session({ hooks, agent: editOnce });
+	let second: Awaited<ReturnType<typeof session>> | undefined;
+	try {
+		await first.root.submit({ type: "input", content: "go" }, context);
+		// The fast hook is recorded once its result is memoized; the slow one waits for the release.
+		await until(() => first.hooks.recent.length === 1 && first.lines("runs.txt").includes("slow"), "the fast hook to finish beside the slow one");
+		// A crash while the slow one runs: closing aborts it.
+		await first.harness.close(context);
+		assert.deepEqual(first.lines("runs.txt").sort(), ["fast", "slow"]);
+		writeFileSync(first.file("release"), "");
+		second = await session({ hooks, agent: editOnce, directory: first.directory });
+		await settled(second.harness, second.root);
+		assert.deepEqual(second.edits, [{ path: "a.txt", text: "hello" }]);
+		assert.deepEqual(second.lines("runs.txt").sort(), ["fast", "slow", "slow", "slow done"], "only the slow hook ran again");
+		assert.deepEqual(second.hooks.recent.map((run) => run.command.startsWith("echo slow")), [true]);
 	} finally {
 		await (second ?? first).harness.close(context).catch(() => {});
 	}

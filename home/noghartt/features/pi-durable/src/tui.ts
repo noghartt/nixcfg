@@ -19,6 +19,7 @@ import {
 	Input,
 	matchesKey,
 	ProcessTerminal,
+	replaceControlCharacters,
 	ScrollView,
 	type SelectItem,
 	SelectList,
@@ -27,10 +28,12 @@ import {
 	setCapabilityOverrides,
 	setKeybindings,
 	type SlashCommand,
+	stripTerminalSequences,
 	Text,
 	TruncatedText,
 	TuiAltScreen,
 	VStack,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import {
 	copyToClipboard,
@@ -105,25 +108,82 @@ const SELECT_THEME: SelectListTheme = {
 	noMatch: (text) => theme.fg("warning", text),
 };
 
-/** A filterable list in place of the editor. */
+/**
+ * A dialog's message in full, a window of it at a time: what an approval asks about (a command, a call's arguments) is
+ * never cut or flattened, however long. pgup/pgdn scroll, the expand key makes the window most of the screen.
+ */
+export class MessageBody implements Component {
+	readonly #lines: string[];
+	readonly #rows: () => number;
+	#wrapped: string[] = [];
+	#width = -1;
+	#top = 0;
+	#expanded = false;
+
+	constructor(text: string, rows: () => number) {
+		// The text may come from a model: no escape sequence of its own may restyle or hide part of it.
+		this.#lines = text.split("\n").map((line) => replaceControlCharacters(stripTerminalSequences(line)));
+		this.#rows = rows;
+	}
+
+	#height(): number {
+		return this.#expanded ? Math.max(10, this.#rows() - 16) : 10;
+	}
+
+	invalidate(): void {
+		this.#width = -1;
+	}
+
+	render(width: number): string[] {
+		const inner = Math.max(10, width - 2);
+		if (inner !== this.#width) {
+			this.#wrapped = this.#lines.flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line, inner)));
+			this.#width = inner;
+		}
+		const height = this.#height();
+		this.#top = Math.min(this.#top, Math.max(0, this.#wrapped.length - height));
+		const shown = this.#wrapped.slice(this.#top, this.#top + height).map((line) => ` ${theme.fg("muted", line)}`);
+		if (this.#wrapped.length <= height && !this.#expanded) return shown;
+		const last = this.#top + shown.length;
+		const more = this.#expanded ? "less" : "more";
+		shown.push(theme.fg("dim", ` lines ${this.#top + 1}-${last} of ${this.#wrapped.length} · pgup/pgdn scroll · ${keyText("app.tools.expand")} ${more}`));
+		return shown;
+	}
+
+	/** Whether it took the key. */
+	handleKey(data: string): boolean {
+		const keys = getKeybindings();
+		const page = Math.max(1, this.#height() - 1);
+		if (keys.matches(data, "tui.select.pageUp")) this.#top = Math.max(0, this.#top - page);
+		else if (keys.matches(data, "tui.select.pageDown")) this.#top += page;
+		else if (keys.matches(data, "app.tools.expand")) this.#expanded = !this.#expanded;
+		else return false;
+		return true;
+	}
+}
+
+/** A filterable list in place of the editor, under its title and, for a dialog, the message it asks about. */
 class ListSelector extends Container implements Focusable {
 	readonly #input = new Input();
 	readonly #listContainer = new Container();
 	readonly #items: SelectItem[];
 	readonly #onSelect: (value: string) => void;
 	readonly #onCancel: () => void;
+	readonly #body: MessageBody | undefined;
 	#list: SelectList;
 	#focused = false;
 
-	constructor(title: string, items: SelectItem[], onSelect: (value: string) => void, onCancel: () => void) {
+	constructor(title: string, items: SelectItem[], onSelect: (value: string) => void, onCancel: () => void, body?: MessageBody) {
 		super();
 		this.#items = items;
 		this.#onSelect = onSelect;
 		this.#onCancel = onCancel;
+		this.#body = body;
 		this.#list = this.#build(items);
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
 		this.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0));
+		if (body !== undefined) this.addChild(body);
 		this.addChild(this.#input);
 		this.addChild(new Spacer(1));
 		this.addChild(this.#listContainer);
@@ -145,6 +205,7 @@ class ListSelector extends Container implements Focusable {
 			this.#list.handleInput(data);
 			return;
 		}
+		if (this.#body?.handleKey(data) === true) return;
 		this.#input.handleInput(data);
 		const query = this.#input.getValue();
 		const filtered =
@@ -1681,7 +1742,13 @@ export async function runDurableTui(
 	view.setCommands(commands(), references);
 
 	// Tools that must ask the user get a list in place of the editor: yes/no, or a restore's choices (/rewind).
-	const ask = (title: string, heading: string, items: SelectItem[], signal: AbortSignal | undefined): Promise<string | undefined> =>
+	const ask = (
+		title: string,
+		heading: string,
+		items: SelectItem[],
+		signal: AbortSignal | undefined,
+		message?: string,
+	): Promise<string | undefined> =>
 		new Promise<string | undefined>((resolve) => {
 			let settled = false;
 			let close = (): void => {};
@@ -1697,15 +1764,17 @@ export async function runDurableTui(
 			const onAbort = (): void => settle(undefined);
 			signal?.addEventListener("abort", onAbort, { once: true });
 			// A layer, so a login dialog under it comes back once this is answered.
-			close = view.layer(new ListSelector(heading, items, settle, () => settle(undefined)));
+			const body = message === undefined ? undefined : new MessageBody(message, rows);
+			close = view.layer(new ListSelector(heading, items, settle, () => settle(undefined), body));
 		});
 	const unhandle = approvals.handle(
 		async (request, signal) => {
+			// The message above the answers, whole: a one-line description would cut what is being allowed.
 			const items = [
-				{ value: "yes", label: "Allow", description: request.message },
+				{ value: "yes", label: "Allow" },
 				{ value: "no", label: "Deny" },
 			];
-			return (await ask(request.title, request.title, items, signal)) === "yes";
+			return (await ask(request.title, request.title, items, signal, request.message)) === "yes";
 		},
 		(request, signal) => ask(request.title, `${request.title}\n${request.message}`, [...request.choices], signal),
 	);

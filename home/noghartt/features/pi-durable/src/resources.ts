@@ -10,7 +10,9 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "#pi/core/t
  * and packages; prompt templates; AGENTS.md files. Pi extensions are not loaded (Durable has its own).
  *
  * Project resources follow pi's trust: a saved decision (`trust.json`, written by `pi` or `/trust`), or trusted when
- * the project has nothing that needs trust. An undecided project loads untrusted until `/trust`.
+ * the project has nothing that needs trust. An undecided project loads untrusted until `/trust`. The rule is applied
+ * again at every reload, to the project as it is then: having had nothing to trust when the session opened is no
+ * approval of what appeared since (a checkout, or a file a tool wrote; pi saves trust for those, pi-durable does not).
  */
 export class PiResources {
 	readonly cwd: string;
@@ -18,19 +20,25 @@ export class PiResources {
 	readonly settings: SettingsManager;
 	readonly #trustStore = new ProjectTrustStore(this.agentDir);
 	#loader: DefaultResourceLoader;
-	#trusted: boolean;
+	/** The saved decision at the last look. */
+	#saved: boolean | null = null;
+	#trusted = false;
 	/** Set when the project needs a trust decision nobody made yet. */
-	#undecided: boolean;
+	#undecided = false;
 
 	private constructor(cwd: string) {
 		this.cwd = cwd;
-		const saved = this.#trustStore.get(cwd);
-		// Pi's list does not know hooks.json, which runs commands: a project with one needs a decision too.
-		const needsTrust = hasTrustRequiringProjectResources(cwd) || existsSync(join(cwd, ".pi", "hooks.json"));
-		this.#undecided = saved === null && needsTrust;
-		this.#trusted = saved ?? !this.#undecided;
+		this.#decide();
 		this.settings = SettingsManager.create(cwd, this.agentDir, { projectTrusted: this.#trusted });
 		this.#loader = this.#createLoader();
+	}
+
+	#decide(): void {
+		this.#saved = this.#trustStore.get(this.cwd);
+		// Pi's list does not know hooks.json, which runs commands: a project with one needs a decision too.
+		const needsTrust = hasTrustRequiringProjectResources(this.cwd) || existsSync(join(this.cwd, ".pi", "hooks.json"));
+		this.#undecided = this.#saved === null && needsTrust;
+		this.#trusted = this.#saved ?? !this.#undecided;
 	}
 
 	static async load(cwd: string): Promise<PiResources> {
@@ -56,8 +64,19 @@ export class PiResources {
 		return this.#undecided;
 	}
 
-	/** Re-read settings, skills, prompts, and context files from disk. */
+	/**
+	 * Whether the project's files that run commands (`.pi/hooks.json`, `.pi/mcp.json` with its stdio servers) may be
+	 * read: only on a saved decision. A project with one of them needs a decision by the rule above, so this is that
+	 * rule; asking the saved decision alone also covers a file written after the last reload looked.
+	 */
+	get commandsTrusted(): boolean {
+		return this.#saved === true;
+	}
+
+	/** Decide trust again, then re-read settings, skills, prompts, and context files from disk. */
 	async reload(): Promise<void> {
+		this.#decide();
+		this.settings.setProjectTrusted(this.#trusted);
 		await this.settings.reload();
 		await this.#loader.reload();
 	}
@@ -65,9 +84,6 @@ export class PiResources {
 	/** Save trust for this directory, as pi's `/trust` does, and load the project's resources. */
 	async trust(): Promise<void> {
 		this.#trustStore.set(this.cwd, true);
-		this.#trusted = true;
-		this.#undecided = false;
-		this.settings.setProjectTrusted(true);
 		await this.reload();
 	}
 
