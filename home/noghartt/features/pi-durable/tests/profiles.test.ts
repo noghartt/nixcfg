@@ -111,7 +111,7 @@ test("profiles: globs, filters, MCP rules and the session command exemption", ()
 	assert.ok(!allowsSkill(profile, "git-push"));
 	assert.ok(!allowsSkill(profile, "research"));
 	// Session commands are never filtered; feature commands, templates and skill commands are.
-	for (const name of ["model", "profiles", "agents", "switch", "tree", "quit", "mcp", "sandbox"]) assert.ok(allowsCommand(profile, name), name);
+	for (const name of ["model", "profiles", "agents", "switch", "tree", "quit", "mcp", "sandbox", "goal", "queue"]) assert.ok(allowsCommand(profile, name), name);
 	assert.ok(allowsCommand(profile, "btw"));
 	assert.ok(!allowsCommand(profile, "swarm"));
 	assert.ok(!allowsCommand(profile, "review-template"));
@@ -898,4 +898,16 @@ test("MCP resource tools list and read only the servers the conversation's profi
 	} finally {
 		await mcp.close();
 	}
+});
+
+test("--profile and --agent parse beside the other flags", async () => {
+	const { parseMainArgs } = await import("./cli-args.ts");
+	assert.deepEqual(parseMainArgs(["--profile", "focus", "--agent=lookout", "-c"]), {
+		kind: "open",
+		target: { kind: "continue" },
+		profile: "focus",
+		agent: "lookout",
+	});
+	assert.deepEqual(parseMainArgs(["--profile"]), { kind: "error", message: "--profile needs a name" });
+	assert.deepEqual(parseMainArgs(["--agent="]), { kind: "error", message: "--agent needs a name" });
 });
