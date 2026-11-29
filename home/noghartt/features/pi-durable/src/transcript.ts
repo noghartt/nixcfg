@@ -26,6 +26,7 @@ import {
 	PROFILE_KIND,
 	type ProfileSwitchData,
 	REPORT_KIND,
+	SCHEDULE_KIND,
 } from "./state.ts";
 
 /** The summary that replaced earlier context: collapsed to one line until expanded. */
@@ -240,7 +241,8 @@ export class Transcript {
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);
-		} else if ((entry.kind === GOAL_KIND || entry.kind === GOAL_RESULT_KIND) && entry.data !== undefined) {
+		} else if ((entry.kind === GOAL_KIND || entry.kind === GOAL_RESULT_KIND || entry.kind === SCHEDULE_KIND) && entry.data !== undefined) {
+			// A schedule's fire shares the goal card: its title, then the prompt as written.
 			const data = entry.data as GoalNoteData;
 			const continued = entry.kind === GOAL_KIND && data.condition !== undefined && data.condition !== data.text;
 			const note = new NoteComponent(data.title, data.text, this.#expanded, {

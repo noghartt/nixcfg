@@ -107,7 +107,20 @@ import {
 	setSessionSandbox,
 } from "./sandbox.ts";
 import { createSandboxTools } from "./sandbox-tools.ts";
-import { Background, Goal, type GoalState, Identity, Labels, ProfileDoc, Queue, SessionSandbox } from "./state.ts";
+import { parseScheduleCommand } from "./schedule-spec.ts";
+import { createdText, createSchedules, describeSchedules, scheduleStatus, staleSchedules } from "./schedules.ts";
+import {
+	Background,
+	Goal,
+	type GoalState,
+	Identity,
+	Labels,
+	ProfileDoc,
+	Queue,
+	type ScheduleRecord,
+	Schedules,
+	SessionSandbox,
+} from "./state.ts";
 import { resolveCliModel } from "#pi/core/model-resolver.js";
 import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
@@ -162,10 +175,10 @@ export interface ConversationSummary {
 	readonly background?: boolean;
 }
 
-/** Something working besides the shown conversation: another conversation with a run going, or a watcher. */
+/** Something working besides the shown conversation: another conversation with a run going, a watcher, a schedule. */
 export interface ActivityItem {
 	readonly key: string;
-	readonly kind: "conversation" | "watcher" | "swarm";
+	readonly kind: "conversation" | "watcher" | "swarm" | "schedule";
 	readonly label: string;
 	readonly status: string;
 	readonly model?: string;
@@ -305,6 +318,10 @@ export interface DurableController {
 	goal(argument: string): Promise<void>;
 	/** /queue: "" lists it, `clear`, `drop <n>`, `run`, anything else queues a prompt. */
 	queue(argument: string): Promise<void>;
+	/** /schedule on the shown conversation: "" lists, `cancel <id|name>`, `clear`, or a spec and a prompt makes one. */
+	schedule(argument: string): Promise<void>;
+	/** The shown conversation's schedules, for completion. */
+	schedules(): Promise<ScheduleRecord[]>;
 	/**
 	 * Switch the shown conversation's profile (`/profiles use`): at once when idle, else when its turn ends. Within its
 	 * parent's for a subagent, and narrowed by the conversation's agent as before.
@@ -537,6 +554,19 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const goalMaxTurns = goalLimit("PI_DURABLE_GOAL_MAX_TURNS", true);
 		const goalMaxCost = goalLimit("PI_DURABLE_GOAL_MAX_COST", false);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
+		// Schedules (src/schedules.ts) expand each fire as a typed prompt is, through `expandPrompt` once the session is open.
+		const scheduleExpander = Promise.withResolvers<(id: ConversationId, text: string) => Promise<string>>();
+		const schedules = createSchedules({
+			expand: async (id, text) => (await scheduleExpander.promise)(id, text),
+			check: async (reader, id, text) => {
+				const invoked = resources.commandOf(text);
+				if (invoked === undefined) return;
+				const profile = await profileOf(reader, id, context);
+				if (!allowsCommand(profile, invoked)) throw new Error(`/${invoked} is not in profile ${profile.name}; a fire could not send it`);
+			},
+			harness: () => host.harness,
+		});
+		registry.install(schedules.extension);
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));
 
@@ -549,7 +579,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				registry,
 				settings,
 				env: envs.env,
-				onReport: (error) => report(error),
+				// A Report wraps the error with what happened; the notice shows the error's message.
+				onReport: (info) => report(info.error),
 			},
 			context,
 		);
@@ -809,6 +840,19 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					});
 				}
 			}
+			for (const summary of state.conversations) {
+				const scheduled = await opened.snapshot(Schedules, summary.id, context);
+				for (const record of Object.values(scheduled?.schedules ?? {})) {
+					if (record.status !== "active" || taskWatch?.value.tasks[String(record.taskId)] === undefined) continue;
+					items.push({
+						key: `s${record.taskId}`,
+						kind: "schedule",
+						label: `schedule ${record.name}${summary.id === current.id ? "" : ` (${summary.label})`}`,
+						status: scheduleStatus(record, Date.now()),
+						taskId: record.taskId,
+					});
+				}
+			}
 			const swarmLine = await swarmActivity(opened);
 			if (swarmLine !== undefined) items.unshift({ key: "swarm", kind: "swarm", ...swarmLine });
 			if (JSON.stringify(items) !== JSON.stringify(state.activity)) update({ activity: items });
@@ -1000,6 +1044,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			requestScan();
 			requestActivity();
 			requestDrain();
+			// A schedule's fire may have queued a prompt (no view change says so).
+			requestGoal();
 			// A waiting switch whose run ended without its after-run step is applied once the conversation is idle.
 			if (pendingSwitches.size > 0) void requestReconcile();
 			if (showTasks) update({ tasks: value });
@@ -1200,6 +1246,12 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			await servers.beforePrompt();
 			return REFERENCE_HINT.test(text) ? await expandReferences(resources.expandInput(text), host) : resources.expandInput(text);
 		};
+		// A schedule's fire is a prompt, never one of the TUI's commands: a model may have written it.
+		scheduleExpander.resolve(async (id, text) => {
+			const to = await opened.conversation(id, context);
+			if (to === undefined) throw new Error(`Conversation ${id} does not exist`);
+			return expandPrompt(to, text);
+		});
 		const countMessage = async (text: string): Promise<void> => {
 			const known = await readMeta(location.directory);
 			await writeMeta(location.directory, {
@@ -1620,6 +1672,33 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					requestGoal();
 					requestDrain();
 				}).then(() => {}),
+			schedule: (argument) =>
+				command(async () => {
+					const parsed = parseScheduleCommand(argument);
+					const now = Date.now();
+					if (parsed.kind === "list") {
+						const doc = await opened.snapshot(Schedules, current.id, context);
+						notice("info", describeSchedules(doc, now, await staleSchedules(opened, doc, context)));
+						return;
+					}
+					if (parsed.kind === "cancel") notice("info", await schedules.cancel(current, current.id, parsed.target, now, context));
+					else if (parsed.kind === "clear") notice("info", await schedules.clear(current, current.id, now, context));
+					else {
+						const { record } = await schedules.create(
+							current,
+							opened,
+							current.id,
+							{ prompt: parsed.prompt, request: parsed.request, ...(parsed.name === undefined ? {} : { name: parsed.name }), by: "user" },
+							now,
+							context,
+						);
+						notice("info", createdText(record, now));
+						await countMessage(`/schedule ${argument.trim()}`);
+					}
+					requestActivity();
+					requestGoal();
+				}).then(() => {}),
+			schedules: async () => Object.values((await opened.snapshot(Schedules, current.id, context))?.schedules ?? {}),
 		};
 
 		const savedModel = agentOf(state.conversation).model;

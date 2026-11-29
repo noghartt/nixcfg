@@ -53,6 +53,8 @@ let
     "research"
     "btw"
     "goals"
+    "schedules"
+    "schedule-spec"
     "btw-tools"
     "cli-args"
     "status"

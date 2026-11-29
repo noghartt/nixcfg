@@ -80,7 +80,7 @@ const BUILT_IN_MAIN: Profile = {
 export const SESSION_COMMANDS: ReadonlySet<string> = new Set(
 	(
 		"model thinking profiles agents switch tree fork clone stop reload trust quit new resume name session copy compact " +
-		"label notices tasks status accounts mcp dashboard trace sandbox goal queue"
+		"label notices tasks status accounts mcp dashboard trace sandbox goal queue schedule"
 	).split(" "),
 );
 

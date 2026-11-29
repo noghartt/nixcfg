@@ -43,7 +43,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model.
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
-`/dashboard`, `/btw`, `/goal`, `/queue`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/schedule`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -155,6 +155,9 @@ question and answer itself).
 **Goals and the queue.** See the section below: `/goal <condition>` keeps the agent working until an
 evaluator model judges the condition met, and `/queue <message>` holds a prompt until the conversation has
 finished everything.
+
+**Schedules.** See Schedules below: `/schedule every 30m <prompt>` (or `at`, `in`, `cron`) sends a prompt to the
+shown conversation at a time or on a recurrence, durably across restarts.
 
 **Status.** `/status` (`src/status.ts`) shows, in place of the editor (r reloads):
 
@@ -270,6 +273,88 @@ drain (sending a missed prompt, nothing while busy or after an abort), and a dro
 plus the verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
 the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
 normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
+
+## Schedules
+
+`/schedule` and the `schedule` tool (`src/schedules.ts`; times, durations and cron in `src/schedule-spec.ts`) send a
+prompt to a conversation at a time or on a recurrence, after Claude Code's `/loop` and session cron and Antigravity's
+`/schedule`. Their timers die with the process. Here each schedule is a background task of its conversation
+(`pi-durable.schedule-timer`) that sleeps durably between fires (spec §5.6), so fire times survive restarts.
+
+- **When.** Exactly one of `at` (an ISO time, local unless it names a zone, a date alone being local midnight; a
+  local clock time such as `18:00`, `9:30pm` or `7am`, meaning the next one; or a delay, `in 20m` or `2h`), `every`
+  (an interval such as `30m`, `2h`, `1d`, at least `1m`; its slots count from when it was made, so they never drift)
+  or `cron` (five fields, `minute hour day-of-month month day-of-week`, in the local time zone: `*`, lists, ranges,
+  steps, `jan`-`dec` and `sun`-`sat`, 7 as Sunday, and `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`; with both
+  day fields restricted either one matches, as in Vixie cron). Options: `name` (default: the prompt's first words,
+  kept apart from the conversation's other active ones), `maxRuns`, and `until` (a time as `at` takes it). The parser
+  is our own, with no dependencies. Cron follows the wall clock across DST: a time a spring-forward gap skips does not
+  fire that day, and one the fall-back hour repeats fires once. `every` is absolute time, so `every 1d` moves an hour
+  against the wall clock across a change; cron is for wall-clock times.
+- **Bounds.** Each fire is a full agent run that costs tokens. Recurring schedules end 7 days after they were made
+  unless `until` says otherwise (as Claude Code expires session cron), `maxRuns` ends one sooner, and a session takes
+  at most 20 active schedules (the live schedule tasks, counted in the creating commit). The tool's description says
+  all this and asks the model to schedule only what the user asked for.
+- **Target.** The conversation that made it: main or a `/tree` branch; `/schedule` acts on the shown conversation.
+  Subagents are not offered the tool: `prepareChild` leaves out the `pi-durable-schedules` extension as it leaves out
+  orchestration, since a finished subagent has nobody waiting on what a fire does. A subagent made before this build
+  still has the tool, and is refused (`create` checks that the conversation has no owner).
+- **Delivery** follows `/queue` (Goals and the queue). When the conversation is fully idle (no run, no background
+  subagent at work, no active goal, nothing queued, none of the user's steers or follow-ups waiting), the fire is
+  submitted at once as its own prompt (`whenBusy: "reject"`); otherwise it joins `pi-durable.queue` and runs once the
+  conversation has finished everything, sent by the goal-check task at a run end or by the idle drain. A queued fire
+  names its schedule; a fire that finds the previous one still waiting is skipped and counted (`skipped`), so fires
+  never pile up behind a busy conversation. Esc stops a fire's run, not the schedule. A fire is an input entry of kind
+  `pi-durable.schedule`, shown as a collapsed card `schedule <name> · run 3` with the prompt as written (the queue
+  lists it as `[schedule <name> · run 3] <prompt>`, and keeps the entry, so it is placed with its card). Not being a
+  `pi.user`, it does not resume a paused goal.
+- **Expansion.** The prompt is expanded when it fires, by the `expandPrompt` a typed prompt goes through: skills,
+  prompt templates and `@session:`/`@agent:`/`@label:` references, so references are fresh, with the profile's command
+  check and a failed session sandbox refusing it. It is never run as one of the TUI's commands, whoever wrote it: a
+  `/goal` or `/trust` in it goes to the model as text, as with `--prompt-file`. A command the profile leaves out is
+  refused already when the schedule is made. A fire that cannot be expanded counts as failed (`failed`, `lastError`,
+  a warning notice) and the schedule goes on; a one-time schedule ends `failed`.
+- **Across a crash and reopen.** The task is created in the commit that writes the schedule's record. Its `fire`
+  phase expands the prompt (a read: nothing leaves before the commit), then in one commit delivers it (submitted with
+  request ID `schedule:<id>:<fire number>`, or queued, or counted as skipped), updates the record, and either ends the
+  task (an `at` after its fire, `maxRuns` reached, no later cron time, the next slot past the expiry) or sleeps it
+  until the next slot. A crash before that commit runs the phase again; after it the task is asleep at the next slot,
+  so a fire is never sent twice. Nothing fires while the session is closed. On reopen a past-due schedule wakes at
+  once and fires once (coalesced, not once per missed slot), and the next slot is the first after then (`every` keeps
+  its grid). One whose expiry passed while the session was closed ends without firing (a minute of grace). A tool call
+  rerun after a crash finds the schedule it made (the record keeps the call's task ID), also past the cap.
+- **Cancel.** `/schedule cancel <id|name>`, `/schedule clear` and the tool's `cancel` mark the record `cancelled` and
+  drop its fire waiting in the queue, in one commit, then abort its task. `/stop` (an agents-panel item) aborts the
+  task first; its abort handler does the same bookkeeping. Esc and idle waits leave schedules alone: their tasks are
+  background.
+- **State.** The conversation document `pi-durable.schedules` (`src/state.ts`): each schedule by ID (`s1`, `s2`, ...)
+  with its name, prompt as written, spec, task, who made it (`user` or `model`, and the tool call), bounds (`maxRuns`,
+  `until`, `expiresAt`), next fire, counters (`fires`, `runs`, `skipped`, `failed`), status (`active`, `done`,
+  `expired`, `cancelled`, `failed`) and why it ended; the newest 20 ended ones stay for the list. Forks start without
+  it: a branch is a new line of work, and the parent's schedules keep firing into the parent. `/new` and `/resume`
+  leave a session's schedules in it; they fire when it is open again.
+- **TUI.** `/schedule` bare (or `list`) lists the shown conversation's schedules: ID, name, spec, next fire, runs,
+  skips and failures, end, prompt, then the last ones that ended. `/schedule every 30m <prompt>`, `/schedule at 18:00
+  <prompt>`, `/schedule in 10m <prompt>` and `/schedule cron "0 9 * * 1-5" <prompt>` (also `cron @daily`, or five
+  unquoted fields) make one, with `--name <n>`, `--max <runs>` and `--until <time>` before the prompt; `/schedule
+  cancel <id|name>`, `/schedule clear`. A session command, never filtered by profiles. Subcommands and active IDs
+  complete. Active schedules are in the agents panel (`◷ schedule <name> · every 30m · next 14:30 · 3 runs`, `/stop`
+  cancels one), `/tasks` shows each sleeping task's next wake (`sleeping fire until 14:30`), and the trace shows them
+  as watcher spans.
+- **And `watch`'s timer.** It stays: a one-off reminder that wakes the agent with a report while it works. A schedule
+  sends a prompt at a time or on a recurrence, as the user would. Both tool descriptions say which to use when.
+
+Tests (`tests/schedule.test.ts`, in `America/New_York`): durations, clock and ISO times, and refusals; the cron
+parser (lists, ranges, steps, names, macros, bad fields) and next fire (weekdays, steps, either day field, never, the
+spring-forward gap and the fall-back hour); the spec rules (one of them, the 7-day expiry, `until`, every's grid);
+`/schedule` parsing and completion. Through a Harness with the goals and schedules extensions, a faux model and a
+fake clock (moved, then `resume()`, as a host wakeup does): a one-shot `in` schedule firing once with its card and
+the prompt expanded at fire time; `every` firing on its slots up to `maxRuns` and staying asleep through Esc; a fire
+while busy waiting in the queue until the run ends, the next one skipped meanwhile, the one after sent at once; cancel
+dropping a waiting fire and ending the task, and an abort doing the same; a reopen five hours on firing exactly once
+with the next slot on its grid, and a schedule past its expiry ending without firing; a rerun of the creating call and
+the cap; the tool offered to main and not to a subagent, a subagent refused; and `/schedule` through `openDurable`
+(create, the agents panel, list, a usage error, cancel).
 
 ## Trace
 
@@ -560,10 +645,10 @@ Sandboxes) it lands where the model's `read` looks. Files live in the OS temp di
 cleaned up by pi-durable. Output a tool streams with `api.output()` is already bounded before
 the hook runs, so such a tool must write its own file, as bash does.
 
-Four extensions carry the agent tools (`src/subagent.ts`, `src/watch.ts`, `src/messaging.ts`, and
-`src/swarm.ts`, see Swarm above).
+Five extensions carry the agent tools (`src/subagent.ts`, `src/watch.ts`, `src/messaging.ts`,
+`src/swarm.ts`, see Swarm above, and `src/schedules.ts`, see Schedules).
 Orchestration (`subagent`, `parallel`, and the `agents` prompt section) is removed from
-subagents, so they never spawn their own; watch and messaging stay everywhere. Every tool is
+subagents, so they never spawn their own, and so is `schedule`; watch and messaging stay everywhere. Every tool is
 replay-safe: a rerun after a crash finds the child, worktree, task or submission it already made.
 
 - **`subagent`** runs a task in a child conversation as an agent (see Agents below). By default the
@@ -578,7 +663,11 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   pattern, and its exit with the last 40 lines; its process group is killed when stopped), a
   file or directory (reports changes), or a timer (a durable sleep that fires across restarts).
   A command cut off by pi-durable closing is reported as stopped on the next open, or run again
-  with `restartOnResume`.
+  with `restartOnResume`. The timer is a one-off reminder that wakes the agent with a report; a prompt at a
+  time or on a recurrence is `schedule`'s, as both descriptions tell the model.
+- **`schedule`** (`create`, `list`, `cancel`) sends a prompt to this conversation at a time (`at`) or on a
+  recurrence (`every`, `cron`), as the user would, each fire a full agent run (see Schedules). Not offered to
+  subagents.
 - **`conversations`** lists, messages, reads and stops this session's conversations and watchers.
   A message to a background subagent goes through a reporter, so its answer comes back to the
   sender; other targets get a `pi-durable.message` input they can answer with `send`.
@@ -669,8 +758,8 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   process checks). Session commands are never filtered: `/model`, `/thinking`, `/profiles`,
   `/agents`, `/switch`, `/tree`, `/fork`, `/clone`, `/stop`, `/reload`, `/trust`, `/quit`, `/new`,
   `/resume`, `/name`, `/session`, `/copy`, `/compact`, `/label`, `/notices`, `/tasks`, `/status`,
-  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue` (a prompt `/queue` holds is
-  checked like a typed one, when it is queued). Tools: the conversation's Durable
+  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue`, `/schedule` (a prompt `/queue` holds is
+  checked like a typed one, when it is queued; a schedule's when it is made and at each fire). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
   MCP resource tools stay while some server the session has passes every layer, and list, read and
@@ -753,7 +842,8 @@ State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per chi
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or
 sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
 waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
-subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
+subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue),
+`pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
 ## MCP
