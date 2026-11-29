@@ -16,12 +16,15 @@ import {
 import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
+import { PROMPT_CONTEXT, STOP_CONTINUATION } from "./hooks.ts";
 import { isInput, userText } from "./runtime.ts";
 import { SHELL_KIND, type ShellData, shellCard } from "./shell.ts";
 import {
 	GOAL_KIND,
 	GOAL_RESULT_KIND,
 	type GoalNoteData,
+	HOOK_KIND,
+	type HookNoteData,
 	MESSAGE_KIND,
 	type NoteData,
 	PROFILE_KIND,
@@ -253,6 +256,10 @@ export class Transcript {
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);
+		} else if (entry.kind === HOOK_KIND && entry.data !== undefined) {
+			// A SessionStart hook's context, or a Stop hook loop let go: a hook's words, collapsed.
+			const data = entry.data as HookNoteData;
+			this.#addNote(data.title, data.text);
 		} else if (entry.kind === PROFILE_KIND && entry.data !== undefined) {
 			// A switch is a marker, not something the user typed.
 			const data = entry.data as ProfileSwitchData;
@@ -298,7 +305,13 @@ export class Transcript {
 	}
 
 	/** A user input; a skill invocation shows pi's collapsed skill card, then the request that came with it. */
-	#addInput(input: string): void {
+	#addInput(typed: string): void {
+		// A Stop hook's continuation is a plain user message to Durable (an `onYield` continuation carries no entry kind).
+		const stop = STOP_CONTINUATION.exec(typed);
+		if (stop !== null) return this.#addNote(`${stop[1]} hook`, stop[2]!);
+		// What a UserPromptSubmit hook attached is the model's to read; the transcript says only that it is there.
+		const hooked = PROMPT_CONTEXT.exec(typed);
+		const input = hooked === null ? typed : typed.slice(0, hooked.index);
 		this.chat.addChild(new Spacer(1));
 		const blocks = REFERENCE_BLOCKS.exec(input);
 		const text = blocks === null ? input : input.slice(0, blocks.index);
@@ -309,6 +322,7 @@ export class Transcript {
 				const count = (blocks[1]!.match(/<reference to=/gu) ?? []).length;
 				this.#addText(`[${count} reference${count === 1 ? "" : "s"} attached]`);
 			}
+			if (hooked !== null) this.#addText("[hook context attached]");
 			return;
 		}
 		const card = new SkillInvocationMessageComponent(skill, getMarkdownTheme());
@@ -316,6 +330,7 @@ export class Transcript {
 		this.#summaries.push(card);
 		this.chat.addChild(card);
 		if (skill.userMessage) this.chat.addChild(new UserMessageComponent(skill.userMessage));
+		if (hooked !== null) this.#addText("[hook context attached]");
 	}
 
 	#syncStreaming(message: AssistantMessage): void {
@@ -329,6 +344,13 @@ export class Transcript {
 			this.#tool(content.name, content.id, content.arguments, !this.#streamingCalls.has(content.id));
 			this.#streamingCalls.add(content.id);
 		}
+	}
+
+	#addNote(title: string, text: string): void {
+		const note = new NoteComponent(title, text, this.#expanded, { lines: 3 });
+		this.#summaries.push(note);
+		this.chat.addChild(new Spacer(1));
+		this.chat.addChild(note);
 	}
 
 	#addText(text: string): void {

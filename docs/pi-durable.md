@@ -43,7 +43,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
-`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -497,6 +497,210 @@ dropping a waiting fire and ending the task, and an abort doing the same; a reop
 with the next slot on its grid, and a schedule past its expiry ending without firing; a rerun of the creating call and
 the cap; the tool offered to main and not to a subagent, a subagent refused; and `/schedule` through `openDurable`
 (create, the agents panel, list, a usage error, cancel).
+
+## Hooks
+
+User hooks are shell commands that run at points of the agent loop: before and after a tool call, when a prompt is
+sent, when the agent answers, when a session starts or ends, before a compaction. The format is Claude Code's
+(Codex and Antigravity use nearly the same one), so a `hooks` block from its settings can be pasted in; each event
+is mapped onto a Durable hook (`src/hooks.ts`, the extension `pi-durable-hooks`). `/hooks` lists what is
+configured, by event with its file, and the hook runs since this process opened the session (event, matcher,
+conversation, outcome, duration; the newest 15 of the 50 kept in memory). A replay that reuses a memoized outcome
+is not a run and is not listed.
+
+**Configuration.** `<agent dir>/hooks.json` (`PI_CODING_AGENT_DIR`, default `~/.config/pi/agent`) and, in a trusted
+project, `<cwd>/.pi/hooks.json`; both are read and their hooks run together. The shape is the `hooks` block of
+Claude Code's settings (a whole settings file reads too, as does the block without its `hooks` key):
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "edit|write",
+        "hooks": [
+          { "type": "command", "command": "f=$(jq -r .tool_input.path); case \"$f\" in *.ts|*.json) npx prettier --write \"$f\" >/dev/null;; esac", "timeout": 30 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "\"$PI_DURABLE_PROJECT_DIR\"/.pi/hooks/tests.sh", "timeout": 300 }] }
+    ]
+  }
+}
+```
+
+That is "tests after edits": every `edit` or `write` is followed by the formatter, and when the agent answers,
+`tests.sh` runs the tests and blocks with the failures, which sends the agent back to work:
+
+```bash
+#!/usr/bin/env bash
+cat >/dev/null                     # the payload; this hook does not need it
+git diff --quiet HEAD && exit 0    # nothing changed: nothing to test
+output=$(npm test 2>&1) && exit 0
+echo "The tests fail; fix them before you finish:" >&2
+tail -n 60 <<<"$output" >&2
+exit 2
+```
+
+Only `type: "command"` is supported. An unknown event (`PermissionRequest`, `SubagentStart`, ...), another type
+(`prompt`, `agent`, `http`), an invalid matcher or timeout, and the fields `async`, `if`, `once` and `shell` are
+warnings (notices at start and on `/reload`, listed by `/hooks`), never fatal; a file that is not JSON gives no
+hooks and a warning. `timeout` is in seconds, 60 by default. `/reload` reads both files again; `/trust` reads the
+project's. Hooks that are identical commands for one event run once.
+
+**Security.** Hooks run arbitrary commands with the user's full environment, so the project's file is read only
+when the project is trusted, by the rules of `.pi/mcp.json` (a saved decision in pi's `trust.json`, made by `pi`
+or `/trust`). Pi's own list of project resources that need a decision does not know `hooks.json`, so
+`src/resources.ts` adds it: a project whose only resource is `.pi/hooks.json` is undecided, and untrusted, until
+`/trust`. `/hooks` names a project file that was not read.
+
+**Events.**
+
+| event | when | Durable hook | what it may do |
+|---|---|---|---|
+| `PreToolUse` | before a tool call runs | `beforeTool` | deny, ask the user, rewrite the arguments |
+| `PostToolUse` | after a call ran, before its result is committed | `afterTool` | add feedback to the result |
+| `UserPromptSubmit` | the user sends (or queues) a prompt | host, where prompts expand | block it, attach context |
+| `Stop` | main or a branch answers | `onYield` task `pi-durable.hook-stop` | send the agent back to work |
+| `SubagentStop` | a subagent answers | the same task | the same, before its answer goes back |
+| `SessionStart` | the session opens, and after a compaction | host | add context |
+| `SessionEnd` | the session closes | host | nothing (best effort) |
+| `PreCompact` | before a compaction summarizes | `beforeCompact` | block a manual one |
+| `Notification` | an approval dialog shows | host (`Approvals.onAsk`) | nothing |
+
+- **`PreToolUse`.** Exit 2 denies the call and the model reads stderr (`Tool call blocked: PreToolUse hook: ...`).
+  JSON on stdout: `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow" | "deny"
+  | "ask", "permissionDecisionReason": "...", "updatedInput": {...}}}`, or the older `{"decision": "block" |
+  "approve", "reason": "..."}`. The decisions of all matching hooks combine: deny over ask over allow. `ask` goes
+  to the approval dialog (`src/approvals.ts`) with the reason and the arguments, and is refused without one (no
+  TUI yet, or none any more). `updatedInput` replaces the arguments whole (as in Claude Code; the last hook in
+  file order that gives one wins) and Durable validates them again. The extension is installed right after the
+  profile's (`pi-durable-capabilities`) and before everything else: `beforeTool` hooks run in extension order and
+  the first block ends the chain, so a hook never runs for a call the profile refuses, and later `beforeTool`
+  hooks (checkpoints capturing file pre-images) see the rewritten arguments. Nested calls (a code mode script's)
+  fire it too; code mode's internal tools do not.
+- **`PostToolUse`.** The tool already ran, so nothing is undone: `additionalContext`, a `decision: "block"` with
+  its `reason`, or exit 2's stderr is added to the result for the model to act on, as a diagnostic (`code: "hook"`,
+  `warn` when a hook objected, `info` for context alone), Durable's channel for remarks about a call: the model
+  reads `[warn] PostToolUse hook: ...` in the `<harness>` block after the output, and the output itself stays the
+  tool's own, so truncation, the spill hook and a nested call's program see what the tool wrote. It fires for
+  results the tool produced, errors included (`tool_response.is_error`); not for calls that never ran to a result
+  of their own (refused, invalid arguments, aborted, interrupted).
+- **`UserPromptSubmit`** fires where pi-durable expands a prompt's skills, templates and references and submits it
+  (`prompt` in `src/runtime.ts`): the TUI's Enter and follow-up key, `/research`, `--prompt-file`, and prompts
+  from `pi-durable follow` panes. `/queue <message>` fires it when the prompt is queued, with the user there to
+  see a block, and not again when it is sent. Inputs nobody typed do not fire it: goal directives and
+  continuations, `/swarm` tasks, subagent tasks and reports, watcher reports, messages from other sessions; a
+  schedule's fires (expanded by `expandPrompt`, past the hooks) do not either. `prompt` in the payload is the text as typed. Exit 2 (or
+  `decision: "block"`) blocks: the prompt is not sent, a warning notice carries stderr, and the TUI puts the text
+  back into the editor unless something was typed meanwhile (a blocked `/queue` prompt, and a follow pane's, is
+  only that notice, the latter in the session's own TUI). Plain stdout or `additionalContext` is attached to the prompt after a
+  `[UserPromptSubmit hook]` line; the transcript shows the prompt as typed and `[hook context attached]`.
+- **`Stop` and `SubagentStop`.** When a run ends with an answer, an `onYield` hook asks for the task
+  `pi-durable.hook-stop` if a hook is configured: `Stop` in main and branches, `SubagentStop` in a subagent's
+  conversation (its `pi-durable.identity` has a parent; swarm members too), matched by its agent's name. The task
+  is an `onYield` task rather than an `afterRun` one because of when it runs (spec §8.3): the answer is appended
+  but the run's inputs stay open, so a subagent's caller, `Submission.wait()`, and every `afterRun` task wait.
+  That fixes the order with `/goal` and `/queue`, which act in an `afterRun` task: a blocking Stop hook continues
+  the run first, the evaluator then judges the answer that stood, and only then is a queued prompt sent. Exit 2
+  or `decision: "block"` continues the same run with `[Stop hook] <reason>` as a user message (a `Stop hook` card
+  in the transcript); `continue: false` lets the answer stand whatever other hooks say. Durable drops a
+  continuation when the user's own steer or follow-up is waiting, which then runs instead. The payload has
+  `stop_hook_active: true` when the run was itself such a continuation, and `last_assistant_message`. At most 8
+  answers in a row are blocked (`MAX_STOP_CONTINUATIONS`): the ninth stands, with a `Stop hook let go` note in
+  the transcript. The count is the conversation document `pi-durable.hook-loop` (the answer last blocked, the
+  count, a digest of the continuation), written in the commit that returns the continuation; the next answer
+  counts as consecutive only when the single input since is that continuation, read from the entries. The task
+  shows in `/trace` and `/tasks` like any other. A continuation does not resume a paused goal (`src/goals.ts`
+  tells it from a typed prompt).
+- **`SessionStart`** (`source`: `startup` for a new session, `resume` for a reopened one, `clear` for the one
+  `/new` opens, `compact` after a compaction; the matcher is tested against it). Plain stdout or
+  `additionalContext` of all hooks is written once to the conversation the session opens on (main, or the branch
+  it was left on; main when that was a subagent) as one `pi-durable.hook` entry, which the model reads as a user
+  message `[SessionStart hook: <source>]` and the transcript shows as a collapsed card. An entry, not a system
+  prompt section: it is appended where the transcript ends, so the cached prefix before it stays valid, where a
+  section whose text changes at every start (a date, `git status`) would invalidate the whole cache each time.
+  The price is that a compaction summarizes it away; as in Claude Code, the hooks then run again with source
+  `compact` and their context is written after the summary. The host notices a compaction by reading the new
+  entries of main and the branches whenever the task graph changes (only while a SessionStart hook is
+  configured). The hooks run beside the TUI coming up; the first prompt waits for them. The entry is not an
+  input: `/tree`, titles and message counts skip it.
+- **`SessionEnd`** runs when the session closes (`reason`: `exit`, `clear` for `/new`, `resume` for `/resume`,
+  `other` for a signal), every hook cut off after 5 s (`SESSION_END_MS`) whatever its timeout.
+- **`PreCompact`** (`trigger`: `manual` for `/compact`, `auto` for threshold and overflow compactions;
+  `custom_instructions`). Exit 2 or `decision: "block"` declines a manual compaction (`Not compacted: a PreCompact
+  hook blocked it`). An automatic one is not blocked, only warned about: Durable fails a run whose overflow
+  compaction is declined (spec §8.7).
+- **`Notification`** fires when an approval dialog is about to show (`notification_type: "permission_prompt"`,
+  `message`, `title`), not awaited. Nothing else notifies yet.
+
+**Payload** (JSON on stdin), with Claude Code's field names where they exist: `session_id`, `transcript_path`,
+`cwd`, `hook_event_name`, `permission_mode` (always `default`), `conversation_id`, `agent` (`main`, or the
+subagent's name), `agent_type` (a subagent's agent), and per event `tool_name`, `tool_input`, `tool_use_id`,
+`tool_response` (`output`, at most 100,000 characters, and `is_error`), `prompt`, `stop_hook_active`,
+`last_assistant_message`, `source`, `reason`, `trigger`, `custom_instructions`, `message`. There is no JSONL
+transcript: `transcript_path` is the session's `session.sqlite`, which holds every entry (`pi-durable trace`
+reads it). `tool_name` is Durable's name and `tool_input` keeps Durable's argument shape, so a script written for
+Claude Code needs its field names checked: `edit` and `write` take `path` (not `file_path`), `edit` a list of
+`edits` with `oldText`/`newText`, `bash` takes `command`.
+
+**Matchers** are tested against a tool's Durable name and Claude Code's names for it, so pasted matchers work:
+
+| Durable | Claude Code |
+|---|---|
+| `bash` | `Bash` |
+| `read` | `Read` |
+| `edit` | `Edit`, `MultiEdit` |
+| `write` | `Write` |
+| `web_fetch` | `WebFetch` |
+| `web_search` | `WebSearch` |
+| `subagent`, `parallel` | `Task`, `Agent` |
+| `todo` | `TodoWrite` |
+| `mcp__<server>__<tool>` | the same |
+
+A matcher of only letters, digits, `_` and `|` is a list of exact names (`Edit|Write`; `edit` does not take a tool
+that merely starts with it); anything else is a JavaScript regular expression (`mcp__github__.*`); empty or `*`
+matches everything. Claude Code tools without a counterpart here (`Glob`, `Grep`, `NotebookEdit`) match nothing.
+`UserPromptSubmit` and `Stop` take no matcher.
+
+**Running.** Each command runs with `bash -c` on this machine, in its own process group, with the payload on
+stdin and the conversation's cwd (a subagent's worktree; the session's cwd when that directory does not exist
+here). Hooks are the user's configuration, so they get pi-durable's whole environment, not the scrubbed one
+model commands get, plus `PI_DURABLE_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` (the session's cwd) and
+`PI_DURABLE_SESSION_DIR`; and they run locally also when the session's tools run in an sbx sandbox, as MCP
+servers do, so paths in `tool_input` are the local ones the model wrote. The matching hooks of one event run side
+by side. Past its timeout, or when the run is aborted (Esc), the whole group is killed. Exit 0 means go on, with
+stdout read as JSON when it is an object; exit 2 blocks with stderr, where the event can block; any other exit,
+a timeout, or a command that cannot start is a warning notice and does not block, as in Claude Code (so a hook
+that guards something must fail closed itself). `systemMessage` in the JSON is shown as a notice, and
+`continue: false` (with `stopReason`) is read as the event's block: a denial, a blocked prompt, feedback after a
+tool; for Stop it lets the answer stand. At most 10,000
+characters of a hook's words reach the model (`MODEL_LIMIT`); 256 KB of stdout and of stderr are kept.
+
+**Across a crash and a reopen.** Hook commands are side effects, so a finished hook's outcome is memoized in the
+task that asked, and a replay reuses it: the tool task's memos for `PreToolUse` (by a digest of the arguments,
+with the approval's answer beside it) and `PostToolUse` (by a digest of the result), the hook task's for
+`Stop`/`SubagentStop`, the compaction's for `PreCompact`. That matters most for `PreToolUse`: Durable runs a
+call's whole `beforeTool` chain again on every wake before intent ("Gates", spec §7.2), and after a crash before
+the result is committed. The memo is written after the commands exit, so a hook cut off by a crash runs again:
+hooks should be idempotent. The host-side events have no task to memoize in: `UserPromptSubmit` runs before the
+prompt exists anywhere durable (a crash before the submission runs it again with the prompt), `SessionStart`
+runs at every open by definition, and a `compact` one lost to a crash is covered by the `resume` that follows.
+
+Tests (`tests/hooks.test.ts`) run fake hook commands against a Harness with a faux model: matchers and aliases,
+the parser's warnings, a denial by exit 2 (and the payload, environment and cwd the hook got) and by JSON, deny
+winning over allow, `updatedInput` rewriting the arguments, `ask` refused without a dialog and following it with
+one, PostToolUse feedback reaching the model and not firing for a denied call, UserPromptSubmit blocking and
+attaching context, a Stop hook continuing once and letting go on `stop_hook_active`, the order with `/goal` and
+`/queue`, the continuation cap, SubagentStop by agent, SessionStart context by source, PreCompact blocking a
+manual compaction and SessionStart `compact` after one that ran, a timeout killing the hook and its child, the
+runner (abort, failing exit, a background child, a missing cwd), untrusted project hooks ignored until trusted,
+a project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
+call parked at a later gate, the session closed and reopened), and Notification, SessionEnd and `/hooks`; and
+through `openDurable`, on a project's `.pi/hooks.json`: nothing runs before `/trust`, a blocked prompt reports
+back (`submit` resolves false), a sent one carries the hook's context, SessionEnd hears the close's reason, and a
+reopened session and one `/new` opened get their `resume` and `clear` context.
 
 ## Trace
 
@@ -1028,7 +1232,7 @@ agent (stored as `profile`, the name it had before profiles meant capability set
 sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
 waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
 subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue),
-`pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
+`pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), `pi-durable.hook-loop` per conversation (how many answers in a row its Stop hooks blocked, see Hooks), and the session-wide `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
 
 ## MCP

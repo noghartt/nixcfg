@@ -71,6 +71,7 @@ import {
 	setGoal,
 } from "./goals.ts";
 import type { Host } from "./host.ts";
+import { Hooks } from "./hooks.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
 import { createResearch } from "./research.ts";
@@ -113,6 +114,7 @@ import {
 	Background,
 	Goal,
 	type GoalState,
+	HOOK_KIND,
 	Identity,
 	Labels,
 	ProfileDoc,
@@ -250,8 +252,11 @@ export interface BranchSummary {
 
 /** What the TUI may ask for. */
 export interface DurableController {
-	/** Prompt when idle; otherwise steer or queue a follow-up. Skills and prompt templates expand here. */
-	submit(text: string, whenBusy: "steer" | "followUp"): Promise<void>;
+	/**
+	 * Prompt when idle; otherwise steer or queue a follow-up. Skills and prompt templates expand here. False when a
+	 * UserPromptSubmit hook blocked it: the text was not sent and belongs back in the editor.
+	 */
+	submit(text: string, whenBusy: "steer" | "followUp"): Promise<boolean>;
 	compact(instructions: string | undefined): Promise<void>;
 	abort(): Promise<void>;
 	cycleThinking(): Promise<void>;
@@ -345,6 +350,8 @@ export interface DurableController {
 	 * behind commands, and not filtered by profiles: it is the user's own command. False when one is already running.
 	 */
 	shell(command: string, excludeFromContext: boolean): boolean;
+	/** `/hooks`: the configured hooks and this session's recent runs, as a notice. */
+	hooks(): void;
 }
 
 export type LoginTarget =
@@ -360,6 +367,8 @@ export interface OpenDurableOptions {
 	readonly profile?: string;
 	/** `--agent`: the main conversation takes this agent's instructions, model, thinking and profile. */
 	readonly agent?: string;
+	/** `/new` opened this session: its SessionStart hooks get source `clear` instead of `startup`. */
+	readonly startSource?: "clear";
 }
 
 export interface OpenDurableResult {
@@ -373,7 +382,8 @@ export interface OpenDurableResult {
 	readonly profiles: Profiles;
 	/** The session's MCP servers, for /mcp. */
 	readonly mcp: McpServers;
-	close(): Promise<void>;
+	/** `reason` is what SessionEnd hooks are told: `exit`, `clear` (/new), `resume` (/resume), else `other`. */
+	close(reason?: string): Promise<void>;
 }
 
 /** The agent document of a view; absent while the conversation has none. */
@@ -386,6 +396,8 @@ export function isInput(entry: EntryRecord): boolean {
 	if (entry.kind === "pi.user") return true;
 	// A `!` command's output is a user message the user did not type: not a prompt to edit and resend, nor a title.
 	if (entry.kind === SHELL_KIND) return false;
+	// A SessionStart hook's context is a user message to the model, not something anyone asked.
+	if (entry.kind === HOOK_KIND) return false;
 	return !entry.kind.startsWith("pi.") && entry.model?.length === 1 && entry.model[0]!.role === "user";
 }
 
@@ -513,6 +525,23 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const startup = resolveStartup(options, agents, profiles);
 		// Before the other tools: its hook refuses what a conversation's profile leaves out (`src/capabilities.ts`).
 		registry.install(createCapabilities(registry, profiles));
+		const approvals = new Approvals();
+		// MCP servers connect in the background and hooks.json is read before the view exists: their notices wait for it.
+		const pendingNotices: [Notice["level"], string][] = [];
+		let mcpNotice = (level: Notice["level"], message: string): void => void pendingNotices.push([level, message]);
+		// User hooks (`src/hooks.ts`) right after the profile's refusals and before every other extension: a PreToolUse
+		// hook never runs for a call the profile refuses, and the arguments it rewrites are what later `beforeTool` hooks
+		// see.
+		const hooks = new Hooks({
+			agentDir: resources.agentDir,
+			cwd: location.cwd,
+			sessionId: location.id,
+			sessionDir: location.directory,
+			projectTrusted: () => resources.trusted,
+			notice: (level, message) => mcpNotice(level, message),
+			approvals,
+		});
+		registry.install(hooks.extension);
 		// Claude requests fall back across the agent dir's accounts; with one, they go straight to modelRuntime.
 		const accounts = openAccounts(modelRuntime);
 		const host: Host = {
@@ -533,11 +562,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		registry.install(createWatchExtension(location.cwd));
 		registry.install(createMessaging(host));
 		registry.install(createResearch(location.cwd));
-		const approvals = new Approvals();
 		registry.install(createSandboxTools(host, approvals));
-		// MCP servers connect in the background from here; their notices wait for the view.
-		const pendingNotices: [Notice["level"], string][] = [];
-		let mcpNotice = (level: Notice["level"], message: string): void => void pendingNotices.push([level, message]);
+		// MCP servers connect in the background from here.
 		const servers = new McpServers({
 			registry,
 			cwd: location.cwd,
@@ -748,6 +774,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// Set once the task graph is watched; activity reads it. Close stops the refreshes.
 		let taskWatch: TaskGraphWatch | undefined;
 		let closing: Promise<void> | undefined;
+		/** This open's SessionStart hooks (`src/hooks.ts`); the first prompt waits for their context. */
+		let sessionStarted: Promise<void> = Promise.resolve();
+		/** Main and its branches: the conversations SessionStart hooks speak to. */
+		const userFacing = (): ConversationId[] =>
+			state.conversations.filter((summary) => summary.kind !== "subagent").map((summary) => summary.id);
 		/** The /trace server, started by the first /trace and stopped with the session. */
 		let traceServer: Promise<TraceServer> | undefined;
 		// The shown conversation's goal and queue (src/goals.ts), for the footer. App documents are not in the view, so
@@ -1097,6 +1128,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			todoFollow.request();
 			// A schedule's fire may have queued a prompt (no view change says so).
 			requestGoal();
+			// A compaction is a task: SessionStart hooks with source `compact` put their context back after its summary.
+			if (closing === undefined) void hooks.compacted(opened, userFacing(), context);
 			// A waiting switch whose run ended without its after-run step is applied once the conversation is idle.
 			if (pendingSwitches.size > 0) void requestReconcile();
 			if (showTasks) update({ tasks: value });
@@ -1313,6 +1346,18 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 		const isSubagent = async (id: ConversationId): Promise<boolean> =>
 			(await records()).find((candidate) => candidate.id === id)?.owner !== undefined;
+		/**
+		 * UserPromptSubmit hooks (`src/hooks.ts`) on a prompt about to be sent or queued: its content with their context
+		 * attached, or undefined, with a notice, when they block it.
+		 */
+		const hookedPrompt = async (to: Conversation, text: string, expanded: string): Promise<string | undefined> => {
+			// The SessionStart hooks' context is written before the session's first prompt.
+			await sessionStarted;
+			const outcome = await hooks.userPromptSubmit(opened, to.id, text, expanded, context);
+			if (!("blocked" in outcome)) return outcome.content;
+			notice("warning", `Not sent: a UserPromptSubmit hook blocked it. ${outcome.blocked}`);
+			return undefined;
+		};
 
 		/** The user's prompt to `to`: the shown conversation, or a branch a `pi-durable follow` pane talks to. */
 		const prompt = async (
@@ -1322,25 +1367,26 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			requestId?: string,
 			/** Set by a feature command that checked the profile itself (/research runs a skill without its command). */
 			checked = false,
-		): Promise<void> => {
+		): Promise<boolean> => {
 			// A switch whose run ended without its after-run step applies before this prompt starts the next one.
 			if (pendingSwitches.has(to.id)) await promote(to.id);
-			const expanded = await expandPrompt(to, text, checked);
+			const content = await hookedPrompt(to, text, await expandPrompt(to, text, checked));
+			if (content === undefined) return false;
 			watchAnswer(
-				await to.submit(
-					{ type: "input", content: expanded, whenBusy, ...(requestId === undefined ? {} : { requestId }) },
-					context,
-				),
+				await to.submit({ type: "input", content, whenBusy, ...(requestId === undefined ? {} : { requestId }) }, context),
 			);
 			const known = await readMeta(location.directory);
 			await writeMeta(location.directory, {
 				messageCount: (known.messageCount ?? 0) + 1,
 				...(known.firstMessage === undefined ? { firstMessage: oneLine(text).slice(0, 200) } : {}),
 			});
+			return true;
 		};
 
 		const controller: DurableController = {
-			submit: (text, whenBusy) => command(() => prompt(current, text, whenBusy)).then(() => {}),
+			// Only a hook's block reports false: any other failure is a notice and leaves the editor alone, as before.
+			submit: (text, whenBusy) => command(() => prompt(current, text, whenBusy)).then((sent) => sent !== false),
+			hooks: () => notice("info", hooks.describe()),
 			compact: (instructions) =>
 				command(async () => {
 					const id = await current.compact(instructions, context);
@@ -1362,7 +1408,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 										? "Compaction summary queued; it is placed at the next turn boundary."
 										: status === "unanswered"
 											? "Compaction summary dropped: the context changed under it."
-											: "Nothing to compact: the context fits in the recent window that is kept verbatim.",
+											: hooks.takeDeclined(id)
+												? "Not compacted: a PreCompact hook blocked it."
+												: "Nothing to compact: the context fits in the recent window that is kept verbatim.",
 							);
 						} else if (outcome.status === "aborted") notice("info", "Compaction aborted.");
 						else notice("error", `Compaction ${outcome.status}: ${outcome.error?.message ?? outcome.reason ?? ""}`);
@@ -1497,9 +1545,10 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					warnResources();
 					warnDefinitions();
 					await servers.reload();
+					hooks.reload();
 					notice(
 						"info",
-						`Reloaded: ${resources.skills.length} skills, ${resources.prompts.length} prompt templates, ${agents.all.length} agents, ${profiles.all.length} profiles, ${servers.servers.length} MCP servers.`,
+						`Reloaded: ${resources.skills.length} skills, ${resources.prompts.length} prompt templates, ${agents.all.length} agents, ${profiles.all.length} profiles, ${servers.servers.length} MCP servers, ${hooks.config.hooks.length} hooks.`,
 					);
 				}).then(() => {}),
 			trust: () =>
@@ -1509,8 +1558,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					profiles.reload();
 					void requestReconcile();
 					warnDefinitions();
-					// The project's .pi/mcp.json is read only once the project is trusted.
+					// The project's .pi/mcp.json and .pi/hooks.json are read only once the project is trusted.
 					await servers.reload();
+					hooks.reload();
 					notice("info", `Trusted ${location.cwd}: ${resources.skills.length} skills loaded.`);
 				}).then(() => {}),
 			notify: notice,
@@ -1718,7 +1768,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						const sent = await runNext(current, context);
 						notice("info", sent === undefined ? "The queue is empty" : `Sent the next queued message: ${oneLine(sent).slice(0, 120)}`);
 					} else {
-						const content = await expandPrompt(current, text);
+						// UserPromptSubmit fires when a prompt is queued, with the user there to see a block, not when it is sent.
+						const content = await hookedPrompt(current, text, await expandPrompt(current, text));
+						if (content === undefined) return;
 						const sent = await enqueue(current, opened, text, content, Date.now(), context);
 						await countMessage(text);
 						if (sent) notice("info", "Nothing to wait for: sent now.");
@@ -1820,6 +1872,13 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		requestDrain();
+		// SessionStart hooks run beside the TUI coming up; their context goes to the conversation the session opens on (main
+		// when that is a subagent's), and the first prompt waits for it (`hookedPrompt`).
+		const startOn = state.conversations.find((summary) => summary.id === current.id)?.kind === "subagent" ? root : current;
+		sessionStarted = hooks
+			.compacted(opened, userFacing(), context)
+			.then(() => hooks.sessionStart(opened, startOn, options.startSource ?? (location.created ? "startup" : "resume"), context));
+		approvals.onAsk = (request) => void hooks.notification(request.message, request.title);
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.
 		// Prompts and Esc from `pi-durable follow` panes (a /tree branch opened beside this one in Rex) go to their branch.
@@ -1850,11 +1909,14 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			agents,
 			profiles,
 			mcp: servers,
-			close() {
+			close(reason = "other") {
 				closing ??= (async () => {
 					stopInbox();
 					// A `!` command still running is aborted and recorded as cancelled, as pi does on exit.
 					await shells.close();
+					approvals.onAsk = undefined;
+					// Best effort and bounded (`SESSION_END_MS`), while the session is still open for the hooks to read.
+					await hooks.sessionEnd(reason);
 					unsubscribeRegistry();
 					await reconcileChain;
 					// The page loses its source with the Harness; a /trace in the next session starts a new one.

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { DefaultResourceLoader, getAgentDir, type Skill, SettingsManager, stripFrontmatter } from "#pi/index.js";
 import { expandPromptTemplate, type PromptTemplate } from "#pi/core/prompt-templates.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "#pi/core/trust-manager.js";
@@ -24,7 +25,9 @@ export class PiResources {
 	private constructor(cwd: string) {
 		this.cwd = cwd;
 		const saved = this.#trustStore.get(cwd);
-		this.#undecided = saved === null && hasTrustRequiringProjectResources(cwd);
+		// Pi's list does not know hooks.json, which runs commands: a project with one needs a decision too.
+		const needsTrust = hasTrustRequiringProjectResources(cwd) || existsSync(join(cwd, ".pi", "hooks.json"));
+		this.#undecided = saved === null && needsTrust;
 		this.#trusted = saved ?? !this.#undecided;
 		this.settings = SettingsManager.create(cwd, this.agentDir, { projectTrusted: this.#trusted });
 		this.#loader = this.#createLoader();

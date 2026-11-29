@@ -368,3 +368,28 @@ export const Schedules = defineDoc<SchedulesState>({
 	// Every fire is a delta; a full base now and then keeps replay short.
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
+
+/**
+ * What a user hook (`hooks.json`, `src/hooks.ts`) put into a conversation: the context a SessionStart hook printed (an
+ * entry the model reads as a user message, written once, so it stays cached), or a note with no model message (a Stop
+ * hook that kept blocking was let go).
+ */
+export const HOOK_KIND = "pi-durable.hook";
+export type HookNoteData = { event: string; title: string; text: string };
+
+/**
+ * A conversation's Stop (or SubagentStop) hook loop: the answer the hooks last blocked, how many answers in a row they
+ * blocked up to it, and a digest of the continuation they sent, so the next answer can tell whether its run was that
+ * continuation's (`stop_hook_active`, and the cap on continuations in a row). Forks start without it.
+ */
+export type HookLoopState = { stop?: { answer: number; count: number; text: string } };
+
+export const HookLoop = defineDoc<HookLoopState>({
+	kind: "pi-durable.hook-loop",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({}),
+	checkpointWhen: () => false,
+});

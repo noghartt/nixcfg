@@ -95,10 +95,13 @@ if (process.argv[2] === "mcp") {
 // /new and /resume end the TUI with the session to open next; the open one closes first, its work kept for later.
 const parsed = parseArgs(process.argv.slice(2));
 let target: SessionTarget | undefined = parsed === "agents" ? await runDashboard() : parsed;
+/** The session about to open was asked for by /new: its SessionStart hooks hear `clear`. */
+let cleared = false;
 while (target !== undefined) {
 	try {
 		durable = await openDurable({
 			target,
+			...(cleared ? { startSource: "clear" as const } : {}),
 			...(sandbox === undefined ? {} : { sandbox }),
 			...(profile === undefined ? {} : { profile }),
 			...(agent === undefined ? {} : { agent }),
@@ -112,12 +115,16 @@ while (target !== undefined) {
 	sandbox = undefined;
 	profile = undefined;
 	agent = undefined;
+	// What SessionEnd hooks hear; `other` when the TUI ended some other way.
+	let reason = "other";
 	try {
 		const first = startup;
 		startup = {};
 		target = await runDurableTui(durable, first);
+		cleared = target?.kind === "new";
+		reason = target === undefined ? "exit" : cleared ? "clear" : "resume";
 	} finally {
-		await durable.close();
+		await durable.close(reason);
 		durable = undefined;
 	}
 }

@@ -1421,6 +1421,7 @@ export async function runDurableTui(
 					{ value: "off", label: "off", description: "Run tools on this machine again (the sandbox is kept)" },
 				].filter((item) => item.value.startsWith(prefix)),
 		},
+		{ name: "hooks", description: "Show the configured hooks (hooks.json) and their recent runs" },
 		{ name: "label", description: "Label the newest entry (refer to it with @label:<text>)", argumentHint: "<text>" },
 		{ name: "tasks", description: "Show or hide the live task graph" },
 		{
@@ -1533,6 +1534,8 @@ export async function runDurableTui(
 				return void controller.research(args);
 			case "sandbox":
 				return void controller.sandbox(args);
+			case "hooks":
+				return controller.hooks();
 			case "label":
 				if (!args) return controller.notify("info", "Usage: /label <text>; /tree edits any entry's label");
 				return void controller.labelLatest(args);
@@ -1560,7 +1563,13 @@ export async function runDurableTui(
 			case "quit":
 				return exit();
 		}
-		void controller.submit(text, "steer");
+		send(text, "steer");
+	};
+	/** A prompt a UserPromptSubmit hook blocked was not sent: it goes back to the editor unless something was typed since. */
+	const send = (text: string, whenBusy: "steer" | "followUp"): void => {
+		void controller.submit(text, whenBusy).then((sent) => {
+			if (!sent && view.editor.getText() === "") view.editor.setText(text);
+		});
 	};
 
 	const references: ReferenceSources = {
@@ -1573,7 +1582,7 @@ export async function runDurableTui(
 			const trimmed = text.trim();
 			if (trimmed) dispatch(trimmed);
 		},
-		followUp: (text) => void controller.submit(text, "followUp"),
+		followUp: (text) => send(text, "followUp"),
 		abort: () => {
 			// As pi: with nothing to abort, Esc leaves bash mode by clearing the `!` prompt.
 			const snapshot = source.current();

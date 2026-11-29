@@ -56,6 +56,7 @@ let
     "todo"
     "schedules"
     "schedule-spec"
+    "hooks"
     "btw-tools"
     "cli-args"
     "status"
