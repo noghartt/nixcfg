@@ -48,7 +48,7 @@ import { type BtwProgress, runBtw } from "./btw.ts";
 import { createBtwTools } from "./btw-tools.ts";
 import { inRex } from "./rex.ts";
 import { Approvals } from "./approvals.ts";
-import { Checkpoints, pointsTree, type RewindMode, type RewindTree } from "./checkpoints.ts";
+import { Checkpoints, pointsTree, REWIND_KIND, type RewindMode, type RewindTree } from "./checkpoints.ts";
 import {
 	configureHarnessHttp,
 	createCodingRegistry,
@@ -406,6 +406,8 @@ export function isInput(entry: EntryRecord): boolean {
 	if (entry.kind === SHELL_KIND) return false;
 	// A SessionStart hook's context is a user message to the model, not something anyone asked.
 	if (entry.kind === HOOK_KIND) return false;
+	// A code-only /rewind's note tells the model what was restored; nobody typed it.
+	if (entry.kind === REWIND_KIND) return false;
 	return !entry.kind.startsWith("pi.") && entry.model?.length === 1 && entry.model[0]!.role === "user";
 }
 

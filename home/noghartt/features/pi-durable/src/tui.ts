@@ -1445,6 +1445,8 @@ export async function runDurableTui(
 			description: "The todo list this conversation shares with its subagents and swarm (bare: show it)",
 			argumentHint: "[add <text> | done <id> | rm <id> | clear [all]]",
 			getArgumentCompletions: (prefix) => todoCompletions(prefix, () => source.current().todo?.items ?? []),
+		},
+		{
 			name: "schedule",
 			description: "Send a prompt to this conversation at a time or on a recurrence; durable across restarts (bare: list)",
 			argumentHint: 'every <interval> | at <time> | in <delay> | cron "<expr>" <prompt> | cancel <id> | clear',
