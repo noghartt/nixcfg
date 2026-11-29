@@ -16,6 +16,10 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { DynamicBorder, getMarkdownTheme } from "#pi/index.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import type { SwarmBoardMember, SwarmBoardView } from "./swarm.ts";
+import { countTodo, isOpen, itemRow } from "./todo.ts";
+
+/** Open todo items the board lists under its overview; the rest are counted. */
+const TODO_ROWS = 6;
 
 const REFRESH_MS = 1000;
 
@@ -28,6 +32,9 @@ const SELECT_THEME: SelectListTheme = {
 };
 
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** In progress, then blocked, then pending. */
+const rank = (status: string): number => (status === "in_progress" ? 0 : status === "blocked" ? 1 : 2);
 
 function icon(member: SwarmBoardMember): string {
 	if (member.state === "killed") return theme.fg("dim", "✕");
@@ -175,6 +182,23 @@ export class SwarmBoardComponent extends Container implements Focusable {
 					new TruncatedText(`  ${thread.title} ${theme.fg("dim", "·")} ${threadState(members)}  ${roster}`, 1, 0),
 				);
 			}
+		}
+		// The shared todo list: who has what open, in progress first.
+		if (board.todo.length > 0) {
+			const counts = countTodo(board.todo);
+			const open = board.todo.filter(isOpen).sort((left, right) => rank(left.status) - rank(right.status) || left.id - right.id);
+			this.#header.addChild(
+				new TruncatedText(
+					theme.fg("accent", `Todo · ${counts.done}/${counts.total} done`) + theme.fg("dim", `${open.length > 0 ? ` · ${open.length} open` : ""} · /todo lists all`),
+					1,
+					0,
+				),
+			);
+			for (const item of open.slice(0, TODO_ROWS)) {
+				const color = item.status === "in_progress" ? "warning" : item.status === "blocked" ? "error" : "muted";
+				this.#header.addChild(new TruncatedText(`  ${theme.fg(color, itemRow(item, 100))}`, 1, 0));
+			}
+			if (open.length > TODO_ROWS) this.#header.addChild(new TruncatedText(theme.fg("dim", `  … ${open.length - TODO_ROWS} more open`), 1, 0));
 		}
 		this.#header.addChild(new Spacer(1));
 	}
