@@ -491,6 +491,9 @@ test("parsing is strict: non-string list members and wrong field types are diagn
 	const agents = new Agents(
 		definitions({
 			"agents/objects.md": "---\nname: objects\ntools:\n  - name: write\n---\n",
+			"agents/skills.md": "---\nname: skills\nskills: [alpha, { name: beta }]\n---\n",
+			"agents/commands.md": "---\nname: commands\ncommands: { deny: [7] }\n---\n",
+			"agents/mcp.md": "---\nname: mcp\nmcp: { github: [{ tool: x }] }\n---\n",
 			"agents/keep.md": "---\nname: keep\nkeepSandbox: yes please\n---\n",
 			"agents/turns.md": "---\nname: turns\nmaxTurns: lots\n---\n",
 			"agents/empty.md": "---\nname: empty\ntools:\n---\nAll tools.\n",
@@ -502,9 +505,12 @@ test("parsing is strict: non-string list members and wrong field types are diagn
 	);
 	const agentProblems = agents.diagnostics.join("\n");
 	assert.match(agentProblems, /objects\.md: tools\[0\] must be a name or glob/u);
+	assert.match(agentProblems, /skills\.md: skills\[1\] must be a name or glob/u);
+	assert.match(agentProblems, /commands\.md: commands\.deny\[0\] must be a name or glob/u);
+	assert.match(agentProblems, /mcp\.md: mcp\.github\[0\] must be a name or glob/u);
 	assert.match(agentProblems, /keep\.md: keepSandbox must be true or false/u);
 	assert.match(agentProblems, /turns\.md: maxTurns must be a positive integer/u);
-	for (const name of ["objects", "keep", "turns"]) assert.equal(agents.find(name), undefined, name);
+	for (const name of ["objects", "skills", "commands", "mcp", "keep", "turns"]) assert.equal(agents.find(name), undefined, name);
 	assert.match(agents.failure("objects") ?? "", /tools\[0\]/u, "--agent can tell a broken file from a missing one");
 	// As before profiles: `tools:` without a value is every tool; a tools list without `mcp:` has no MCP.
 	assert.deepEqual(agents.get("empty").narrowing, {});
