@@ -1,6 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { ModelThinkingLevel, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
@@ -54,9 +51,9 @@ import { getEditorTheme, theme } from "#pi/modes/interactive/theme/theme.js";
 import { McpManagerView } from "#pi/extensions/mcp/ui.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
-import { inRex, openFollower, type RexPlacement, RexStatus } from "./rex.ts";
+import { inRex, openFollower, openInRex, piDurableBinary, type RexPlacement, RexStatus, takeHandoff, writeHandoff } from "./rex.ts";
 import { PeekComponent } from "./peek.ts";
-import { BtwComponent } from "./btw.ts";
+import { BtwComponent, btwForkDraft } from "./btw.ts";
 import { DashboardComponent, type DashboardRow } from "./dashboard.ts";
 import { ReportPanel, StatusComponent } from "./status.ts";
 import { validAccountName } from "./accounts.ts";
@@ -641,7 +638,10 @@ export async function runDashboard(): Promise<SessionTarget | undefined> {
  * Run the TUI on an open session until the user quits, or picks another session with /new or /resume: then the
  * session to open next is returned, and the caller reopens with it.
  */
-export async function runDurableTui(durable: OpenDurableResult): Promise<SessionTarget | undefined> {
+export async function runDurableTui(
+	durable: OpenDurableResult,
+	startup: { readonly draft?: string; readonly prompt?: string } = {},
+): Promise<SessionTarget | undefined> {
 	const { view: source, controller, resources, approvals, mcp } = durable;
 	const settings = resources.settings;
 	setCapabilityOverrides(settings.getTerminalCapabilityOverrides());
@@ -738,20 +738,7 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 		target: { readonly id: ConversationId; readonly label: string; readonly text?: string },
 	): Promise<void> => {
 		const session = source.current().session;
-		let draft: string | undefined;
-		if (target.text !== undefined) {
-			// A file, not an argument: the message may be long and Rex passes the command through the login shell.
-			const dir = join(session.directory, "drafts");
-			await mkdir(dir, { recursive: true });
-			// A follower deletes its draft once read; one that never started leaves it, so old ones go here.
-			for (const name of await readdir(dir).catch(() => [] as string[])) {
-				const path = join(dir, name);
-				const info = await stat(path).catch(() => undefined);
-				if (info !== undefined && Date.now() - info.mtimeMs > 3_600_000) await rm(path, { force: true });
-			}
-			draft = join(dir, `${randomUUID()}.txt`);
-			await writeFile(draft, target.text);
-		}
+		const draft = target.text === undefined ? undefined : await writeHandoff(session.directory, target.text);
 		const failure = await openFollower(placement, {
 			cwd: session.cwd,
 			directory: session.directory,
@@ -946,13 +933,30 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 	const showBtw = (question: string): void => {
 		const ref = agentOf(source.current().conversation).model;
 		const model = ref === undefined ? "no model" : `${ref.provider}/${ref.modelId}`;
-		const panel = new BtwComponent(question, model, () => view.restoreEditor(), () => view.ui.requestRender());
+		const panel = new BtwComponent(question, model, () => view.restoreEditor(), () => view.ui.requestRender(), {
+			rex: inRex(),
+			fork: (placement, answer) => {
+				if (!inRex()) return controller.notify("info", "Forking a /btw into a new session needs Rex.");
+				if (answer === undefined) return controller.notify("info", "Wait for the answer, then fork it.");
+				view.restoreEditor();
+				void forkBtw(placement, question, answer);
+			},
+		});
 		view.mount(panel);
 		void controller
 			.btw(question, panel.signal, (progress) => panel.update(progress, model))
 			.catch((error: unknown) =>
 				panel.update({ text: "", done: true, error: error instanceof Error ? error.message : String(error) }, model),
 			);
+	};
+
+	/** A new session in a Rex split or tab, its editor holding a reference to this session and the btw (a draft, not sent). */
+	const forkBtw = async (placement: RexPlacement, question: string, answer: string): Promise<void> => {
+		const session = source.current().session;
+		const draft = await writeHandoff(session.directory, btwForkDraft(session.id, question, answer));
+		const failure = await openInRex(placement, { cwd: session.cwd, label: "btw", command: [piDurableBinary(), "--draft", draft] });
+		if (failure !== undefined) return controller.notify("error", failure);
+		controller.notify("info", `Opened a new session in a Rex ${placement} with the btw in its editor.`);
 	};
 
 	/** `/mcp`: pi's MCP manager view in place of the editor (a layer, so an approval asked meanwhile shows over it). */
@@ -1164,7 +1168,7 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 		{ name: "dashboard", description: "All sessions and their agents, by project" },
 		{
 			name: "btw",
-			description: "Ask a quick side question about this conversation without steering it (no tools, not kept)",
+			description: "Ask a quick side question about this conversation without steering it (not kept; in Rex it can open tabs and agents)",
 			argumentHint: "<question>",
 		},
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
@@ -1391,6 +1395,15 @@ export async function runDurableTui(durable: OpenDurableResult): Promise<Session
 	view.start();
 	themes.applyFromSettings();
 	view.apply(source.current());
+	// `--draft` and `--prompt-file`: a /btw fork's draft for the editor, or spawn_session's first prompt sent at once.
+	if (startup.draft !== undefined) {
+		const text = await takeHandoff(startup.draft);
+		if (text !== undefined) view.editor.setText(text);
+	}
+	if (startup.prompt !== undefined) {
+		const text = (await takeHandoff(startup.prompt))?.trim();
+		if (text) dispatch(text);
+	}
 	await exited;
 	unhandle();
 	unsubscribe();

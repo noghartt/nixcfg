@@ -83,14 +83,40 @@ cost, and a line of activity. A process writes that status to its session's `met
 (reference or message it instead).
 
 **Side questions.** `/btw <question>` asks about the shown conversation without steering it
-(`src/btw.ts`), after Claude Code's `/btw`. It is one request outside the session, on the
-conversation's model (reasoning models think at `low`), with no tools: the conversation's model
-context goes in serialized the way compaction serializes it (tool calls without tool definitions
+(`src/btw.ts`), after Claude Code's `/btw`. It runs outside the session, on the
+conversation's model (reasoning models think at `low`): the conversation's model context goes in
+serialized the way compaction serializes it (the session's tool calls without their definitions
 are refused by some providers), keeping the newest part past three quarters of the window. The
 answer streams into a panel in place of the editor while the agent keeps working; Esc (or Enter
 once answered) closes it and aborts a request still running. Nothing is written to the
 transcript, so it costs the agent no context, is not replayed on a reopen, and its spend (shown
-in the panel) is missing from the usage ledger and `/status`.
+in the panel, summed over its requests) is missing from the usage ledger and `/status`.
+
+It has a small tool loop of its own (`src/btw-tools.ts`), run in this process with
+`models.streamSimple` and tool definitions, up to 8 requests, aborted with the panel. The tools:
+`read` (a local file, bounded, read-only; the host's files even when the session's tools run in a
+sandbox), and inside Rex only `rex` (the Rex CLI with an argv array, no shell, `--autostart=false`
+inserted before any `--`, 30 s timeout, exit code and bounded stdout/stderr: open tabs and splits,
+run a command in a new tab, read other panes, list sessions) and `spawn_session` (a new
+pi-durable session in a Rex tab or split, `placement`, in `cwd` (default this session's), tab
+`label`, its first `prompt` submitted at once so another agent starts on a side job;
+`reference: true` prepends `@session:<this session's id>` so it reads this conversation). Its
+system prompt allows them only for what the side question asks, never the main agent's task, and
+asks it to say what it did. The panel lists each call as it runs (`→ rex window new logs …`,
+`→ spawn_session "fix-tests"`, `✗` on an error). Outside Rex it has only `read`. `PI_DURABLE_REX`
+replaces the `rex` binary (the tests use a stand-in).
+
+Once answered, Shift+S / Shift+W in the panel (listed in its footer inside Rex) fork the btw into
+a new session in a Rex split / tab: `pi-durable --draft <file>` in this session's cwd, its editor
+holding `@session:<id>`, the question and the answer, not sent, for the user to type what comes
+next. Before the answer, the key says to wait; outside Rex, that it needs Rex. spawn_session
+runs `pi-durable --prompt-file <file>` instead, which submits the file's text as the first
+prompt. Both files go to this session's `drafts/` (as /tree's follower drafts do, through
+`writeHandoff`/`takeHandoff` in `src/rex.ts`): the new process deletes its file once read, and
+ones never read are removed after an hour. The `@session:` reference expands when the new session
+sends it, bounded like the `sessions` tool's read (the newest 12,000 characters of the session's
+current conversation, not necessarily the branch the btw was asked on; the draft carries the
+question and answer itself).
 
 **Status.** `/status` (`src/status.ts`) shows, in place of the editor (r reloads):
 

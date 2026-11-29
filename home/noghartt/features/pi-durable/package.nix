@@ -50,6 +50,8 @@ let
     "swarm-board"
     "research"
     "btw"
+    "btw-tools"
+    "cli-args"
     "status"
     "limits"
     "accounts"

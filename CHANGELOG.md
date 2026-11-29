@@ -10,6 +10,12 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `/btw` can act: a bounded tool loop (up to 8 requests, outside the
+  session, nothing kept) with a read-only `read`, and inside Rex `rex` (the Rex CLI by argv) and
+  `spawn_session` (a new pi-durable session in a Rex tab or split that starts on a given prompt, optionally
+  referencing this session). The panel lists the calls as they run. Shift+S / Shift+W fork an answered btw
+  into a new session in a Rex split / tab with `@session:`, the question and the answer as its draft.
+  `pi-durable` takes `--draft <file>` and `--prompt-file <file>` for those (`docs/pi-durable.md` Side questions).
 - **home/noghartt/pi-durable**: `/tree` and `/fork` take Shift+P to peek at a node's branch live in an
   overlay above the session, and, inside Rex, Shift+S / Shift+W to continue from the node in a split
   or a new tab without switching. The pane runs `pi-durable follow`, which shows the branch from the

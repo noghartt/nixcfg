@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { LiveState, PromptInput } from "@earendil-works/pi-durable";
@@ -158,7 +161,7 @@ export function nameTab(text: string, window: string | undefined): string {
 }
 
 const rex = (args: string[]): Promise<string | undefined> =>
-	promisify(execFile)("rex", [...args, "--autostart=false"], { timeout: 3000 })
+	promisify(execFile)(rexBinary(), [...args, "--autostart=false"], { timeout: 3000 })
 		.then(({ stdout }) => stdout.trim() || undefined)
 		.catch(() => undefined);
 
@@ -197,6 +200,69 @@ export function createRexContext(): ((input: PromptInput, context: Context) => P
 /** Where /tree opens a conversation beside this pane: a split to its right, or a new tab. */
 export type RexPlacement = "split" | "tab";
 
+/** The `rex` CLI; PI_DURABLE_REX replaces it (the tests use a stand-in). */
+export function rexBinary(): string {
+	return process.env.PI_DURABLE_REX || "rex";
+}
+
+/** pi-durable as the user would start it: by name on the login shell's PATH, the outer wrapper setting the agent dir. */
+export function piDurableBinary(): string {
+	return process.env.PI_DURABLE_BIN || "pi-durable";
+}
+
+/**
+ * The `rex` arguments that open `command` in a split to the right of this pane or in a new tab of this Rex session,
+ * started in `cwd` under `label`. `--autostart=false` goes before the `--` that starts the command.
+ */
+export function rexOpenArgs(placement: RexPlacement, options: { cwd: string; label: string; command: readonly string[] }): string[] {
+	const block = process.env.REX_BLOCK;
+	const args =
+		placement === "split"
+			? ["split", ...(block ? ["-b", block] : []), "--split=right", "-c", options.cwd, "--label", options.label]
+			: ["window", "new", ...(block ? ["-s", block] : []), options.label, "-c", options.cwd];
+	return [...args, "--autostart=false", "--", ...options.command];
+}
+
+/** Open any command (a pi-durable one, usually) in a Rex split or tab. Resolves with an error message, or undefined once Rex made the pane. */
+export async function openInRex(
+	placement: RexPlacement,
+	options: { cwd: string; label: string; command: readonly string[] },
+): Promise<string | undefined> {
+	if (!inRex()) return "Not inside Rex.";
+	try {
+		await promisify(execFile)(rexBinary(), rexOpenArgs(placement, options), { timeout: 10_000 });
+		return undefined;
+	} catch (error) {
+		const stderr = (error as { stderr?: string }).stderr?.trim();
+		return `Rex could not open the ${placement === "split" ? "split" : "tab"}: ${stderr || (error instanceof Error ? error.message : String(error))}`;
+	}
+}
+
+/**
+ * Write text for a pane opened through Rex (a draft for its editor, a first prompt) to a file under the session's
+ * `drafts/`: a file, not an argument, since the text may be long and Rex passes the command through the login shell.
+ * The reader deletes it (`takeHandoff`); one whose pane never started is removed here after an hour.
+ */
+export async function writeHandoff(sessionDirectory: string, text: string): Promise<string> {
+	const dir = join(sessionDirectory, "drafts");
+	await mkdir(dir, { recursive: true });
+	for (const name of await readdir(dir).catch(() => [] as string[])) {
+		const path = join(dir, name);
+		const info = await stat(path).catch(() => undefined);
+		if (info !== undefined && Date.now() - info.mtimeMs > 3_600_000) await rm(path, { force: true });
+	}
+	const path = join(dir, `${randomUUID()}.txt`);
+	await writeFile(path, text);
+	return path;
+}
+
+/** Read a handoff file once: its text (undefined when it is gone), then it is deleted. */
+export async function takeHandoff(path: string): Promise<string | undefined> {
+	const text = await readFile(path, "utf-8").catch(() => undefined);
+	await rm(path, { force: true });
+	return text;
+}
+
 /**
  * Open `pi-durable follow` on one conversation of this session in a Rex split or tab; it shows the conversation live
  * and sends its prompts back to this process. Resolves with an error message, or undefined once Rex made the pane.
@@ -206,9 +272,8 @@ export async function openFollower(
 	options: { cwd: string; directory: string; conversation: number; label: string; draft?: string },
 ): Promise<string | undefined> {
 	if (!inRex()) return "Not inside Rex: open the branch here with Enter, or peek at it.";
-	// By name on the login shell's PATH, as the user would start it; the outer wrapper sets the agent dir.
 	const command = [
-		process.env.PI_DURABLE_BIN || "pi-durable",
+		piDurableBinary(),
 		"follow",
 		"--session",
 		options.directory,
@@ -216,16 +281,5 @@ export async function openFollower(
 		String(options.conversation),
 		...(options.draft === undefined ? [] : ["--draft", options.draft]),
 	];
-	const block = process.env.REX_BLOCK;
-	const args =
-		placement === "split"
-			? ["split", ...(block ? ["-b", block] : []), "--split=right", "-c", options.cwd, "--label", options.label]
-			: ["window", "new", ...(block ? ["-s", block] : []), options.label, "-c", options.cwd];
-	try {
-		await promisify(execFile)("rex", [...args, "--autostart=false", "--", ...command], { timeout: 10_000 });
-		return undefined;
-	} catch (error) {
-		const stderr = (error as { stderr?: string }).stderr?.trim();
-		return `Rex could not open the ${placement === "split" ? "split" : "tab"}: ${stderr || (error instanceof Error ? error.message : String(error))}`;
-	}
+	return openInRex(placement, { cwd: options.cwd, label: options.label, command });
 }

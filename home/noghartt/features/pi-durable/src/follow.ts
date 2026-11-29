@@ -2,7 +2,6 @@
 // opened from /tree). The transcript follows that process's commits through a read-only Harness; what the user types
 // goes back through the session's inbox, so the holding process runs the branch and nothing here writes the database.
 
-import { readFile, rm } from "node:fs/promises";
 import { basename } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, type ConversationRecord, type ConversationView, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -11,6 +10,7 @@ import { getAgentDir, initTheme, SettingsManager } from "#pi/index.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { readInboxFailures, sendToSession, withSession } from "./messaging.ts";
 import type { DurableView, Notice } from "./runtime.ts";
+import { takeHandoff } from "./rex.ts";
 import { isSessionOpen, readMeta } from "./sessions.ts";
 import { fingerprint } from "./trace-server.ts";
 import { DurableTui } from "./tui.ts";
@@ -174,9 +174,8 @@ export async function runFollow(argv: readonly string[]): Promise<number> {
 	await read();
 	await checkHeld();
 	if (draft !== undefined) {
-		const text = await readFile(draft, "utf-8").catch(() => undefined);
+		const text = await takeHandoff(draft);
 		if (text !== undefined) view.editor.setText(text);
-		await rm(draft, { force: true });
 	}
 	const poll = setInterval(() => void read(), POLL_MS);
 	const heldPoll = setInterval(() => void checkHeld(), HELD_CHECK_MS);
