@@ -550,6 +550,38 @@ Durable's coding tools (read, write, edit, bash) and the agent tools below. Dura
 ask the user goes through `src/approvals.ts`: the TUI shows a yes/no list in place of the
 editor, and with no TUI every request is refused.
 
+**Secrets in commands** (`src/shell-env.ts`): pi-durable starts from an interactive zsh that exports API keys
+(`features/cli/secrets-env.nix`), and Durable's local environment hands all of `process.env` to every command. So
+every local command the model triggers starts from a scrubbed environment instead: `bash` (the local environment of
+`ExecutionEnvs` is a `ScrubbedExecutionEnv`, whose `exec` passes `inheritEnv: false` with the scrubbed `process.env` and
+the call's own `env` on top; a caller that already asks for `inheritEnv: false` built its own and is left alone),
+and `watch` command watchers. It is computed at each call, so a variable set at runtime counts.
+
+- Left out: names matching, case-insensitively, `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSWD*` or
+  `*CREDENTIAL*` (Codex's default shell environment policy excludes the first three). What tooling needs matches none
+  (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`); on
+  mithril the matches were three API keys, opnix's token-file path and a terminal token, all rightly dropped. The keep
+  list holds `TOKENIZERS_PARALLELISM`, a non-secret `*TOKEN*` catches.
+- Knobs: `PI_DURABLE_ENV_KEEP` (comma-separated names or globs with `*` and `?`, kept anyway: it wins over every
+  exclude), `PI_DURABLE_ENV_EXCLUDE` (more globs), `PI_DURABLE_ENV_SCRUB=0` (off). Globs match whole names,
+  case-insensitively. A malformed entry (anything but letters, digits, `_`, `*`, `?`) or switch value is a startup
+  warning and ignored; an unclear switch keeps the scrub on.
+- While it is on, the bash tool's guidelines in the prompt say such variables are left out on purpose and to ask the
+  user when a command needs one: a model whose command fails for want of a key otherwise goes looking in dotfiles and
+  keychains, the leak the scrub is there to stop.
+- Not scrubbed: pi-durable's own process (the research tools read `EXA_API_KEY` in process, providers their keys, sbx
+  its `EXE_TOKEN`); MCP stdio servers (their environment is their config's, as in pi); user hooks (the user's own
+  configuration); git and `git twig` run by pi-durable itself (worktrees, sandbox seeding) and the fixed programs a
+  tool runs (`gh` for `lookup`, the Rex CLI for `/btw`'s `rex`, an argv without a shell).
+- sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool
+  passes none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
+  credentials here, for its API calls.
+
+The scrub keeps values out of commands' environments, not out of reach: a command can still print a dotfile that holds
+a key. Tests (`tests/shell-env.test.ts`): the policy and knobs (malformed values reported), the local environment per
+call (a caller's own `env`, `inheritEnv: false` left alone, a knob set at runtime), and through a Harness the model's
+bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out.
+
 **Long results** (`src/spill.ts`): the Harness cuts every tool result to 2000 lines / 50 KB and
 keeps no copy; only bash writes its complete output to a file. An `afterTool` hook, installed
 last, gives every other model-issued result the same treatment: text over the limits is written

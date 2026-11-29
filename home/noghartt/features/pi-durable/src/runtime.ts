@@ -113,6 +113,7 @@ import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
+import { envPolicy } from "./shell-env.ts";
 import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
 import { createWatchExtension } from "./watch.ts";
 
@@ -536,6 +537,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 		const goalMaxTurns = goalLimit("PI_DURABLE_GOAL_MAX_TURNS", true);
 		const goalMaxCost = goalLimit("PI_DURABLE_GOAL_MAX_COST", false);
+		// Malformed secret-scrub knobs (src/shell-env.ts) are ignored at each command; said once, here.
+		for (const problem of envPolicy().problems) pendingNotices.push(["warning", problem]);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
 		// Last, so its afterTool hook sees the text the Harness is about to bound.
 		registry.install(createSpillExtension(envs.env));

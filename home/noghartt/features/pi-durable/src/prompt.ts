@@ -10,6 +10,7 @@ import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
 import { createRexContext } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
+import { envPolicy } from "./shell-env.ts";
 
 const CONTRIBUTIONS = {
 	read: readToolSystemPromptContribution,
@@ -74,6 +75,13 @@ export const SANDBOX_SECTION = section("sandbox", (input) =>
 	input.env instanceof SandboxExecutionEnv ? input.env.describe() : undefined,
 );
 
+/**
+ * Said while the scrub is on (`src/shell-env.ts`): a model whose command fails for want of an API key otherwise tends to
+ * go looking for it in dotfiles and keychains, which is the leak the scrub prevents.
+ */
+const SCRUBBED =
+	"Variables named like secrets (with KEY, SECRET, TOKEN, PASSWORD, PASSWD or CREDENTIAL in the name) are left out of your commands' environment on purpose. Do not look for them in files, keychains or shell configs; when a command needs one, say so and ask the user.";
+
 /** pi's section order; `buildSystemPromptSections()` omits the ones without content. */
 const KEYS = ["preamble", "tools", "rules", "docs", "project_context", "skills", "cwd"] as const;
 
@@ -112,6 +120,7 @@ export function createPiPrompt(resources: PiResources) {
 			snippets[name] = contribution.snippet;
 			guidelines[name] = [...contribution.guidelines];
 		}
+		if (guidelines.bash !== undefined && envPolicy().enabled) guidelines.bash.push(SCRUBBED);
 		return buildSystemPromptSections({
 			cwd,
 			selectedTools,
