@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { awaitWithContext, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
 	type AssistantMessage,
 	type AuthInteraction,
@@ -614,10 +614,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		for (const problem of envPolicy().problems) pendingNotices.push(["warning", problem]);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
 		registry.install(createTodo());
-		// Schedules (src/schedules.ts) expand each fire as a typed prompt is, through `expandPrompt` once the session is open.
-		const scheduleExpander = Promise.withResolvers<(id: ConversationId, text: string) => Promise<string>>();
+		// Schedules (src/schedules.ts) expand each fire as a typed prompt is, through `expandPrompt` once the session is open
+		// and its SessionStart hooks have started. The fire's own context, so a cancel or close stops a fire waiting here.
+		const scheduleExpander = Promise.withResolvers<(id: ConversationId, text: string, within: Context) => Promise<string>>();
 		const schedules = createSchedules({
-			expand: async (id, text) => (await scheduleExpander.promise)(id, text),
+			expand: async (id, text, within) => (await awaitWithContext(scheduleExpander.promise, within))(id, text, within),
 			check: async (reader, id, text) => {
 				const invoked = resources.commandOf(text);
 				if (invoked === undefined) return;
@@ -1335,28 +1336,26 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			text: string,
 			/** Set by a feature command that checked the profile itself (/research runs a skill without its command). */
 			checked = false,
+			/** A schedule fire's task context: its cancel or the close stops the waits below. */
+			within: Context = context,
 		): Promise<string> => {
 			// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
-			const target = await sandboxTarget(opened, to.id, context);
+			const target = await sandboxTarget(opened, to.id, within);
 			if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
 			// A prompt template or skill command the profile leaves out is refused, also one /queue holds for later.
 			const invoked = checked ? undefined : resources.commandOf(text);
 			if (invoked !== undefined) {
-				const profile = await profileOf(opened, to.id, context);
+				const profile = await profileOf(opened, to.id, within);
 				if (!allowsCommand(profile, invoked)) {
 					throw new Error(`Not sent: /${invoked} is not in profile ${profile.name} (/profiles show ${profile.name}).`);
 				}
 			}
 			// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
-			await servers.beforePrompt();
-			return REFERENCE_HINT.test(text) ? await expandReferences(resources.expandInput(text), host) : resources.expandInput(text);
+			await awaitWithContext(servers.beforePrompt(), within);
+			return REFERENCE_HINT.test(text)
+				? await awaitWithContext(expandReferences(resources.expandInput(text), host), within)
+				: resources.expandInput(text);
 		};
-		// A schedule's fire is a prompt, never one of the TUI's commands: a model may have written it.
-		scheduleExpander.resolve(async (id, text) => {
-			const to = await opened.conversation(id, context);
-			if (to === undefined) throw new Error(`Conversation ${id} does not exist`);
-			return expandPrompt(to, text);
-		});
 		const countMessage = async (text: string): Promise<void> => {
 			const known = await readMeta(location.directory);
 			await writeMeta(location.directory, {
@@ -1933,6 +1932,16 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		sessionStarted = hooks
 			.compacted(opened, userFacing(), context)
 			.then(() => hooks.sessionStart(opened, startOn, options.startSource ?? (location.created ? "startup" : "resume"), context));
+		// A schedule's fire goes as a typed prompt does: after the SessionStart hooks' context (a fire past due at reopen
+		// wakes with `resume()` above), with a switch left waiting applied first, and never as one of the TUI's commands
+		// (a model may have written it). Resolved only now, so a fire woken earlier (a submit enables scheduling) waits too.
+		scheduleExpander.resolve(async (id, text, within) => {
+			await awaitWithContext(sessionStarted, within);
+			const to = await opened.conversation(id, within);
+			if (to === undefined) throw new Error(`Conversation ${id} does not exist`);
+			if (pendingSwitches.has(id)) await promote(id);
+			return expandPrompt(to, text, false, within);
+		});
 		approvals.onAsk = (request) => void hooks.notification(request.message, request.title);
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.

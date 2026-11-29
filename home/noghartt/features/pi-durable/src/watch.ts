@@ -246,8 +246,8 @@ export function createWatchExtension(defaultCwd: string): Extension {
 			"Start a background watcher that wakes you with a message: when a command exits or prints a matching line " +
 			"(a test run, a build, a dev server becoming ready), when files change, or when a timer fires. Returns at once; " +
 			"keep working or end your turn, and the report arrives as a new message. List and stop watchers with agents. " +
-			"A timer is a one-off reminder to you; for a prompt at a time or on a recurrence (a check every hour, a report at " +
-			"18:00), use schedule.",
+			"A timer is a one-off reminder to you; a prompt at a time or on a recurrence (a check every hour, a report at " +
+			"18:00) is the schedule tool's job, where you have it.",
 		parameters: WatchParameters,
 		// The keyed task makes a rerun find the watcher it started.
 		replay: "safe",

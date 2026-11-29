@@ -7,7 +7,8 @@ export const RECURRING_EXPIRY_MS = 7 * 24 * 3_600_000;
 /** The shortest `every`: each fire is a full agent run. */
 export const MIN_INTERVAL_MS = 60_000;
 
-const DAY_MS = 24 * 3_600_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const UNITS: Record<string, number> = {
 	s: 1000,
 	m: 60_000,
@@ -71,17 +72,33 @@ export function formatInterval(ms: number): string {
 const CLOCK = /^(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?$/iu;
 
 /**
- * The next local wall-clock time `hour:minute:second` after `now`: today when it is still ahead, else tomorrow. Set
- * through the local date fields, so a day with a DST change still lands on that clock time (one that does not exist
- * that day, in a spring-forward gap, moves forward by the gap, as `Date` does).
+ * The second pass of a local time a fall-back fold repeats, `instant` being its first (the one `Date` picks for a local
+ * time); undefined when that time occurs once.
+ */
+function repeatOf(instant: number): number | undefined {
+	const fold = (new Date(instant + 3 * HOUR_MS).getTimezoneOffset() - new Date(instant).getTimezoneOffset()) * 60_000;
+	if (fold <= 0) return undefined;
+	const first = new Date(instant);
+	const second = new Date(instant + fold);
+	const same = first.getDate() === second.getDate() && first.getHours() === second.getHours() && first.getMinutes() === second.getMinutes();
+	return same ? second.getTime() : undefined;
+}
+
+/**
+ * The next local wall-clock time `hour:minute:second` after `now`, in absolute time: today when it is still ahead (also
+ * its second pass in a fall-back hour), else tomorrow. Set through the local date fields, so a day with a DST change
+ * still lands on that clock time (one that does not exist that day, in a spring-forward gap, moves forward by the gap,
+ * as `Date` does).
  */
 function nextClock(hour: number, minute: number, second: number, now: number): number {
 	const date = new Date(now);
 	date.setHours(hour, minute, second, 0);
-	if (date.getTime() <= now) {
-		date.setDate(date.getDate() + 1);
-		date.setHours(hour, minute, second, 0);
-	}
+	if (date.getTime() > now) return date.getTime();
+	// Entered during a fall-back hour's second pass: the time's first pass is behind, its second may still be ahead.
+	const repeat = repeatOf(date.getTime());
+	if (repeat !== undefined && repeat > now) return repeat;
+	date.setDate(date.getDate() + 1);
+	date.setHours(hour, minute, second, 0);
 	return date.getTime();
 }
 
@@ -130,6 +147,11 @@ export type Cron = {
 	/** The day-of-month or day-of-week field starts with `*`: days must match both fields, else either (Vixie cron). */
 	dayStar: boolean;
 	weekdayStar: boolean;
+	/**
+	 * The minute or hour field starts with `*`: it fires through both passes of a fall-back hour, where a fixed time
+	 * fires in the first only, as Vixie cron runs wildcard and fixed-time jobs across a DST change.
+	 */
+	wild: boolean;
 };
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -205,6 +227,7 @@ export function parseCron(expression: string): Cron {
 		weekday: weekday!,
 		dayStar: fields[2]!.startsWith("*"),
 		weekdayStar: fields[4]!.startsWith("*"),
+		wild: fields[0]!.startsWith("*") || fields[1]!.startsWith("*"),
 	};
 }
 
@@ -217,31 +240,31 @@ function dayMatches(cron: Cron, date: Date): boolean {
 /** How far ahead `nextCron` looks before it calls an expression one that never fires (`0 0 30 2 *`). */
 const CRON_HORIZON_MS = 5 * 366 * DAY_MS;
 
+/** Whether `date` is in a fall-back hour's second pass: its local time first came an hour (the fold) earlier. */
+const secondPass = (date: Date): boolean =>
+	new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes()).getTime() < date.getTime();
+
 /**
  * The first minute strictly after `after` that the expression matches, in local time; undefined when none comes within
- * five years. It steps through the local date fields (month, day, hour, minute), so DST follows the wall clock: a time
- * a spring-forward gap skips does not fire that day, and one a fall-back hour repeats fires once.
+ * five years. It walks absolute time, matching each instant's local fields and skipping days and hours that cannot
+ * match, so DST follows the wall clock: a time a spring-forward gap skips does not fire that day, a fixed time a
+ * fall-back hour repeats fires once (its first pass), and a wildcard minute or hour fires through both passes. The
+ * walk never steps back: a local time read in the second pass resolves to the first, an hour before `after`, and a
+ * schedule sleeping until that would wake at once and fire again.
  */
 export function nextCron(cron: Cron, after: number): number | undefined {
-	const date = new Date(after);
-	date.setSeconds(0, 0);
-	date.setMinutes(date.getMinutes() + 1);
+	let time = Math.floor(after / 60_000) * 60_000 + 60_000;
 	const limit = after + CRON_HORIZON_MS;
-	for (let steps = 0; steps < 200_000 && date.getTime() <= limit; steps++) {
-		const before = date.getTime();
-		if (!cron.month[date.getMonth() + 1]) {
-			date.setMonth(date.getMonth() + 1, 1);
-			date.setHours(0, 0, 0, 0);
-		} else if (!dayMatches(cron, date)) {
-			date.setDate(date.getDate() + 1);
-			date.setHours(0, 0, 0, 0);
-		} else if (!cron.hour[date.getHours()]) {
-			date.setHours(date.getHours() + 1, 0, 0, 0);
-		} else if (!cron.minute[date.getMinutes()]) {
-			date.setMinutes(date.getMinutes() + 1, 0, 0);
-		} else return date.getTime();
-		// A local time a DST fold maps back onto an earlier instant never holds the search in place.
-		if (date.getTime() <= before) date.setTime(before + 60_000);
+	for (let steps = 0; steps < 200_000 && time <= limit; steps++) {
+		const date = new Date(time);
+		let next: number;
+		if (!cron.month[date.getMonth() + 1]) next = new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime();
+		else if (!dayMatches(cron, date)) next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+		else if (!cron.hour[date.getHours()]) next = time + (60 - date.getMinutes()) * 60_000;
+		else if (!cron.minute[date.getMinutes()] || (!cron.wild && secondPass(date))) next = time + 60_000;
+		else return time;
+		// A local midnight a fold maps back onto an earlier instant never holds the search in place.
+		time = next > time ? next : time + 60_000;
 	}
 	return undefined;
 }

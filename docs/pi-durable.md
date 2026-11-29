@@ -434,8 +434,15 @@ prompt to a conversation at a time or on a recurrence, after Claude Code's `/loo
   day fields restricted either one matches, as in Vixie cron). Options: `name` (default: the prompt's first words,
   kept apart from the conversation's other active ones), `maxRuns`, and `until` (a time as `at` takes it). The parser
   is our own, with no dependencies. Cron follows the wall clock across DST: a time a spring-forward gap skips does not
-  fire that day, and one the fall-back hour repeats fires once. `every` is absolute time, so `every 1d` moves an hour
-  against the wall clock across a change; cron is for wall-clock times.
+  fire that day; in the fall-back hour a fixed time (no `*` in the minute and hour fields, such as `30 1 * * *`) fires
+  once, in the first pass, and a wildcard minute or hour (`*/15 * * * *`, `0 * * * *`) fires through both passes, as
+  Vixie cron runs fixed-time and wildcard jobs. The next fire is found by walking absolute time and matching each
+  minute's local fields, so it is always after the time it is computed from, also inside the repeated hour (a local
+  time read there resolves to the first pass, an hour back: a schedule sleeping until that woke at once and fired again,
+  back to back); the fire phase also ends a schedule `failed` rather than sleep until a time not after now. A clock
+  time (`at 01:30`) means its next occurrence in absolute time: entered in the repeated hour, its second pass while that
+  is still ahead. `every` is absolute time, so `every 1d` moves an hour against the wall clock across a change; cron is
+  for wall-clock times.
 - **Bounds.** Each fire is a full agent run that costs tokens. Recurring schedules end 7 days after they were made
   unless `until` says otherwise (as Claude Code expires session cron), `maxRuns` ends one sooner, and a session takes
   at most 20 active schedules (the live schedule tasks, counted in the creating commit). The tool's description says
@@ -449,16 +456,24 @@ prompt to a conversation at a time or on a recurrence, after Claude Code's `/loo
   submitted at once as its own prompt (`whenBusy: "reject"`); otherwise it joins `pi-durable.queue` and runs once the
   conversation has finished everything, sent by the goal-check task at a run end or by the idle drain. A queued fire
   names its schedule; a fire that finds the previous one still waiting is skipped and counted (`skipped`), so fires
-  never pile up behind a busy conversation. Esc stops a fire's run, not the schedule. A fire is an input entry of kind
+  never pile up behind a busy conversation. Esc stops a fire's run, not the schedule. A stopped or failed run sends
+  nothing at its end, and the idle drain leaves a queue paused after one for the user's next prompt, so a fire that
+  finds the conversation otherwise idle and the queue holding fires only sends its head (its own waiting fire expanded
+  afresh, counted as a skip, or another schedule's; the queue goes on from that run's end). A queue that holds the
+  user's own prompts stays paused, fires and all, until the next prompt or `/queue run`. A fire is an input entry of kind
   `pi-durable.schedule`, shown as a collapsed card `schedule <name> · run 3` with the prompt as written (the queue
   lists it as `[schedule <name> · run 3] <prompt>`, and keeps the entry, so it is placed with its card). Not being a
   `pi.user`, it does not resume a paused goal.
 - **Expansion.** The prompt is expanded when it fires, by the `expandPrompt` a typed prompt goes through: skills,
   prompt templates and `@session:`/`@agent:`/`@label:` references, so references are fresh, with the profile's command
-  check and a failed session sandbox refusing it. It is never run as one of the TUI's commands, whoever wrote it: a
-  `/goal` or `/trust` in it goes to the model as text, as with `--prompt-file`. A command the profile leaves out is
-  refused already when the schedule is made. A fire that cannot be expanded counts as failed (`failed`, `lastError`,
-  a warning notice) and the schedule goes on; a one-time schedule ends `failed`.
+  check and a failed session sandbox refusing it. As for a typed prompt, it waits for the open's SessionStart hooks to
+  write their context first (a fire past due at reopen wakes with `resume()`, before them; the expander is only resolved
+  after they start), and a profile switch left waiting by a run that stopped before its after-run step is applied first
+  (`promote`), so the fire runs under it. The fire task's context goes through, so a cancel or close stops a fire
+  waiting on those hooks, MCP servers still connecting, or a reference. It is never run as one of the TUI's commands,
+  whoever wrote it: a `/goal` or `/trust` in it goes to the model as text, as with `--prompt-file`. A command the
+  profile leaves out is refused already when the schedule is made. A fire that cannot be expanded counts as failed
+  (`failed`, `lastError`, a warning notice) and the schedule goes on; a one-time schedule ends `failed`.
 - **Across a crash and reopen.** The task is created in the commit that writes the schedule's record. Its `fire`
   phase expands the prompt (a read: nothing leaves before the commit), then in one commit delivers it (submitted with
   request ID `schedule:<id>:<fire number>`, or queued, or counted as skipped), updates the record, and either ends the
@@ -487,19 +502,25 @@ prompt to a conversation at a time or on a recurrence, after Claude Code's `/loo
   cancels one), `/tasks` shows each sleeping task's next wake (`sleeping fire until 14:30`), and the trace shows them
   as watcher spans.
 - **And `watch`'s timer.** It stays: a one-off reminder that wakes the agent with a report while it works. A schedule
-  sends a prompt at a time or on a recurrence, as the user would. Both tool descriptions say which to use when.
+  sends a prompt at a time or on a recurrence, as the user would. Both tool descriptions say which to use when;
+  `watch`'s, which subagents have too, calls a recurring prompt the schedule tool's job "where you have it", since they
+  are not offered it.
 
 Tests (`tests/schedule.test.ts`, in `America/New_York`): durations, clock and ISO times, and refusals; the cron
 parser (lists, ranges, steps, names, macros, bad fields) and next fire (weekdays, steps, either day field, never, the
-spring-forward gap and the fall-back hour); the spec rules (one of them, the 7-day expiry, `until`, every's grid);
-`/schedule` parsing and completion. Through a Harness with the goals and schedules extensions, a faux model and a
-fake clock (moved, then `resume()`, as a host wakeup does): a one-shot `in` schedule firing once with its card and
-the prompt expanded at fire time; `every` firing on its slots up to `maxRuns` and staying asleep through Esc; a fire
-while busy waiting in the queue until the run ends, the next one skipped meanwhile, the one after sent at once; cancel
+spring-forward gap and the fall-back hour, and computed inside its second pass: always ahead, fixed times once,
+wildcards through both passes, a clock time's second pass); the spec rules (one of them, the 7-day expiry, `until`,
+every's grid); `/schedule` parsing and completion. Through a Harness with the goals and schedules extensions, a faux
+model and a fake clock (moved, then `resume()`, as a host wakeup does): a one-shot `in` schedule firing once with its
+card and the prompt expanded at fire time; `every` firing on its slots up to `maxRuns` and staying asleep through Esc; a fire
+while busy waiting in the queue until the run ends, the next one skipped meanwhile, the one after sent at once; a fire
+waiting behind a run Esc stopped sent by the next fire, and one waiting with the user's own queued prompt left paused; a
+cron made in the repeated fall-back hour firing once at its next slot ahead and sleeping to the one after; cancel
 dropping a waiting fire and ending the task, and an abort doing the same; a reopen five hours on firing exactly once
 with the next slot on its grid, and a schedule past its expiry ending without firing; a rerun of the creating call and
 the cap; the tool offered to main and not to a subagent, a subagent refused; and `/schedule` through `openDurable`
-(create, the agents panel, list, a usage error, cancel).
+(create, the agents panel, list, a usage error, cancel), and a fire past due at reopen placed after the SessionStart
+hook's context, with a cancel of one waiting for the hook not held by it.
 
 ## Hooks
 
