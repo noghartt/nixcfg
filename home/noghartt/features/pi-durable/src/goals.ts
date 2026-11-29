@@ -28,6 +28,7 @@ import {
 	type UsageState,
 } from "@earendil-works/pi-durable";
 import { serializeConversation } from "#pi/index.js";
+import { isStopContinuation } from "./hooks.ts";
 import {
 	Background,
 	GOAL_KIND,
@@ -254,7 +255,8 @@ export function createGoals(options: GoalOptions = {}): Extension {
 					);
 					for (const entry of page.items) {
 						if (entry.kind === "pi.tool-result") usedTools = true;
-						if (entry.kind === "pi.user") userInput = true;
+						// A Stop hook's continuation is a `pi.user` entry nobody typed: it does not resume a paused goal.
+						if (entry.kind === "pi.user" && !isStopContinuation(entry)) userInput = true;
 					}
 					cursor = page.next;
 				} while (cursor !== undefined);

@@ -53,6 +53,7 @@ let
     "research"
     "btw"
     "goals"
+    "hooks"
     "btw-tools"
     "cli-args"
     "status"

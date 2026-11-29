@@ -14,6 +14,8 @@ export type Approver = (request: ApprovalRequest, signal: AbortSignal | undefine
  */
 export class Approvals {
 	#approver: Approver | undefined;
+	/** Told of every request a dialog is about to show (the Notification hook, `src/hooks.ts`). */
+	onAsk: ((request: ApprovalRequest) => void) | undefined;
 
 	/** Register the dialog; returns its removal. */
 	handle(approver: Approver): () => void {
@@ -34,6 +36,7 @@ export class Approvals {
 	/** As `request`, for callers outside a Durable task (the /btw tools) that hold only a signal. */
 	ask(request: ApprovalRequest, signal: AbortSignal | undefined): Promise<boolean> {
 		if (this.#approver === undefined || signal?.aborted) return Promise.resolve(false);
+		this.onAsk?.(request);
 		return this.#approver(request, signal);
 	}
 }
