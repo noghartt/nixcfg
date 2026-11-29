@@ -45,6 +45,8 @@ import {
 import { type LoginProvider, loadAccounts, type ProviderAccountsView } from "./accounts-view.ts";
 import { createAntigravity } from "./antigravity.ts";
 import { type BtwProgress, runBtw } from "./btw.ts";
+import { createBtwTools } from "./btw-tools.ts";
+import { inRex } from "./rex.ts";
 import { Approvals } from "./approvals.ts";
 import {
 	configureHarnessHttp,
@@ -252,7 +254,7 @@ export interface DurableController {
 	endSwarm(): Promise<void>;
 	/** The session's swarm board; undefined without a swarm. */
 	swarmBoard(): Promise<SwarmBoardView | undefined>;
-	/** Answer a side question about the shown conversation in one tool-less request that is not kept (/btw). */
+	/** Answer a side question about the shown conversation outside the session, not kept; it may use the btw tools (/btw). */
 	btw(question: string, signal: AbortSignal, onProgress: (progress: BtwProgress) => void): Promise<void>;
 	/** Subscription limits, today's spend across sessions, and session counts (/status). */
 	status(): Promise<StatusReport>;
@@ -1134,7 +1136,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			btw: async (question, signal, onProgress) => {
 				const agent = agentOf(state.conversation);
 				const { messages } = await current.context(context);
-				await runBtw(accounts.models, agentModel(), agent.thinkingLevel, messages, question, signal, onProgress);
+				const tools = createBtwTools({ cwd: location.cwd, sessionId: location.id, sessionDirectory: location.directory, rex: inRex() });
+				await runBtw(accounts.models, agentModel(), agent.thinkingLevel, messages, question, signal, onProgress, tools);
 			},
 			status: async () => {
 				accounts.sync();

@@ -112,6 +112,8 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Try `git twig` worktrees: a `worker` subagent in a large repo (TWIG_TRACE=1 shows CoW), and `git twig adopt --dry-run` on existing worktrees; build git-twig on Mellon (Linux reflink path untested); `claude --worktree` and a Claude subagent with `isolation: worktree` (hooks), `herdr worktree create` (patch)
 - [x] Rex integration for `pi` and pi-durable: program status (OSC 7501) and session-start context (`docs/rex.md`)
 - [x] `pi-durable` `/tree`/`/fork` peek overlay (Shift+P) and branches opened in a Rex split/tab (Shift+S/Shift+W, `pi-durable follow` over the inbox); `/fork` lists answers too
+- [x] `pi-durable` `/btw` acts through Rex (`rex`, `spawn_session`, `read` tools in a bounded loop) and forks into a new session in a Rex split/tab (Shift+S/Shift+W, `pi-durable --draft`; spawn_session uses `--prompt-file`)
+- [ ] Try `/btw` tools with a real model inside Rex: open a tab running a command, read another pane, `spawn_session` with `reference: true`, and a Shift+W fork whose `@session:` reference expands on send
 - [ ] Rex 0.1 dropped `REX_SESSION`: detection now uses `REX_BLOCK`; recheck the rex-workflows skill against `rex __internal skill` after the next Rex upgrade
 - [ ] Herdr is no longer used (Rex replaced it): decide whether to drop `features/herdr`, its twig patch, the herdr-state/herdr-fork Pi extensions and the orchestrator's Herdr placement, or keep them for Mellon
 - [ ] Rex: open a pi-durable subagent or the orchestrator's workers in Rex panes (`rex split`), as Herdr placement did

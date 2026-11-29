@@ -4,6 +4,7 @@
 
 import { getAgentDir, VERSION } from "#pi/index.js";
 import { runAccounts } from "./accounts-cli.ts";
+import { parseMainArgs } from "./cli-args.ts";
 import { runFollow } from "./follow.ts";
 import { type OpenDurableResult, openDurable } from "./runtime.ts";
 import type { SessionTarget } from "./sessions.ts";
@@ -11,6 +12,7 @@ import { runTrace } from "./trace-cli.ts";
 import { runDashboard, runDurableTui } from "./tui.ts";
 
 const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind[:name]]]
+                  [--draft <file> | --prompt-file <file>]
        pi-durable agents
        pi-durable accounts list | login <name> | remove <name>
        pi-durable mcp add | remove | list | login | logout ...
@@ -27,6 +29,10 @@ prompt templates); Pi extensions are not loaded.
   --sandbox[=kind[:name]]
                         Run the session's tools in an sbx sandbox (default kind; reattached
                         on resume); /sandbox changes it
+  --draft <file>        Put the file's text in the editor, not sent, then delete the file
+                        (what a /btw fork opens in a Rex tab)
+  --prompt-file <file>  Send the file's text as the first prompt at once, then delete the file
+                        (what /btw's spawn_session opens in a Rex tab)
   agents                Every session and its agents, by project; enter opens one
   accounts              Claude accounts to fall back on at a usage limit (accounts --help)
   mcp                   MCP servers in pi's mcp.json, shared with pi: add, check, sign in (mcp --help)
@@ -38,33 +44,27 @@ prompt templates); Pi extensions are not loaded.
 
 /** `--sandbox[=kind[:name]]`, for the first session opened. */
 let sandbox: string | undefined;
+/** `--draft` and `--prompt-file`, for the first session opened. */
+let startup: { draft?: string; prompt?: string } = {};
 
 function parseArgs(argv: readonly string[]): SessionTarget | "agents" {
-	if (argv[0] === "agents" || argv[0] === "--dashboard") return "agents";
-	let target: SessionTarget = { kind: "new" };
-	for (let index = 0; index < argv.length; index++) {
-		const arg = argv[index]!;
-		if (arg === "--continue" || arg === "-c") target = { kind: "continue" };
-		else if (arg === "--sandbox" || arg.startsWith("--sandbox=")) sandbox = arg.slice("--sandbox=".length);
-		else if (arg === "--session" || arg === "-s") {
-			const directory = argv[++index];
-			if (directory === undefined) {
-				console.error(`${arg} needs a session directory\n\n${USAGE}`);
-				process.exit(2);
-			}
-			target = { kind: "open", directory };
-		} else if (arg === "--help" || arg === "-h") {
+	const args = parseMainArgs(argv);
+	switch (args.kind) {
+		case "agents":
+			return "agents";
+		case "help":
 			console.log(USAGE);
-			process.exit(0);
-		} else if (arg === "--version" || arg === "-v") {
+			return process.exit(0);
+		case "version":
 			console.log(VERSION);
-			process.exit(0);
-		} else {
-			console.error(`Unknown argument: ${arg}\n\n${USAGE}`);
-			process.exit(2);
-		}
+			return process.exit(0);
+		case "error":
+			console.error(`${args.message}\n\n${USAGE}`);
+			return process.exit(2);
 	}
-	return target;
+	sandbox = args.sandbox;
+	startup = { ...(args.draft === undefined ? {} : { draft: args.draft }), ...(args.prompt === undefined ? {} : { prompt: args.prompt }) };
+	return args.target;
 }
 
 let durable: OpenDurableResult | undefined;
@@ -92,7 +92,9 @@ while (target !== undefined) {
 	// /new and /resume open sessions as they are; /sandbox changes them.
 	sandbox = undefined;
 	try {
-		target = await runDurableTui(durable);
+		const first = startup;
+		startup = {};
+		target = await runDurableTui(durable, first);
 	} finally {
 		await durable.close();
 		durable = undefined;

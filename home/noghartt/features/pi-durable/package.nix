@@ -51,6 +51,8 @@ let
     "research"
     "btw"
     "goals"
+    "btw-tools"
+    "cli-args"
     "status"
     "limits"
     "accounts"
