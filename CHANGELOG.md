@@ -10,6 +10,50 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: a shared todo list: the `todo` tool (`list`, `add`, `update` by id with status
+  `pending|in_progress|done|blocked|cancelled`, owner and note, `remove`), one Durable commit per action, on the
+  root conversation's rewindable `pi-durable.todo` document, so subagents (also read-only ones: profiles always keep
+  it), `parallel` children and swarm members edit their root's list at once without losing edits, and a `/tree`
+  branch starts with the list as of its fork point. Starting an unowned item claims it (keyed by conversation);
+  every result shows the bounded list; the prompt stays static but for a rarely changing open-items line. `/todo`
+  (`add`, `done`, `rm`, `clear [all]`), a panel above the editor while items are open, and the count on the
+  dashboard. `/goal`'s evaluator sees the list (capped at a quarter of its budget) and its continuations list the
+  open items; swarm coordinators plan with owners and members claim theirs (`docs/pi-durable.md` Todo list).
+- **home/noghartt/pi-durable**: schedules: the `schedule` tool (`create`/`list`/`cancel`, not offered to
+  subagents) and `/schedule` send a prompt to the conversation that made them once (`at`: ISO, clock time,
+  `in 20m`) or on a recurrence (`every`, at least 1m; `cron` in local time with our own parser, DST-safe: fixed
+  times fire once on fall-back day, wildcard hours fire through it, never a past slot). Each schedule is a
+  background task that sleeps durably between fires, so fire times survive restarts and a reopen past due fires
+  once; delivery follows `/queue`, a fire is skipped while the previous one still waits, and a fire left queued
+  by an Esc goes out with the next one. Recurring schedules expire after 7 days unless `until` says otherwise, at
+  most 20 per session; they show in the agents panel and `/tasks` (`docs/pi-durable.md` Schedules).
+- **home/noghartt/pi-durable**: user hooks in Claude Code's format: `hooks.json` in the agent dir and the trusted
+  project's `.pi/hooks.json` run shell commands at `PreToolUse` (deny, ask with the full arguments in a scrollable
+  dialog, rewrite arguments), `PostToolUse` (feedback, with the arguments the tool ran with), `UserPromptSubmit`
+  (block, attach context), `Stop` and `SubagentStop` (send the agent back to work before `/goal` and `/queue` act,
+  at most 8 times in a row), `SessionStart` (context as an entry, written again after a compaction), `SessionEnd`,
+  `PreCompact` and `Notification`. Matchers take Durable's tool names and Claude Code's (`Edit|Write`, `Bash`,
+  `Task`, `TodoWrite`). Each hook's result is memoized as it exits, so a replay never reruns a finished one; output
+  past 256 KiB or unreadable JSON fails closed for gating events. Project hooks (and `.pi/mcp.json` stdio
+  servers) need a saved trust decision, checked again at `/reload` and before every project hook runs, so a file
+  that appears mid-session or a revoked project runs nothing. `/hooks` lists the configuration and recent runs
+  (`docs/pi-durable.md` Hooks).
+- **home/noghartt/pi-durable**: file checkpoints and `/rewind`, after Claude Code's: every file the agent's `write`
+  and `edit` change is kept before and after the change (content-addressed, verified blobs in the session's
+  `file-history/`, read through the conversation's environment, so worktrees and sandboxes work), and `/rewind`
+  lists the conversation's messages with how many tracked files changed after each, then restores the code and the
+  conversation (a branch just before the message, its text as the draft), the conversation only (`/fork`), or the
+  code only (the model is told what changed). Files changed outside the conversation are listed and asked about
+  (overwrite, keep, cancel), re-read right before each write, and never overwritten without a dialog; nothing is
+  restored while a conversation on the same checkout works or a `!` command runs; a non-isolated subagent's edits
+  are part of its parent's history; a restore cut short by a crash is finished on reopen. Bash and `!` commands are
+  not tracked (`docs/pi-durable.md` Checkpoints and rewind).
+- **home/noghartt/pi-durable**: pi's `!command` / `!!command` (Enter or the follow-up key). The command runs in the
+  shown conversation's environment (worktree, sandbox, scrubbed local env) with `shellCommandPrefix`, streams into
+  pi's bash card, Esc kills it, and output is bounded like bash with the full output in a temp file. It is recorded
+  as a `pi-durable.shell` entry the model reads at its next request without a run (`!`) or never (`!!`), shown on
+  reopen and in `/tree`; a crash mid-command never reruns it, and `pi-durable follow` panes refuse it
+  (`docs/pi-durable.md` Shell commands).
 - **home/noghartt/pi-durable**: `/goal <condition>`, after Claude Code's: the agent keeps working, run after run,
   until an evaluator model (`PI_DURABLE_GOAL_MODEL` or the conversation's) judges the condition met or impossible;
   a durable `afterRun` hook task sends it back with the evaluator's reason, a stall guard pauses after three runs
@@ -122,6 +166,18 @@ whenever it feels like a checkpoint.
   plain-code monitor alerts the coordinator when the swarm stalls. `/swarm board` shows the overview,
   roster and posts, and `/swarm end` stops the swarm.
 
+### Fixed
+
+- **home/noghartt/pi-durable**: model-run commands no longer see secrets. The local `bash` environment, `watch`
+  commands, `!` commands, git and `git twig` for worktrees and sandbox seeding/pull-back (git runs repository hooks
+  and filters), and the research tools' Chrome and `gh` and `/btw`'s Rex start without variables named like `*KEY*`,
+  `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSWD*` or `*CREDENTIAL*` (`GIT_CONFIG_KEY_*` kept, `gh` gets back only
+  `GH_TOKEN`/`GITHUB_TOKEN`), computed per call, with a call's own `env` kept. The shell is resolved without
+  spawning (pi's `shellPath`, else `/bin/bash`, else bash on PATH), so NixOS's `which bash` no longer sees them.
+  `PI_DURABLE_ENV_KEEP` / `PI_DURABLE_ENV_EXCLUDE` (globs) and `PI_DURABLE_ENV_SCRUB=0` adjust it, and the bash
+  guidelines tell the model to ask for a key instead of hunting for one. pi-durable itself and hooks keep the full
+  environment; sandboxes never received local variables (`docs/pi-durable.md` Secrets in commands).
+
 ### Removed
 
 - **home/noghartt/pi-durable**: the Antigravity (`agy`) integration, as Google bans accounts used through
@@ -146,6 +202,11 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: MCP stdio servers start with the scrubbed environment plus their configured `env`
+  (which wins, `${VAR}` and `!command` included): a server that read a key from the shell now needs it in its
+  `env` (`"GITHUB_TOKEN": "${GITHUB_TOKEN}"`). HTTP servers' header credentials are unchanged.
+- **home/noghartt/sandbox**: `LocalGitOptions.env` (optional) sets the environment of the local git commands that
+  seed and pull sandboxes; pi-durable passes its scrubbed one (`docs/sandbox.md`).
 - **home/noghartt/pi-durable**: subagent "profiles" are now agents (personas, `src/agents.ts`) with a
   `profile:` field and narrowing `skills`/`mcp`/`commands`/`tools`; the prompt section is `agents`.
   The conversation switcher moved from `/agents` to `/switch`, and the model's `agents` tool is now
