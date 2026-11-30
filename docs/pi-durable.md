@@ -216,8 +216,11 @@ pi's `PI_*` session variables are not set for it, as in pi.
   and an inbox command would run it again after a crash between running it and deleting its file. `/switch` shows the
   branch in the main pane, which runs it.
 
-Not carried over: pi's `user_bash` event (pi-durable loads no pi extensions) and `shellPath` (the environment resolves
-bash itself, `/bin/bash` then bash on PATH, for `!` as for the model's bash); and `shellCommandPrefix` does not reach
+The shell, for `!` as for the model's bash, is pi's: its `shellPath` setting, else `/bin/bash`, else the first
+executable `bash` on an absolute `PATH` entry, resolved in process when a directory's environment is made
+(`resolveShell` in `src/shell-env.ts`; Durable would otherwise spawn `which bash`, with the full environment, for every
+command on a host without /bin/bash), else Durable's own fallback (`sh`). `watch` commands run `bash` from `PATH`.
+Not carried over: pi's `user_bash` event (pi-durable loads no pi extensions); and `shellCommandPrefix` does not reach
 the model's bash tool, which is Durable's. Tests (`tests/shell.test.ts`): parsing; through a Harness with the faux
 model, `!` output reaching the next request's context and `!!` output not, neither starting a run; the scrubbed
 environment, the conversation's directory and the prefix; a non-zero exit shown and recorded; an aborted command
@@ -1221,14 +1224,22 @@ TUI every request is refused.
 local commands start from a scrubbed environment instead: the model's `bash` (the local environment of
 `ExecutionEnvs` is a `ScrubbedExecutionEnv`, whose `exec` passes `inheritEnv: false` with the scrubbed `process.env` and
 the call's own `env` on top; a caller that already asks for `inheritEnv: false` built its own and is left alone),
-`watch` command watchers, and the user's `!` commands (Shell commands, under TUI). It is computed at each call, so a
-variable set at runtime counts.
+`watch` command watchers, the user's `!` commands (Shell commands, under TUI), MCP stdio servers (MCP; their
+configured `env` on top), and the programs pi-durable starts itself for a conversation (`helperEnv`): git and `git twig`
+for isolated subagents' worktrees and for sandbox seeding and pull-back (git runs the repository's hooks and filters,
+which the model can write: `post-checkout`, `reference-transaction`, `core.fsmonitor`, ...; sbx's helpers take it as
+their `env` option), headless Chrome for `web_fetch`, `gh` for `lookup`, and the Rex CLI for `/btw`'s `rex`. A helper
+that authenticates through the environment gets its own credentials back by name and nothing else: `gh` its
+`GH_TOKEN`/`GITHUB_TOKEN` when set (it normally signs in from its keyring). It is computed at each call, so a variable
+set at runtime counts.
 
 - Left out: names matching, case-insensitively, `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSWD*` or
   `*CREDENTIAL*` (Codex's default shell environment policy excludes the first three). What tooling needs matches none
-  (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`); on
-  mithril the matches were three API keys, opnix's token-file path and a terminal token, all rightly dropped. The keep
-  list holds `TOKENIZERS_PARALLELISM`, a non-secret `*TOKEN*` catches.
+  (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`,
+  `GIT_SSH_COMMAND`); on mithril the matches were three API keys, opnix's token-file path and Rex's terminal token
+  (`OSC7577_TOKEN`, which the Rex CLI does not need), all rightly dropped. The keep list holds `TOKENIZERS_PARALLELISM`,
+  a non-secret `*TOKEN*` catches, and `GIT_CONFIG_KEY_*`, the config names of `GIT_CONFIG_COUNT` (`*KEY*` would drop
+  them, and git refuses to start with a counted entry missing; their values match no exclude).
 - Knobs: `PI_DURABLE_ENV_KEEP` (comma-separated names or globs with `*` and `?`, kept anyway: it wins over every
   exclude), `PI_DURABLE_ENV_EXCLUDE` (more globs), `PI_DURABLE_ENV_SCRUB=0` (off). Globs match whole names,
   case-insensitively. A malformed entry (anything but letters, digits, `_`, `*`, `?`) or switch value is a startup
@@ -1237,9 +1248,9 @@ variable set at runtime counts.
   user when a command needs one: a model whose command fails for want of a key otherwise goes looking in dotfiles and
   keychains, the leak the scrub is there to stop.
 - Not scrubbed: pi-durable's own process (the research tools read `EXA_API_KEY` in process, providers their keys, sbx
-  its `EXE_TOKEN`); MCP stdio servers (their environment is their config's, as in pi); user hooks (the user's own
-  configuration); git and `git twig` run by pi-durable itself (worktrees, sandbox seeding) and the fixed programs a
-  tool runs (`gh` for `lookup`, the Rex CLI for `/btw`'s `rex`, an argv without a shell).
+  its `EXE_TOKEN`); user hooks (the user's own configuration, Hooks); the panes pi-durable opens in Rex itself
+  (`/tree` branches, `/btw`'s `spawn_session`), which start pi-durable and need its keys; and `which bash`, which
+  Durable would spawn to find the shell on a host without /bin/bash, is not run at all (Shell commands).
 - sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool and
   `!` pass none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
   credentials here, for its API calls.
@@ -1247,7 +1258,10 @@ variable set at runtime counts.
 The scrub keeps values out of commands' environments, not out of reach: a command can still print a dotfile that holds
 a key. Tests (`tests/shell-env.test.ts`): the policy and knobs (malformed values reported), the local environment per
 call (a caller's own `env`, `inheritEnv: false` left alone, a knob set at runtime), and through a Harness the model's
-bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out.
+bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out; git hooks
+seeing none while a subagent's worktree is made and removed (with `GIT_CONFIG_COUNT` in the environment), and the shell
+resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
+`tests/mcp.test.ts` a stdio server's environment (no secret, a kept one, a configured `${VAR}`).
 
 **Long results** (`src/spill.ts`): the Harness cuts every tool result to 2000 lines / 50 KB and
 keeps no copy; only bash writes its complete output to a file. An `afterTool` hook, installed
@@ -1480,6 +1494,13 @@ and the `/mcp` manager view. So it reads the same files as `pi`, and either can 
   that failed with an unchanged config is not retried: `/mcp reconnect` does that).
 - Header auth: `headers` on an HTTP server, with `${ENV}` or a whole-value `!command` (`"Authorization": "Bearer
   ${TOKEN}"`). `auth.provider` sends a pi provider's token instead (`ModelRuntime.getAuth`).
+- Stdio servers' environment: unlike pi, which lays a server's `env` over all of its own environment, pi-durable
+  starts them from the scrubbed environment (Secrets in commands, under Tools) with the configured `env` on top
+  (`scrubbingStdio`, at every connect and lazy reconnect), so a server, and any shell tool it offers the model, does
+  not see unrelated keys. A server that needs one names it: `env` values take `${ENV}` (resolved from pi-durable's
+  full environment) or a whole-value `!command`, as headers do, and a configured name is passed even when the scrub
+  would drop it (`"env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}`). A server that read a key from the inherited
+  environment without naming it fails until it does (`PI_DURABLE_ENV_SCRUB=0` restores pi's behaviour).
 - OAuth: an HTTP server without an `Authorization` header (any case) or `auth` that answers 401 shows "needs
   sign-in";
   `/mcp login <server>` (or Sign in in `/mcp`) runs pi's sign-in (protected resource and authorization server

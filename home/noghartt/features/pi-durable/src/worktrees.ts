@@ -3,12 +3,14 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { helperEnv } from "./shell-env.ts";
 import type { WorktreeInfo } from "./state.ts";
 
 const exec = promisify(execFile);
 
+// The model can write the repository's hooks (post-checkout, reference-transaction, ...), which run in this environment.
 async function git(cwd: string, ...args: string[]): Promise<string> {
-	const { stdout } = await exec("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024 });
+	const { stdout } = await exec("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, env: helperEnv() });
 	return stdout.trim();
 }
 

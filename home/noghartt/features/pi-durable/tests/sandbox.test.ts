@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -270,6 +270,29 @@ describe("sandbox lifecycle", () => {
 		const replay = await sandboxes.bringBack(first.ref, { remove: true });
 		assert.equal(replay.ref, "sbx/pd-test-t1/pi-durable/t1", "a rerun reports the branch the first run pulled");
 		assert.match(replay.text, /already removed/u);
+	});
+
+	test("git's hooks and fsmonitor in the local repository see no secret while a sandbox is seeded and its work pulled back", async () => {
+		const repo = repository();
+		const log = join(repo, "..", "hooks.log");
+		const probe = (tag: string, exit: number) => `#!/bin/sh\necho "${tag} \${PD_TEST_API_KEY-unset}" >> '${log}'\nexit ${exit}\n`;
+		// Seeding's dirty check asks core.fsmonitor (failing, so git scans itself); pulling's fetch runs reference-transaction.
+		writeFileSync(join(repo, ".git", "hooks", "reference-transaction"), probe("hook", 0), { mode: 0o755 });
+		writeFileSync(join(repo, "..", "fsmonitor"), probe("monitor", 1), { mode: 0o755 });
+		git(repo, "config", "core.fsmonitor", join(repo, "..", "fsmonitor"));
+		process.env.PD_TEST_API_KEY = "s3cret";
+		try {
+			const made = await sandboxes.ensure({ name: "pd-test-env", repo, branch: "pi-durable/env", purpose: "subagent" });
+			const env = await sandboxes.env(made.ref, repo);
+			assert.equal(getOrThrow(await env.exec("git commit -q --allow-empty -m work", undefined, context)).exitCode, 0);
+			const summary = await sandboxes.bringBack(made.ref, { remove: true });
+			assert.equal(summary.failed, false, summary.text);
+			const lines = readFileSync(log, "utf8").trim().split("\n");
+			assert.ok(lines.includes("monitor unset") && lines.includes("hook unset"), lines.join("\n"));
+			assert.ok(!lines.some((line) => line.includes("s3cret")), lines.join("\n"));
+		} finally {
+			delete process.env.PD_TEST_API_KEY;
+		}
 	});
 
 	test("keep and failures leave the sandbox, and say so", async () => {

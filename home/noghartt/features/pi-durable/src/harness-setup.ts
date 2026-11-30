@@ -17,7 +17,7 @@ import type { SettingsManager } from "#pi/core/settings-manager.js";
 import { createPiPrompt } from "./prompt.ts";
 import type { PiResources } from "./resources.ts";
 import { type Sandboxes, sandboxTarget } from "./sandbox.ts";
-import { ScrubbedExecutionEnv } from "./shell-env.ts";
+import { resolveShell, ScrubbedExecutionEnv } from "./shell-env.ts";
 
 /** How long a tool waits for the session's sandbox while it is being made. */
 const PENDING_WAIT_MS = 15 * 60 * 1000;
@@ -73,6 +73,8 @@ export class ExecutionEnvs {
 	readonly #defaultCwd: string;
 	readonly #envs = new Map<string, NodeExecutionEnv>();
 	readonly #sandboxes: Sandboxes | undefined;
+	/** pi's `shellPath` setting, read when a directory's environment is made (the settings load after this). */
+	shellSetting: () => string | undefined = () => undefined;
 
 	constructor(defaultCwd: string, sandboxes?: Sandboxes) {
 		this.#defaultCwd = defaultCwd;
@@ -98,7 +100,8 @@ export class ExecutionEnvs {
 	local(cwd: string): NodeExecutionEnv {
 		let env = this.#envs.get(cwd);
 		if (env === undefined) {
-			env = new ScrubbedExecutionEnv({ cwd });
+			const shellPath = resolveShell(this.shellSetting());
+			env = new ScrubbedExecutionEnv({ cwd, ...(shellPath === undefined ? {} : { shellPath }) });
 			this.#envs.set(cwd, env);
 		}
 		return env;

@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import type { Tool } from "@earendil-works/pi-ai";
 import type { ApprovalRequest } from "./approvals.ts";
 import { openInRex, piDurableBinary, type RexPlacement, rexBinary, writeHandoff } from "./rex.ts";
+import { helperEnv } from "./shell-env.ts";
 
 /** A tool the btw loop offers: its definition for the model, a one-line summary for the panel, and its run. */
 export interface BtwTool {
@@ -136,7 +137,7 @@ function rexTool(env: BtwEnv): BtwTool {
 					timeout: REX_TIMEOUT_MS,
 					maxBuffer: 4 * 1024 * 1024,
 					signal,
-					env: { ...process.env, NO_COLOR: "1" },
+					env: { ...helperEnv(), NO_COLOR: "1" },
 				}));
 			} catch (error) {
 				const failed = error as { code?: unknown; stdout?: string; stderr?: string; killed?: boolean; message?: string };
