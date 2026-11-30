@@ -526,6 +526,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const modelRuntime = await ModelRuntime.create();
 		const resources = await PiResources.load(location.cwd);
 		const settingsManager = resources.settings;
+		envs.shellSetting = () => resources.settings.getShellPath();
 		configureHarnessHttp(settingsManager);
 		const settings = createHarnessSettings(settingsManager);
 		const registry = createCodingRegistry(resources);

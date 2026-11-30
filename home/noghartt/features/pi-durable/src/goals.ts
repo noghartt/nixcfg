@@ -110,13 +110,14 @@ export function evaluatorRequest(
 	messages: readonly Message[],
 	condition: string,
 	contextWindow: number,
-	/** The conversation's root todo list (`src/todo.ts`), shown apart from the session so it is never cut off. */
+	/** The conversation's root todo list (`src/todo.ts`), shown apart from the session, so cutting the session never cuts it; itself at most a quarter of the request. */
 	todo?: Readonly<TodoState>,
 ): string {
 	let transcript = serializeConversation([...messages]);
-	const list = evaluatorTodo(todo);
-	const todoBlock = list === undefined ? "" : `<todo>\n${list}\n</todo>\n\n`;
 	const tokens = Math.min(EVALUATOR_TOKENS, Math.floor(contextWindow * 0.75));
+	// At most a quarter of what the evaluator is sent, so the session keeps most of a small window.
+	const list = evaluatorTodo(todo, Math.floor((tokens * CHARS_PER_TOKEN) / 4));
+	const todoBlock = list === undefined ? "" : `<todo>\n${list}\n</todo>\n\n`;
 	const budget = Math.max(4000, tokens * CHARS_PER_TOKEN - condition.length - todoBlock.length);
 	if (transcript.length > budget) transcript = `[earlier part of the session omitted]\n\n${transcript.slice(-budget)}`;
 	return `<session>\n${transcript || "(nothing yet)"}\n</session>\n\n${todoBlock}<condition>\n${condition}\n</condition>`;

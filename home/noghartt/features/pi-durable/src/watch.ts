@@ -14,7 +14,7 @@ import {
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { oneLine } from "./host.ts";
 import { localEnvCwd } from "./sandbox-env.ts";
-import { envPolicy, scrubbedEnv } from "./shell-env.ts";
+import { helperEnv } from "./shell-env.ts";
 import { Background, REPORT_KIND } from "./state.ts";
 
 export type WatchInput = {
@@ -72,8 +72,7 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 	const exit = await new Promise<{ code: number | null; signal: string | null; error?: Error }>((done) => {
 		// Its own process group, so stopping the watcher stops everything the command started. The model wrote the
 		// command, so it gets the bash tool's environment, without secrets.
-		const env = envPolicy().enabled ? scrubbedEnv() : process.env;
-		const child = spawn("bash", ["-c", command!], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("bash", ["-c", command!], { cwd, env: helperEnv(), detached: true, stdio: ["ignore", "pipe", "pipe"] });
 		const kill = () => {
 			if (child.pid === undefined || child.exitCode !== null) return;
 			try {

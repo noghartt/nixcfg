@@ -10,6 +10,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { localEnvCwd } from "./sandbox-env.ts";
+import { helperEnv } from "./shell-env.ts";
 
 const API_AGENT = "pi-durable-research/1.0";
 // Sites serve a stripped or blocked page to unknown agents; a browser's string gets the article.
@@ -360,7 +361,7 @@ let chromeAgentCache: Promise<string> | undefined;
 /** A browser's user agent for this Chrome's major version: headless Chrome announces itself as HeadlessChrome. */
 function chromeAgent(binary: string): Promise<string> {
 	chromeAgentCache ??= new Promise((resolveAgent) =>
-		execFile(binary, ["--version"], { timeout: 10_000 }, (_error, stdout) => {
+		execFile(binary, ["--version"], { timeout: 10_000, env: helperEnv() }, (_error, stdout) => {
 			const major = /(\d+)\./u.exec(stdout ?? "")?.[1];
 			resolveAgent(major === undefined ? PAGE_AGENT : PAGE_AGENT.replace(/Chrome\/[\d.]+/u, `Chrome/${major}.0.0.0`));
 		}),
@@ -399,7 +400,7 @@ async function chromeSlot(context: Context): Promise<() => void> {
 /** The rendered DOM of a page. Chrome runs in its own process group, so a timeout or abort kills its helpers too. */
 function dumpDom(binary: string, args: readonly string[], context: Context): Promise<string> {
 	return new Promise((resolveDom, reject) => {
-		const child = spawn(binary, args, { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+		const child = spawn(binary, args, { detached: true, stdio: ["ignore", "pipe", "ignore"], env: helperEnv() });
 		const chunks: Buffer[] = [];
 		let size = 0;
 		let settled = false;
@@ -787,9 +788,13 @@ async function hackerNews(query: string, count: number, context: Context): Promi
 		.join("\n\n");
 }
 
+// gh signs in from its keyring or config, else from these, which the scrub would drop.
+const GH_CREDENTIALS = ["GH_TOKEN", "GITHUB_TOKEN"];
+
 function gh(args: string[], context: Context): Promise<string> {
 	return new Promise((resolveRun, reject) => {
-		execFile("gh", args, { timeout: HTTP_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, signal: context.abortSignal }, (error, stdout, stderr) =>
+		const options = { timeout: HTTP_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, signal: context.abortSignal, env: helperEnv(GH_CREDENTIALS) };
+		execFile("gh", args, options, (error, stdout, stderr) =>
 			error === null ? resolveRun(stdout) : reject(new Error(`gh ${args[0]}: ${(stderr || error.message).trim().slice(0, 300)}`)),
 		);
 	});

@@ -10,12 +10,13 @@ import type { KindSpec, Sandbox, SandboxProvider } from "#sbx/provider.ts";
 import { parseGithubRemote } from "#sbx/git.ts";
 import { quote } from "#sbx/shell.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
+import { helperEnv } from "./shell-env.ts";
 import { Identity, SandboxBinding, type SandboxRef, SessionSandbox, type SessionSandboxState } from "./state.ts";
 
 const run = promisify(execFile);
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
-	const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024 });
+	const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, env: helperEnv() });
 	return stdout.trim();
 }
 
@@ -250,7 +251,7 @@ export class Sandboxes {
 			box = await createSandbox(
 				provider,
 				{ kind, name: options.name, ...(top === undefined ? {} : { repo: { source: top } }) },
-				{ ...signal, onProgress: progress },
+				{ ...signal, onProgress: progress, env: helperEnv() },
 			);
 			created = true;
 			// A new sandbox under an old name: environments made for the old one must not be reused.
@@ -509,6 +510,7 @@ export class Sandboxes {
 				// All branches, not just the agent's: removing the sandbox must not lose any of them.
 				const pulled = await pullBranches(box, ref.localRoot, [], {
 					...(options.signal === undefined ? {} : { signal: options.signal }),
+					env: helperEnv(),
 				});
 				if (pulled.fetched || (await hasBranch(ref.localRoot, localRef!))) {
 					branch = localRef;
@@ -640,7 +642,7 @@ export class Sandboxes {
 			if (earlier.length === 0) throw new Error(`No sandbox named ${ref.name}`);
 			return { fetched: false, output: "", branches: earlier, gone: true };
 		}
-		const result = await pullBranches(box, localRepo, branches, { ...(signal === undefined ? {} : { signal }) });
+		const result = await pullBranches(box, localRepo, branches, { ...(signal === undefined ? {} : { signal }), env: helperEnv() });
 		await box.touch().catch(() => undefined);
 		return { ...result, branches: await listed(), gone: false };
 	}

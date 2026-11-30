@@ -72,6 +72,12 @@ function answer(message: { id?: number; method: string; params?: { name?: string
 
 const STDIO_SERVER = `
 import { createInterface } from "node:readline";
+import { writeFileSync } from "node:fs";
+// What the environment test looks for, by name only.
+if (process.env.PD_MCP_ENV_FILE) {
+	const seen = (name) => process.env[name] ?? null;
+	writeFileSync(process.env.PD_MCP_ENV_FILE, JSON.stringify([seen("PD_TEST_MCP_API_KEY"), seen("PD_TEST_MCP_VISIBLE"), seen("PD_TEST_MCP_GIVEN_TOKEN")]));
+}
 const answer = ${answer.toString().replace(/^function answer/u, "function")};
 const TOOLS = ${JSON.stringify(TOOLS)};
 for await (const line of createInterface({ input: process.stdin })) {
@@ -350,5 +356,23 @@ test("OAuth: /mcp login registers a client, approves through the loopback callba
 	} finally {
 		await s.mcp.close();
 		await http.close();
+	}
+});
+
+test("a stdio server sees no secret of pi-durable's but the ones its config passes, from the environment too", async () => {
+	Object.assign(process.env, { PD_TEST_MCP_API_KEY: "s3cret", PD_TEST_MCP_VISIBLE: "shown", PD_TEST_MCP_TOKEN: "given" });
+	const file = join(mkdtempSync(join(tmpdir(), "pi-durable-mcp-env-")), "env.json");
+	// `${VAR}` is resolved from pi-durable's environment, so a server is handed a key the scrub would drop by naming it.
+	const s = setup((stdio) => ({
+		probe: stdio({ exposure: "direct", env: { PD_MCP_ENV_FILE: file, PD_TEST_MCP_GIVEN_TOKEN: "${PD_TEST_MCP_TOKEN}" } }),
+	}));
+	try {
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		assert.equal(s.mcp.servers[0]!.connection!.state, "connected", s.mcp.servers[0]!.connection!.error);
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), [null, "shown", "given"]);
+	} finally {
+		await s.mcp.close();
+		for (const name of ["PD_TEST_MCP_API_KEY", "PD_TEST_MCP_VISIBLE", "PD_TEST_MCP_TOKEN"]) delete process.env[name];
 	}
 });

@@ -7,7 +7,7 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { type Extension, type Registry, section, type ToolRegistration } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { createMcpToolName, mcpNamespace, mcpServerSummary } from "@earendil-works/pi-mcp";
+import { createMcpToolName, mcpNamespace, mcpServerSummary, StdioTransport } from "@earendil-works/pi-mcp";
 import { compile } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
 import { resolve } from "node:path";
@@ -35,6 +35,7 @@ import type { McpSignInPrompt } from "#pi/extensions/mcp/oauth.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileOf } from "./capabilities.ts";
 import { allowsMcpServer, MCP_SERVERS, MCP_TOOLS } from "./profiles.ts";
+import { envPolicy, scrubbedEnv } from "./shell-env.ts";
 
 /**
  * The servers the conversation of the resource tool call in progress may reach (its profile, every layer): pi's resource
@@ -142,6 +143,20 @@ function describeTransport(entry: McpServerEntry): string {
 }
 
 type McpRuntime = Awaited<ReturnType<typeof loadMcpRuntime>>;
+
+/**
+ * Stdio servers start from the scrubbed environment (Secrets in commands) with their configured `env` on top, which wins
+ * (a key the scrub drops reaches the server that names it): pi's stdio transport lays the configured env over all of
+ * `process.env`, so every server, and any shell tool it offers the model, would see every secret. Computed at each
+ * (re)connect; HTTP transports are left alone.
+ */
+export function scrubbingStdio(create: McpTransportFactory): McpTransportFactory {
+	return (entry, cwd, authProvider) => {
+		const transport = create(entry, cwd, authProvider);
+		if (!(transport instanceof StdioTransport) || transport.options.inheritEnv === false || !envPolicy().enabled) return transport;
+		return new StdioTransport({ ...transport.options, env: { ...scrubbedEnv(), ...transport.options.env }, inheritEnv: false });
+	};
+}
 
 /** `schema` compiled as Durable compiles parameters and structured output; undefined when it cannot be. */
 function validator(schema: object): ReturnType<typeof compile> | undefined {
@@ -460,7 +475,7 @@ export class McpServers {
 			const connection = new runtime.McpServerConnection({
 				entry: server.entry,
 				cwd: this.#options.cwd,
-				createTransport: this.#options.createTransport ?? runtime.createDefaultTransport,
+				createTransport: scrubbingStdio(this.#options.createTransport ?? runtime.createDefaultTransport),
 				credentials: this.#store,
 				...(this.#options.providerToken === undefined ? {} : { providerToken: this.#options.providerToken }),
 				log: this.#serverLog,

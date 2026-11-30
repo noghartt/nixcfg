@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DefaultResourceLoader, getAgentDir, type Skill, SettingsManager, stripFrontmatter } from "#pi/index.js";
 import { expandPromptTemplate, type PromptTemplate } from "#pi/core/prompt-templates.js";
@@ -19,9 +19,12 @@ export class PiResources {
 	readonly agentDir = getAgentDir();
 	readonly settings: SettingsManager;
 	readonly #trustStore = new ProjectTrustStore(this.agentDir);
+	// Where the store keeps it (its own field is private).
+	readonly #trustPath = join(this.agentDir, "trust.json");
 	#loader: DefaultResourceLoader;
-	/** The saved decision at the last look. */
+	/** The saved decision at the last look, and trust.json's stamp then. */
 	#saved: boolean | null = null;
+	#savedStamp: string | undefined;
 	#trusted = false;
 	/** Set when the project needs a trust decision nobody made yet. */
 	#undecided = false;
@@ -34,7 +37,9 @@ export class PiResources {
 	}
 
 	#decide(): void {
+		const stamp = this.#trustStamp();
 		this.#saved = this.#trustStore.get(this.cwd);
+		this.#savedStamp = stamp;
 		// Pi's list does not know hooks.json, which runs commands: a project with one needs a decision too.
 		const needsTrust = hasTrustRequiringProjectResources(this.cwd) || existsSync(join(this.cwd, ".pi", "hooks.json"));
 		this.#undecided = this.#saved === null && needsTrust;
@@ -67,10 +72,31 @@ export class PiResources {
 	/**
 	 * Whether the project's files that run commands (`.pi/hooks.json`, `.pi/mcp.json` with its stdio servers) may be
 	 * read: only on a saved decision. A project with one of them needs a decision by the rule above, so this is that
-	 * rule; asking the saved decision alone also covers a file written after the last reload looked.
+	 * rule; asking the saved decision alone also covers a file written after the last reload looked. Read live, since `pi`
+	 * or another session may revoke trust mid-session: trust.json again (under pi's lock) whenever it changed, and an
+	 * unreadable one trusts nothing.
 	 */
 	get commandsTrusted(): boolean {
+		const stamp = this.#trustStamp();
+		if (stamp !== this.#savedStamp) {
+			try {
+				this.#saved = this.#trustStore.get(this.cwd);
+				this.#savedStamp = stamp;
+			} catch {
+				return false;
+			}
+		}
 		return this.#saved === true;
+	}
+
+	/** Changes whenever trust.json is written or replaced; a stat is cheaper than the store's locked read. */
+	#trustStamp(): string {
+		try {
+			const stat = statSync(this.#trustPath, { bigint: true });
+			return `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+		} catch {
+			return "missing";
+		}
 	}
 
 	/** Decide trust again, then re-read settings, skills, prompts, and context files from disk. */

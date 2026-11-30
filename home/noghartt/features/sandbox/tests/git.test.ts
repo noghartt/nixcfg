@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { createSandbox, pullBranches } from "../src/core.ts";
 import { bundleArgs, githubIntegrationName, parseGithubRemote, pullFetchArgs, pullScript, seedScript } from "../src/git.ts";
@@ -125,6 +125,40 @@ describe("seeding sandboxes from a local checkout", () => {
     assert.equal((await pullBranches(box, work, ["fake-work"])).fetched, true);
     assert.equal(git(work, "rev-parse", "refs/heads/sbx/plain/fake-work~1"), c2);
     await provider.cleanup();
+  });
+
+  test("local git commands run in the caller's environment, hooks included", async () => {
+    const provider = await fakeProvider();
+    const seen = join(base, "hook-env");
+    const hook = join(work, ".git", "hooks", "reference-transaction");
+    const monitor = join(base, "fsmonitor");
+    // The repository's hooks and configured programs run in the git commands sbx starts there, with their environment:
+    // fetching a pull updates refs (reference-transaction), seeding's `git status` asks core.fsmonitor.
+    // The hook lets the update through; the monitor fails, so status scans the tree itself.
+    const script = (tag: string, exit: number) => `#!/bin/sh\necho "${tag} \${SBX_TEST_SECRET:-unset}" >> '${seen}'\nexit ${exit}\n`;
+    await mkdir(dirname(hook), { recursive: true });
+    await writeFile(hook, script("hook", 0), { mode: 0o755 });
+    await writeFile(monitor, script("monitor", 1), { mode: 0o755 });
+    git(work, "config", "core.fsmonitor", monitor);
+    process.env.SBX_TEST_SECRET = "hunter2";
+    try {
+      const { SBX_TEST_SECRET: _, ...env } = process.env;
+      const box = await createSandbox(provider, { kind: { ...kind, provider: "fake", egress: "all" }, name: "env", repo: { source: work } }, { env });
+      assert.match(await readFile(seen, "utf8"), /^monitor unset$/m, "seeding ran core.fsmonitor");
+      await box.exec("git checkout -q -b env-work && git commit -q --allow-empty -m env", { cwd: "repo" });
+      assert.equal((await pullBranches(box, work, ["env-work"], { env })).fetched, true);
+      assert.match(await readFile(seen, "utf8"), /^hook unset$/m);
+      assert.doesNotMatch(await readFile(seen, "utf8"), /hunter2/);
+      // Without one, as before: this process's environment.
+      await box.exec("git commit -q --allow-empty -m again", { cwd: "repo" });
+      await pullBranches(box, work, ["env-work"]);
+      assert.match(await readFile(seen, "utf8"), /^hook hunter2$/m);
+    } finally {
+      delete process.env.SBX_TEST_SECRET;
+      git(work, "config", "--unset", "core.fsmonitor");
+      await rm(hook, { force: true });
+      await provider.cleanup();
+    }
   });
 
   test("a branch only origin has is checked out at origin's commit", async () => {

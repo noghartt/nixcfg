@@ -196,7 +196,9 @@ pi's `PI_*` session variables are not set for it, as in pi.
 - Esc follows pi: while the agent works it aborts the agent; otherwise it kills a running command (its process group,
   or in a sandbox the remote one); with nothing running it clears a `!` prompt. One command at a time: another `!`
   while one runs is refused with a warning and stays in the editor. A command that cannot start (no environment, a
-  missing directory) is an error notice and is recorded nowhere, as in pi.
+  missing directory) is an error notice and is recorded nowhere, as in pi. The follow-up key treats a `!`/`!!` prompt
+  as Enter does (pi, while the agent works, queues it for the model as text, so a private `!!` would reach the
+  provider).
 - Recording: when it ends, the command writes one `pi-durable.shell` entry (the command, the output's tail, exit code,
   cancelled, truncated, full-output path, `!!`). A `!` entry carries pi's bashExecution text (``Ran `cmd` `` with the
   output fenced, the exit code or the cancellation, the full-output path) as a user message, a passive write like a
@@ -211,20 +213,25 @@ pi's `PI_*` session variables are not set for it, as in pi.
 - Crash and close: nothing is written before the command ends, and its entry is written once, with request ID
   `shell:<id>`. A crash mid-command loses that command (a local process may outlive the crash, in its own process
   group) and a reopen never runs it again. Closing the session (`/new`, `/resume`, quit) aborts a running command and
-  records it as cancelled first, as pi does on exit.
-- A `pi-durable follow` pane refuses `!` with a notice: the output streams only in the process that runs the command,
+  records it as cancelled first, as pi does on exit, and waits for a command that has just ended until Durable has
+  admitted its entry (both bounded at 5 s).
+- A `pi-durable follow` pane refuses `!` with a notice (Enter or the follow-up key): the output streams only in the process that runs the command,
   and an inbox command would run it again after a crash between running it and deleting its file. `/switch` shows the
   branch in the main pane, which runs it.
 
-Not carried over: pi's `user_bash` event (pi-durable loads no pi extensions) and `shellPath` (the environment resolves
-bash itself, `/bin/bash` then bash on PATH, for `!` as for the model's bash); and `shellCommandPrefix` does not reach
+The shell, for `!` as for the model's bash, is pi's: its `shellPath` setting, else `/bin/bash`, else the first
+executable `bash` on an absolute `PATH` entry, resolved in process when a directory's environment is made
+(`resolveShell` in `src/shell-env.ts`; Durable would otherwise spawn `which bash`, with the full environment, for every
+command on a host without /bin/bash), else Durable's own fallback (`sh`). `watch` commands run `bash` from `PATH`.
+Not carried over: pi's `user_bash` event (pi-durable loads no pi extensions); and `shellCommandPrefix` does not reach
 the model's bash tool, which is Durable's. Tests (`tests/shell.test.ts`): parsing; through a Harness with the faux
 model, `!` output reaching the next request's context and `!!` output not, neither starting a run; the scrubbed
 environment, the conversation's directory and the prefix; a non-zero exit shown and recorded; an aborted command
 reported as cancelled; a command during a run waiting for the turn boundary and read by the run's next request; long
 output's tail and full-output file; a command that cannot start recorded nowhere, and closing recording a running one;
 through `openDurable`, the controller's `!` in the transcript and as a `/tree` node, and Esc killing a running one;
-the cards (a recorded one, a live one streaming and going once its entry shows).
+the cards (a recorded one, a live one streaming and going once its entry shows); the follow-up key routing `!` and
+`!!` like Enter in both panes; closing waiting for an ended command's held-back write.
 
 ## Goals and the queue
 
@@ -246,8 +253,9 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
 - After every run that answered, the task asks the evaluator: one tool-less request with the conversation's model
   context serialized as `/btw` does (`serializeConversation`; only the newest ~60,000 tokens, or three quarters of
   the evaluator's window when that is smaller, so a check stays cheap on a long session), the conversation's todo
-  list when it has one (in `<todo>` tags, open and done items apart, outside the transcript budget so it is never
-  cut off), and the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
+  list when it has one (in `<todo>` tags, open and done items apart, up to 60 of each, apart from the transcript so
+  cutting the session never cuts it; itself at most a quarter of that budget, dropping done items first, oldest
+  first, then open ones from the end of the plan, each kind with a `… n more not shown` line), and the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
   (`verdict: met`); an unreadable one counts as `not_met` with a note, and 3 unreadable replies in a row pause the
   goal as an evaluator error does. The verdict is memoized in the task, so a crash between asking and committing
   applies the same one. The evaluator is told that open items are what the agent itself still planned (so it can
@@ -330,7 +338,7 @@ idle), and `drop`, `run` and `clear`; unreadable verdicts pausing, the turn and 
 message resuming with fresh limits), the evaluator's transcript budget, a dropped verdict's spend still recorded,
 a goal set during evaluation holding the queue, a queued prompt kept apart from the user's follow-ups, the idle
 drain (sending a missed prompt, nothing while busy or after an abort), a drop that survives the head leaving, and
-the todo list in the evaluator's request (open and done apart) and in a continuation (the open items); plus the
+the todo list in the evaluator's request (open and done apart, capped at a quarter of a small window's budget) and in a continuation (the open items); plus the
 verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
 the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
 normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
@@ -346,7 +354,10 @@ its own. Every subagent (foreground, background, `parallel` children, worktree- 
 spawn`), every swarm member and the coordinator use the list of the root they descend from, found by following
 `pi-durable.identity` parents up to a conversation that has none (a swarm member's parent is the coordinator, which
 is main or a branch). A branch of a subagent has no Identity (forks start without it), so it is a root of its own,
-with an empty list.
+with an empty list: the subagent's edits went to its root's list, and its own (copied as of the fork point) never
+held any. There it is `main`, and item numbers in its copied transcript refer to the original root's list, which
+the original root (`/switch`) still shows. It is not seeded from that list: Durable reads a document as of an entry
+only through the reading conversation's own ancestry, and the original root is not in a subagent branch's.
 
 **State.** The conversation document `pi-durable.todo` of the root: the items and the next id. It is rewindable and
 forks as of the fork point, like `pi-durable.capability-profile`: a branch starts with the list as it was at the
@@ -360,7 +371,12 @@ An item has a stable id (`#n`, a per-list sequence never reused, also after remo
 line, up to 300 characters), status `pending | in_progress | done | blocked | cancelled`, an owner, who created it,
 when and by whom it was last updated, and an optional note (why it is blocked, how it was verified). Owners are
 names: `main` for the list's own conversation (also in a branch, which carries main's items on from its fork point),
-a subagent's or swarm member's name, `user` for `/todo`. A list holds at most 200 items.
+a subagent's or swarm member's name, `user` for `/todo`. Names can repeat (two foreground `general` subagents, the
+`parallel` children of two calls, background subagents of different parents), so an item another conversation
+takes also records that conversation (`ownerId`), and claims compare it: one `general` cannot start another
+`general`'s item without passing `owner` (the refusal names the conversation). An item assigned by name binds to
+the first conversation of that name to start it; the list's own conversation records no id, its `main` being
+unique in its list. A list holds at most 200 items.
 
 **The tool.** `todo`, offered to every conversation (and always kept by profiles, below):
 
@@ -418,7 +434,8 @@ one item of which one wins; a read-only `explore` subagent offered `todo` (and n
 main's list and closing its item, and the rule itself (`todo` passes a `tools: [read]` profile, `/todo` a
 `commands: none` one); a swarm member claiming and closing the item the coordinator assigned it, with `swarm status`
 and the board counting the list; a fork starting with the list as of its fork point (and `snapshotAsOf` agreeing)
-and diverging; a close cut between an `add`'s commit and its result, whose rerun after the reopen adds nothing
+and diverging; claims by conversation among same-named subagents (`applyTodo`) and a member's claim recording its
+conversation; a close cut between an `add`'s commit and its result, whose rerun after the reopen adds nothing
 twice; `/todo` parsing, completions and host commands on a subagent's root list; bounded results; and through
 `openDurable`, `/todo` edits followed by the view and the dashboard's count.
 
@@ -584,7 +601,11 @@ resource is `.pi/hooks.json` is undecided, and untrusted, until `/trust`. Having
 session opened is no approval of either file appearing later (a checkout, or the model's own `write`): `/reload`
 decides again on the project as it is then, and the two files that run commands are not read on that implicit
 trust at all, so also not when one lands between that decision and the read. `/hooks` names a project file that
-was not read.
+was not read. Revoking trust takes effect at once: `commandsTrusted` reads `trust.json` live (again, under pi's lock,
+whenever the file changed; an unreadable one trusts nothing), and each project hook asks it as it is about to run, so
+once `pi` or another session revokes the project, its hooks stop with one warning before any `/reload` (a hook whose
+result was already memoized before the revocation is replayed as it ran). The project's MCP servers stay connected
+until `/reload`.
 
 **Events.**
 
@@ -744,7 +765,8 @@ attaching context, a Stop hook continuing once and letting go on `stop_hook_acti
 `/queue`, the continuation cap, SubagentStop by agent, SessionStart context by source, PreCompact blocking a
 manual compaction and SessionStart `compact` after one that ran, a timeout killing the hook and its child, the
 runner (abort, failing exit, a background child, a missing cwd), untrusted project hooks ignored until trusted,
-a project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
+a project hook not run once trust is revoked mid-session (and `commandsTrusted` following the trust store), a
+project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
 call parked at a later gate, the session closed and reopened), a fast hook not run again when the session closes
 while its slow sibling runs, and Notification, SessionEnd and `/hooks`; and through `openDurable`: a project with
 nothing to trust at the open whose `.pi/hooks.json` and `.pi/mcp.json` appear later, read by `/trust` and not by
@@ -1221,14 +1243,22 @@ TUI every request is refused.
 local commands start from a scrubbed environment instead: the model's `bash` (the local environment of
 `ExecutionEnvs` is a `ScrubbedExecutionEnv`, whose `exec` passes `inheritEnv: false` with the scrubbed `process.env` and
 the call's own `env` on top; a caller that already asks for `inheritEnv: false` built its own and is left alone),
-`watch` command watchers, and the user's `!` commands (Shell commands, under TUI). It is computed at each call, so a
-variable set at runtime counts.
+`watch` command watchers, the user's `!` commands (Shell commands, under TUI), MCP stdio servers (MCP; their
+configured `env` on top), and the programs pi-durable starts itself for a conversation (`helperEnv`): git and `git twig`
+for isolated subagents' worktrees and for sandbox seeding and pull-back (git runs the repository's hooks and filters,
+which the model can write: `post-checkout`, `reference-transaction`, `core.fsmonitor`, ...; sbx's helpers take it as
+their `env` option), headless Chrome for `web_fetch`, `gh` for `lookup`, and the Rex CLI for `/btw`'s `rex`. A helper
+that authenticates through the environment gets its own credentials back by name and nothing else: `gh` its
+`GH_TOKEN`/`GITHUB_TOKEN` when set (it normally signs in from its keyring). It is computed at each call, so a variable
+set at runtime counts.
 
 - Left out: names matching, case-insensitively, `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSWD*` or
   `*CREDENTIAL*` (Codex's default shell environment policy excludes the first three). What tooling needs matches none
-  (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`); on
-  mithril the matches were three API keys, opnix's token-file path and a terminal token, all rightly dropped. The keep
-  list holds `TOKENIZERS_PARALLELISM`, a non-secret `*TOKEN*` catches.
+  (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`,
+  `GIT_SSH_COMMAND`); on mithril the matches were three API keys, opnix's token-file path and Rex's terminal token
+  (`OSC7577_TOKEN`, which the Rex CLI does not need), all rightly dropped. The keep list holds `TOKENIZERS_PARALLELISM`,
+  a non-secret `*TOKEN*` catches, and `GIT_CONFIG_KEY_*`, the config names of `GIT_CONFIG_COUNT` (`*KEY*` would drop
+  them, and git refuses to start with a counted entry missing; their values match no exclude).
 - Knobs: `PI_DURABLE_ENV_KEEP` (comma-separated names or globs with `*` and `?`, kept anyway: it wins over every
   exclude), `PI_DURABLE_ENV_EXCLUDE` (more globs), `PI_DURABLE_ENV_SCRUB=0` (off). Globs match whole names,
   case-insensitively. A malformed entry (anything but letters, digits, `_`, `*`, `?`) or switch value is a startup
@@ -1237,9 +1267,9 @@ variable set at runtime counts.
   user when a command needs one: a model whose command fails for want of a key otherwise goes looking in dotfiles and
   keychains, the leak the scrub is there to stop.
 - Not scrubbed: pi-durable's own process (the research tools read `EXA_API_KEY` in process, providers their keys, sbx
-  its `EXE_TOKEN`); MCP stdio servers (their environment is their config's, as in pi); user hooks (the user's own
-  configuration); git and `git twig` run by pi-durable itself (worktrees, sandbox seeding) and the fixed programs a
-  tool runs (`gh` for `lookup`, the Rex CLI for `/btw`'s `rex`, an argv without a shell).
+  its `EXE_TOKEN`); user hooks (the user's own configuration, Hooks); the panes pi-durable opens in Rex itself
+  (`/tree` branches, `/btw`'s `spawn_session`), which start pi-durable and need its keys; and `which bash`, which
+  Durable would spawn to find the shell on a host without /bin/bash, is not run at all (Shell commands).
 - sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool and
   `!` pass none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
   credentials here, for its API calls.
@@ -1247,7 +1277,10 @@ variable set at runtime counts.
 The scrub keeps values out of commands' environments, not out of reach: a command can still print a dotfile that holds
 a key. Tests (`tests/shell-env.test.ts`): the policy and knobs (malformed values reported), the local environment per
 call (a caller's own `env`, `inheritEnv: false` left alone, a knob set at runtime), and through a Harness the model's
-bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out.
+bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out; git hooks
+seeing none while a subagent's worktree is made and removed (with `GIT_CONFIG_COUNT` in the environment), and the shell
+resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
+`tests/mcp.test.ts` a stdio server's environment (no secret, a kept one, a configured `${VAR}`).
 
 **Long results** (`src/spill.ts`): the Harness cuts every tool result to 2000 lines / 50 KB and
 keeps no copy; only bash writes its complete output to a file. An `afterTool` hook, installed
@@ -1480,6 +1513,13 @@ and the `/mcp` manager view. So it reads the same files as `pi`, and either can 
   that failed with an unchanged config is not retried: `/mcp reconnect` does that).
 - Header auth: `headers` on an HTTP server, with `${ENV}` or a whole-value `!command` (`"Authorization": "Bearer
   ${TOKEN}"`). `auth.provider` sends a pi provider's token instead (`ModelRuntime.getAuth`).
+- Stdio servers' environment: unlike pi, which lays a server's `env` over all of its own environment, pi-durable
+  starts them from the scrubbed environment (Secrets in commands, under Tools) with the configured `env` on top
+  (`scrubbingStdio`, at every connect and lazy reconnect), so a server, and any shell tool it offers the model, does
+  not see unrelated keys. A server that needs one names it: `env` values take `${ENV}` (resolved from pi-durable's
+  full environment) or a whole-value `!command`, as headers do, and a configured name is passed even when the scrub
+  would drop it (`"env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}`). A server that read a key from the inherited
+  environment without naming it fails until it does (`PI_DURABLE_ENV_SCRUB=0` restores pi's behaviour).
 - OAuth: an HTTP server without an `Authorization` header (any case) or `auth` that answers 401 shows "needs
   sign-in";
   `/mcp login <server>` (or Sign in in `/mcp`) runs pi's sign-in (protected resource and authorization server

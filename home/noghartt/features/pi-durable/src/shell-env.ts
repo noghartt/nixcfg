@@ -2,14 +2,19 @@
 // variables that look like secrets. pi-durable starts from an interactive shell that exports API keys
 // (`features/cli/secrets-env.nix`); a model's `env` or `printenv` must not read them back into a transcript.
 
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import type { ExecutionError, Result, ShellExecOptions, ShellExecResult } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 
 /** Names that hold secrets by convention; Codex's default shell environment policy excludes the first three. */
 export const DEFAULT_EXCLUDE: readonly string[] = ["*KEY*", "*SECRET*", "*TOKEN*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*"];
-/** Names the defaults catch that hold no secret: Hugging Face tokenizers' thread switch. */
-export const DEFAULT_KEEP: readonly string[] = ["TOKENIZERS_PARALLELISM"];
+/**
+ * Names the defaults catch that hold no secret: Hugging Face tokenizers' thread switch, and the config names of git's
+ * `GIT_CONFIG_COUNT` (git refuses to start when one is missing; the values, `GIT_CONFIG_VALUE_<n>`, match no exclude).
+ */
+export const DEFAULT_KEEP: readonly string[] = ["TOKENIZERS_PARALLELISM", "GIT_CONFIG_KEY_*"];
 
 const GLOB = /^[A-Za-z0-9_*?]+$/u;
 const OFF = new Set(["0", "false", "off", "no"]);
@@ -70,6 +75,45 @@ export function scrubbedEnv(env: NodeJS.ProcessEnv = process.env, policy: EnvPol
 		if (value !== undefined && !isScrubbed(name, policy)) kept[name] = value;
 	}
 	return kept;
+}
+
+/**
+ * The whole environment of a program pi-durable starts itself for a conversation (git for worktrees and sandboxes,
+ * Chrome, `gh`, Rex): the scrubbed one, plus the `credentials` that program authenticates with, by name, from this
+ * process. Git in particular runs the repository's hooks, which the model can write.
+ */
+export function helperEnv(credentials: readonly string[] = []): NodeJS.ProcessEnv {
+	if (!envPolicy().enabled) return process.env;
+	const env: NodeJS.ProcessEnv = scrubbedEnv();
+	for (const name of credentials) {
+		if (process.env[name] !== undefined) env[name] = process.env[name];
+	}
+	return env;
+}
+
+function isExecutableFile(path: string): boolean {
+	try {
+		accessSync(path, constants.X_OK);
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The shell of the model's bash and `!` commands, as pi picks it: its `shellPath` setting, else /bin/bash, else the first
+ * bash on PATH; undefined for Durable's own fallback (sh, or Windows' search). Found here because Durable, without a
+ * `shellPath`, spawns `which bash` for every command on a host without /bin/bash (NixOS), with the full environment.
+ * Relative PATH entries are skipped: they name whatever the command's directory holds.
+ */
+export function resolveShell(setting: string | undefined, path: string | undefined = process.env.PATH, first = "/bin/bash"): string | undefined {
+	if (setting) return setting;
+	if (process.platform === "win32") return undefined;
+	if (isExecutableFile(first)) return first;
+	for (const dir of (path ?? "").split(delimiter)) {
+		if (isAbsolute(dir) && isExecutableFile(join(dir, "bash"))) return join(dir, "bash");
+	}
+	return undefined;
 }
 
 /**

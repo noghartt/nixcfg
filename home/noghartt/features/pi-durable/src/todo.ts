@@ -28,6 +28,13 @@ export type TodoItem = {
 	status: TodoStatus;
 	/** Who works on it: `main` (the list's own conversation), a subagent's or swarm member's name. */
 	owner?: string;
+	/**
+	 * The conversation that took it, when not the list's own: names repeat (two foreground `general` subagents, the
+	 * `parallel` children of two calls, background ones of different parents), so ownership is checked by this; the name
+	 * is for display. Absent for the list's own conversation, whose `main` is unique in its list, and for an item assigned
+	 * by name, which the first conversation of that name to start it binds.
+	 */
+	ownerId?: number;
 	/** Why it is blocked, how it was verified. */
 	note?: string;
 	createdBy: string;
@@ -113,8 +120,21 @@ export type TodoAction =
 	/** Closed items (done, cancelled), or with `all` every item. */
 	| { readonly kind: "clear"; readonly all: boolean };
 
-/** Who acts and when; `by` is the tool call, for a rerun after a crash. */
-export type TodoActor = { readonly name: string; readonly now: number; readonly by?: number };
+/**
+ * Who acts and when: its name in the list, `by` the tool call (for a rerun after a crash), `id` its conversation when that
+ * is not the list's own.
+ */
+export type TodoActor = { readonly name: string; readonly now: number; readonly by?: number; readonly id?: number };
+
+/** Whether `actor` owns `item`: by the conversation that took it when that is known, else by name. */
+function ownedBy(item: Readonly<TodoItem>, actor: TodoActor): boolean {
+	return item.owner !== undefined && (item.ownerId !== undefined ? item.ownerId === actor.id : item.owner === actor.name);
+}
+
+/** An item's owner fields for `owner`, given by `actor`: bound to the actor's conversation when it names itself. */
+function ownerFields(owner: string, actor: TodoActor): Pick<TodoItem, "owner" | "ownerId"> {
+	return { owner, ...(owner === actor.name && actor.id !== undefined ? { ownerId: actor.id } : {}) };
+}
 
 /** A refused action: nothing was changed. */
 export class TodoError extends Error {}
@@ -159,7 +179,7 @@ export function applyTodo(doc: TodoState, action: TodoAction, actor: TodoActor):
 					id,
 					text: item.text,
 					status: "pending",
-					...(owner ? { owner } : {}),
+					...(owner ? ownerFields(owner, actor) : {}),
 					...(note ? { note } : {}),
 					createdBy: actor.name,
 					created: actor.now,
@@ -181,18 +201,22 @@ export function applyTodo(doc: TodoState, action: TodoAction, actor: TodoActor):
 			// Starting an item claims it: an unowned one becomes the caller's; one someone else owns needs an explicit owner,
 			// so two agents starting the same item at once cannot both take it (the second sees the first's claim).
 			if (action.status === "in_progress" && owner === undefined) {
-				const held = items.find((item) => item.owner !== undefined && item.owner !== actor.name);
+				const held = items.find((item) => item.owner !== undefined && !ownedBy(item, actor));
 				if (held !== undefined) {
+					// Another conversation of the caller's own name: say which, or the refusal reads as nonsense.
+					const who = held.owner === actor.name && held.ownerId !== undefined ? `${held.owner} (conversation #${held.ownerId})` : held.owner;
 					throw new TodoError(
-						`#${held.id} is ${held.status === "in_progress" ? "in progress by" : "assigned to"} ${held.owner}; leave it, or pass owner to take it over.`,
+						`#${held.id} is ${held.status === "in_progress" ? "in progress by" : "assigned to"} ${who}; leave it, or pass owner to take it over.`,
 					);
 				}
 			}
 			for (const item of items) {
-				if (action.status === "in_progress" && owner === undefined && item.owner === undefined) item.owner = actor.name;
+				// A claim binds the item to the caller's conversation, also one it held by name only (assigned to it).
+				if (action.status === "in_progress" && owner === undefined) Object.assign(item, ownerFields(item.owner ?? actor.name, actor));
 				if (owner !== undefined) {
-					if (owner) item.owner = owner;
-					else delete item.owner;
+					delete item.owner;
+					delete item.ownerId;
+					if (owner) Object.assign(item, ownerFields(owner, actor));
 				}
 				if (action.status !== undefined) item.status = action.status;
 				if (action.text !== undefined) {
@@ -211,7 +235,7 @@ export function applyTodo(doc: TodoState, action: TodoAction, actor: TodoActor):
 			if (action.status === "in_progress") {
 				const ids = new Set(action.ids);
 				const others = doc.items.filter(
-					(item) => !ids.has(item.id) && item.status === "in_progress" && item.owner === (owner || actor.name),
+					(item) => !ids.has(item.id) && item.status === "in_progress" && (owner ? item.owner === owner : ownedBy(item, actor)),
 				);
 				if (others.length > 0) notes.push(`${owner || actor.name} also has ${range(others.map((item) => item.id))} in progress.`);
 			}
@@ -335,19 +359,37 @@ export function formatList(state: Readonly<TodoState> | undefined, limit = RESUL
 	].join("\n");
 }
 
-/** What the goal evaluator is shown: open and done items apart; undefined for an empty list. */
-export function evaluatorTodo(state: Readonly<TodoState> | undefined): string | undefined {
+/** Items of each kind the goal evaluator is shown at most. */
+const EVALUATOR_ITEMS = 60;
+
+/**
+ * What the goal evaluator is shown: open and done items apart; undefined for an empty list. Within `maxChars` (a share
+ * of the evaluator's window: a full list is ~80 KB): done items go first, the oldest of them first, then open ones from
+ * the end of the plan, so what is open next stays; each kind says how many it left out.
+ */
+export function evaluatorTodo(state: Readonly<TodoState> | undefined, maxChars = Number.POSITIVE_INFINITY): string | undefined {
 	const items = state?.items ?? [];
 	if (items.length === 0) return undefined;
-	const open = items.filter(isOpen);
-	const closed = items.filter((item) => !isOpen(item));
-	return [
-		`${countsLine(items)}.`,
-		open.length > 0 ? `Open:\n${open.slice(0, 60).map(itemLine).join("\n")}` : "Open: none",
-		closed.length > 0 ? `Done or cancelled:\n${closed.slice(-60).map(itemLine).join("\n")}` : undefined,
-	]
-		.filter(Boolean)
-		.join("\n");
+	const allOpen = items.filter(isOpen);
+	const allClosed = items.filter((item) => !isOpen(item));
+	const open = allOpen.slice(0, EVALUATOR_ITEMS).map(itemLine);
+	const closed = allClosed.slice(-EVALUATOR_ITEMS).map(itemLine);
+	const more = (count: number) => (count > 0 ? [`… ${count} more not shown`] : []);
+	const render = () =>
+		[
+			`${countsLine(items)}.`,
+			...(allOpen.length > 0 ? ["Open:", ...open, ...more(allOpen.length - open.length)] : ["Open: none"]),
+			...(allClosed.length > 0 ? ["Done or cancelled:", ...closed, ...more(allClosed.length - closed.length)] : []),
+		].join("\n");
+	let text = render();
+	while (text.length > maxChars && open.length + closed.length > 0) {
+		// Roughly what is over, in whole lines, so a long list is cut in a few passes.
+		let over = text.length - maxChars;
+		while (over > 0 && closed.length > 0) over -= closed.shift()!.length + 1;
+		while (over > 0 && open.length > 0) over -= open.pop()!.length + 1;
+		text = render();
+	}
+	return text;
 }
 
 /** The open items, one per line, for a goal continuation; undefined when none are open. */
@@ -459,7 +501,7 @@ export function createTodo(): Extension {
 								...(args.note === undefined ? {} : { note: args.note }),
 							}
 						: { kind: "remove", ids };
-			const outcome = await commitTodo(api, root, action, { name, now: api.now(), by: api.taskId }, context);
+			const outcome = await commitTodo(api, root, action, { name, now: api.now(), by: api.taskId, ...(api.conversationId === root ? {} : { id: api.conversationId }) }, context);
 			const list = outcome.ok ? outcome.list : formatList(await api.snapshot(TodoDoc, root, context));
 			return text(`${outcome.ok ? "" : "Nothing changed: "}${outcome.message}\n\n${list}`, !outcome.ok);
 		},
