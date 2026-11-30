@@ -9,13 +9,16 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, type FauxResponseStep, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
-import { createRegistry, defineExtension, defineTool, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { type Conversation, createRegistry, defineExtension, defineTool, Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { setKeybindings } from "@earendil-works/pi-tui";
 import { initTheme } from "#pi/index.js";
+import { KeybindingsManager } from "#pi/core/keybindings.js";
 import { ExecutionEnvs } from "./harness-setup.ts";
 import { openDurable } from "./runtime.ts";
 import { parseShellInput, SHELL_KIND, ShellCards, shellCard, ShellCommands, type ShellData, shellContextText } from "./shell.ts";
+import { DurableTui } from "./tui.ts";
 
 const context = BACKGROUND_CONTEXT;
 type Step = FauxResponseStep;
@@ -286,4 +289,67 @@ test("cards: a recorded command renders as pi's bash card; a live card streams a
 	assert.deepEqual([...cards.ids()], []);
 	assert.equal(cards.container.render(80).length, 0);
 	cards.dispose();
+});
+
+test("the follow-up key sends a ! or !! command where Enter does, never to the model as text", () => {
+	initTheme();
+	const keybindings = KeybindingsManager.create();
+	setKeybindings(keybindings);
+	// alt+enter, the default.
+	const key = "\x1b\r";
+	assert.ok(keybindings.matches(key, "app.message.followUp"));
+	const calls: string[] = [];
+	const quiet = (): void => {};
+	const handlers = {
+		submit: (text: string) => void calls.push(`submit ${text}`),
+		followUp: (text: string) => void calls.push(`followUp ${text}`),
+		abort: quiet,
+		exit: quiet,
+		selectModel: quiet,
+		cycleThinking: quiet,
+		editorCommand: () => "",
+		warn: quiet,
+	};
+	// The main pane and a follow pane: each routes it to its own submit, which runs it or refuses it there.
+	for (const follower of [false, true]) {
+		calls.length = 0;
+		const tui = new DurableTui(tmpdir(), handlers, { follower });
+		for (const text of ["!!cat ~/.netrc", "! ls", "hello", "!"]) {
+			tui.editor.setText(text);
+			tui.editor.handleInput(key);
+		}
+		assert.deepEqual(calls, ["submit !!cat ~/.netrc", "submit ! ls", "followUp hello", "followUp !"], `follower: ${follower}`);
+	}
+});
+
+test("closing waits for a command that has ended but whose entry is not submitted yet", async () => {
+	const h = await session();
+	try {
+		let admit: () => void = () => {};
+		const gate = new Promise<void>((resolve) => (admit = resolve));
+		let submitting = false;
+		// The durable write of a command that just ended, held back: closing must not let the session go under it.
+		const slow = {
+			id: h.root.id,
+			submit: async (...args: Parameters<Conversation["submit"]>) => {
+				submitting = true;
+				await gate;
+				return h.root.submit(...args);
+			},
+		} as unknown as Conversation;
+		assert.ok(h.shells.start(slow, "echo finished", false));
+		await until(() => submitting, "the command to end and submit its entry");
+		assert.equal(h.shells.running, undefined, "no longer running");
+		let closed = false;
+		const closing = h.shells.close().then(() => (closed = true));
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(closed, false, "close waits for the write");
+		admit();
+		await closing;
+		const [entry] = await h.shellEntries();
+		assert.equal((entry!.data as ShellData).cancelled, false);
+		assert.match((entry!.data as ShellData).output, /finished/u);
+	} finally {
+		await h.close();
+	}
 });

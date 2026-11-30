@@ -196,7 +196,9 @@ pi's `PI_*` session variables are not set for it, as in pi.
 - Esc follows pi: while the agent works it aborts the agent; otherwise it kills a running command (its process group,
   or in a sandbox the remote one); with nothing running it clears a `!` prompt. One command at a time: another `!`
   while one runs is refused with a warning and stays in the editor. A command that cannot start (no environment, a
-  missing directory) is an error notice and is recorded nowhere, as in pi.
+  missing directory) is an error notice and is recorded nowhere, as in pi. The follow-up key treats a `!`/`!!` prompt
+  as Enter does (pi, while the agent works, queues it for the model as text, so a private `!!` would reach the
+  provider).
 - Recording: when it ends, the command writes one `pi-durable.shell` entry (the command, the output's tail, exit code,
   cancelled, truncated, full-output path, `!!`). A `!` entry carries pi's bashExecution text (``Ran `cmd` `` with the
   output fenced, the exit code or the cancellation, the full-output path) as a user message, a passive write like a
@@ -211,8 +213,9 @@ pi's `PI_*` session variables are not set for it, as in pi.
 - Crash and close: nothing is written before the command ends, and its entry is written once, with request ID
   `shell:<id>`. A crash mid-command loses that command (a local process may outlive the crash, in its own process
   group) and a reopen never runs it again. Closing the session (`/new`, `/resume`, quit) aborts a running command and
-  records it as cancelled first, as pi does on exit.
-- A `pi-durable follow` pane refuses `!` with a notice: the output streams only in the process that runs the command,
+  records it as cancelled first, as pi does on exit, and waits for a command that has just ended until Durable has
+  admitted its entry (both bounded at 5 s).
+- A `pi-durable follow` pane refuses `!` with a notice (Enter or the follow-up key): the output streams only in the process that runs the command,
   and an inbox command would run it again after a crash between running it and deleting its file. `/switch` shows the
   branch in the main pane, which runs it.
 
@@ -227,7 +230,8 @@ environment, the conversation's directory and the prefix; a non-zero exit shown 
 reported as cancelled; a command during a run waiting for the turn boundary and read by the run's next request; long
 output's tail and full-output file; a command that cannot start recorded nowhere, and closing recording a running one;
 through `openDurable`, the controller's `!` in the transcript and as a `/tree` node, and Esc killing a running one;
-the cards (a recorded one, a live one streaming and going once its entry shows).
+the cards (a recorded one, a live one streaming and going once its entry shows); the follow-up key routing `!` and
+`!!` like Enter in both panes; closing waiting for an ended command's held-back write.
 
 ## Goals and the queue
 

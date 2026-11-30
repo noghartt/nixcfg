@@ -136,6 +136,8 @@ type Run = {
 	readonly tail: OutputTail;
 	result?: ShellData;
 	running: boolean;
+	/** Until its entry is submitted: a command that ended still has its write in flight, which closing must wait for. */
+	recording: boolean;
 	done?: Promise<ShellData | undefined>;
 };
 
@@ -215,6 +217,7 @@ export class ShellCommands {
 			controller: new AbortController(),
 			tail: new OutputTail(),
 			running: true,
+			recording: true,
 		};
 		this.#runs.push(run);
 		this.#changed();
@@ -222,7 +225,10 @@ export class ShellCommands {
 			this.#host.notify("error", `Shell command failed: ${error instanceof Error ? error.message : String(error)}`);
 			this.#remove(run);
 			return undefined;
-		});
+		})
+			.finally(() => {
+				run.recording = false;
+			});
 		return run.done;
 	}
 
@@ -234,13 +240,17 @@ export class ShellCommands {
 		return true;
 	}
 
-	/** Abort what runs and let it record itself as cancelled, bounded; nothing starts afterwards. */
+	/**
+	 * Abort what runs and let it record itself as cancelled, and let a command that just ended finish submitting its entry
+	 * (it is no longer running, but the session must stay open until the write is accepted), bounded; nothing starts
+	 * afterwards.
+	 */
 	async close(): Promise<void> {
 		this.#closed = true;
-		const running = this.#runs.filter((run) => run.running);
-		for (const run of running) run.controller.abort();
+		const recording = this.#runs.filter((run) => run.recording);
+		for (const run of recording) if (run.running) run.controller.abort();
 		await Promise.race([
-			Promise.all(running.map((run) => run.done)),
+			Promise.all(recording.map((run) => run.done)),
 			new Promise((resolve) => setTimeout(resolve, CLOSE_WAIT_MS).unref()),
 		]);
 		if (this.#timer !== undefined) clearTimeout(this.#timer);

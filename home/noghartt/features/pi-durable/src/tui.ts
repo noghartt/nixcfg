@@ -317,7 +317,10 @@ export class DurableTui {
 			const text = this.#editor.getText().trim();
 			if (!text) return;
 			this.#editor.setText("");
-			handlers.followUp(text);
+			// A `!`/`!!` command is never prompt text: it goes where Enter sends it (run, or refused in a follow pane), so a
+			// private `!!` cannot reach the model as a follow-up.
+			if (parseShellInput(text) !== undefined) handlers.submit(text);
+			else handlers.followUp(text);
 		});
 
 		this.#editorContainer.addChild(this.#editor);
