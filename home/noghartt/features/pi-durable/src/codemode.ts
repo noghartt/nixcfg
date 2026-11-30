@@ -1,0 +1,136 @@
+// Code mode for every session: Durable's `codemode` tool (scripts that call the other tools, in a QuickJS sandbox
+// whose script survives a restart) with `models.*` (classifiers and image models on the session's credentials),
+// installed from the session's setup whether or not an MCP server needs it. pi's own settings turn it off
+// (`defaultTools`), and so does PI_DURABLE_CODEMODE=0. See docs/pi-durable.md (Code mode).
+
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import type { Extension, Registry } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+
+/** The extension's name in the registry; MCP's fallback installs under the same one. */
+export const CODEMODE_EXTENSION = "codemode";
+
+/** `0`, `false`, `off` or `no` turn code mode off for the session, whatever the settings say. */
+export const CODEMODE_ENV = "PI_DURABLE_CODEMODE";
+
+/** What the session's code mode is, read from pi's settings and the environment. */
+export type CodemodeSetting = {
+	readonly enabled: boolean;
+	/** `codemode.inlineBudget`: estimated tokens the `codemode` section may spend on tool declarations. */
+	readonly inlineBudget?: number;
+	/** Why it is off, for /status and notices. */
+	readonly disabledBy?: string;
+};
+
+/** The part of pi's merged settings this reads (`SettingsManager.getSettings()`, global and trusted project merged). */
+export type CodemodeSettingsSource = {
+	getSettings(): { readonly defaultTools?: unknown; readonly codemode?: { readonly inlineBudget?: unknown } };
+};
+
+const isModifier = (entry: string): boolean => entry.startsWith("+") || entry.startsWith("-");
+
+/**
+ * Whether pi's merged `defaultTools` keeps code mode, which pi-durable selects by default: unset keeps it; a list with
+ * plain names replaces the selection, so it keeps code mode only by naming it (an empty list keeps nothing, as in pi);
+ * then `+codemode` and `-codemode` entries apply in order, as pi's `applyToolModifiers` does.
+ */
+export function defaultToolsSelectCodemode(entries: unknown): boolean {
+	if (entries === undefined) return true;
+	// pi does not validate settings files; it treats a malformed value as no list.
+	const list = Array.isArray(entries) ? entries.filter((entry): entry is string => typeof entry === "string") : [];
+	const plain = list.filter((entry) => !isModifier(entry));
+	let selected = plain.length > 0 || list.length === 0 ? plain.includes(CODEMODE_TOOL_NAME) : true;
+	for (const entry of list) {
+		if (entry === `+${CODEMODE_TOOL_NAME}`) selected = true;
+		else if (entry === `-${CODEMODE_TOOL_NAME}`) selected = false;
+	}
+	return selected;
+}
+
+/** The session's code mode setting: the environment first, then `defaultTools`; `codemode.inlineBudget` either way. */
+export function readCodemodeSetting(
+	settings: CodemodeSettingsSource,
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): CodemodeSetting {
+	const merged = settings.getSettings();
+	const budget = merged.codemode?.inlineBudget;
+	const inlineBudget = typeof budget === "number" && Number.isFinite(budget) && budget >= 0 ? budget : undefined;
+	const withBudget = inlineBudget === undefined ? {} : { inlineBudget };
+	const flag = env[CODEMODE_ENV]?.trim().toLowerCase();
+	if (flag !== undefined && ["0", "false", "off", "no"].includes(flag)) {
+		return { enabled: false, disabledBy: `${CODEMODE_ENV}=${env[CODEMODE_ENV]}`, ...withBudget };
+	}
+	if (!defaultToolsSelectCodemode(merged.defaultTools)) {
+		return { enabled: false, disabledBy: "the defaultTools setting", ...withBudget };
+	}
+	return { enabled: true, ...withBudget };
+}
+
+/**
+ * The session's code mode: one QuickJS sandbox (worker threads, started per script) shared by the session's own
+ * extension and MCP's fallback, and the extension installed or removed as the setting says. Subagents share the
+ * session's registry, so they get it too, unless their profile leaves `codemode` out (`src/profiles.ts`).
+ */
+export class SessionCodemode {
+	readonly #registry: Registry;
+	readonly #read: () => CodemodeSetting;
+	#sandbox: CodemodeSandbox | undefined;
+	#setting: CodemodeSetting = { enabled: false };
+	/** What the installed extension was built from; undefined while the session has none of its own. */
+	#installed: string | undefined;
+
+	constructor(registry: Registry, read: () => CodemodeSetting) {
+		this.#registry = registry;
+		this.#read = read;
+	}
+
+	/** The setting as last applied. */
+	get setting(): CodemodeSetting {
+		return this.#setting;
+	}
+
+	/** Whether the session installed code mode itself; MCP then leaves it alone. */
+	get active(): boolean {
+		return this.#installed !== undefined;
+	}
+
+	/** The shared sandbox, made on first use. */
+	get sandbox(): CodemodeSandbox {
+		this.#sandbox ??= new CodemodeSandbox();
+		return this.#sandbox;
+	}
+
+	/** Code mode as MCP installs it while the session has none of its own: without `models`, as before. */
+	forMcp(): Extension {
+		return this.#extension(false);
+	}
+
+	#extension(models: boolean): Extension {
+		const budget = this.#setting.inlineBudget;
+		return createCodemodeExtension({ sandbox: this.sandbox, models, ...(budget === undefined ? {} : { inlineBudget: budget }) });
+	}
+
+	/**
+	 * Read the setting again and install or remove the extension (at open, `/reload`, `/trust`). Call it before MCP
+	 * publishes, so MCP sees whether the session owns code mode. Returns the setting.
+	 */
+	apply(): CodemodeSetting {
+		this.#setting = this.#read();
+		if (this.#setting.enabled) {
+			const built = JSON.stringify(this.#setting.inlineBudget ?? null);
+			if (this.#installed !== built) {
+				this.#registry.install(this.#extension(true));
+				this.#installed = built;
+			}
+		} else if (this.#installed !== undefined) {
+			this.#registry.uninstall({ name: CODEMODE_EXTENSION });
+			this.#installed = undefined;
+		}
+		return this.#setting;
+	}
+
+	/** Stop the sandbox's workers; scripts still running are aborted, and a resumed session replays them. */
+	async close(): Promise<void> {
+		await this.#sandbox?.close();
+	}
+}

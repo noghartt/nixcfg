@@ -73,6 +73,7 @@ let
     "trace-server"
     "trace-cli"
     "mcp"
+    "codemode"
     "shell-env"
     "shell"
   ];

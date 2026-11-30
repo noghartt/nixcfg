@@ -73,6 +73,7 @@ import {
 } from "./goals.ts";
 import { type Host, requireHarness } from "./host.ts";
 import { Hooks, stripPromptContext } from "./hooks.ts";
+import { readCodemodeSetting, SessionCodemode } from "./codemode.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
 import { createResearch } from "./research.ts";
@@ -522,6 +523,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 	const envs = new ExecutionEnvs(location.cwd, sandboxes);
 	let harness: Harness | undefined;
 	let mcp: McpServers | undefined;
+	let sessionCodemode: SessionCodemode | undefined;
 	try {
 		const modelRuntime = await ModelRuntime.create();
 		const resources = await PiResources.load(location.cwd);
@@ -577,6 +579,11 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		registry.install(createMessaging(host));
 		registry.install(createResearch(location.cwd));
 		registry.install(createSandboxTools(host, approvals));
+		// Code mode for every conversation, with `models.*`, unless pi's `defaultTools` or PI_DURABLE_CODEMODE turns it off
+		// (`src/codemode.ts`); before MCP, which installs it only while it is off and a server needs it.
+		const codemode = new SessionCodemode(registry, () => readCodemodeSetting(settingsManager));
+		sessionCodemode = codemode;
+		codemode.apply();
 		// MCP servers connect in the background from here.
 		const servers = new McpServers({
 			registry,
@@ -592,6 +599,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				}
 			},
 			openUrl: (url) => void openBrowser(url),
+			codemode,
 		});
 		mcp = servers;
 		servers.start();
@@ -1596,6 +1604,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					update({ models: models() });
 					warnResources();
 					warnDefinitions();
+					codemode.apply();
 					await servers.reload();
 					hooks.reload();
 					// Trust was decided again: what appeared since the open in a project that had nothing to trust waits for /trust.
@@ -1612,7 +1621,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					profiles.reload();
 					void requestReconcile();
 					warnDefinitions();
-					// The project's .pi/mcp.json and .pi/hooks.json are read only once the project is trusted.
+					// The project's .pi/mcp.json and .pi/hooks.json, and its settings, are read only once the project is trusted.
+					codemode.apply();
 					await servers.reload();
 					hooks.reload();
 					notice("info", `Trusted ${location.cwd}: ${resources.skills.length} skills loaded.`);
@@ -2017,6 +2027,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					} finally {
 						// After the Harness, so no call is left on a closed server; always, so no stdio server outlives us.
 						await servers.close().catch(() => {});
+						await codemode.close().catch(() => {});
 						await location.release();
 					}
 					// Like pi, a session nobody wrote to is not kept, so /new and plain starts leave nothing behind.
@@ -2030,6 +2041,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 	} catch (error) {
 		await harness?.close(context).catch(() => {});
 		await mcp?.close().catch(() => {});
+		await sessionCodemode?.close().catch(() => {});
 		await location.release().catch(() => {});
 		// A session made for this start that failed to open (a bad `--profile`, say) is not left behind.
 		if (location.created && (await readMeta(location.directory).catch(() => undefined))?.messageCount === undefined) {

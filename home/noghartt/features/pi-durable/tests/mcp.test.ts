@@ -2,7 +2,9 @@
 // Checks how exposures map onto Durable tools (direct, codemode, deferred, hidden), a Harness turn with a scripted faux
 // model that calls a direct tool and a codemode script that calls codemode-exposed tools (one breaking its own output schema), header auth (an Authorization
 // header from an environment variable) against a server that answers 401 without it (needs sign-in), enable/disable
-// saved to mcp.json, and /reload dropping a removed server. No network beyond 127.0.0.1.
+// saved to mcp.json, and /reload dropping a removed server. Code mode is the session's own (src/codemode.ts) unless turned
+// off: then MCP installs it while a server needs it; on, MCP never installs or removes it, and codemode-exposed tools
+// are called through the session's. No network beyond 127.0.0.1.
 
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -17,6 +19,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { FileAuthStorageBackend } from "#pi/core/auth-storage.js";
 import { McpOAuthCredentialStore } from "#pi/extensions/mcp/runtime.js";
 import type { McpUi } from "#pi/extensions/mcp/ui.js";
+import { SessionCodemode } from "./codemode.ts";
 import { McpServers, serverExtensionName } from "./mcp.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -167,8 +170,11 @@ const headless: McpUi = {
 
 type Stdio = (extra?: Record<string, unknown>) => Record<string, unknown>;
 
-/** A throwaway agent dir with the fake stdio server and an mcp.json built from it. */
-function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url: string) => void) {
+/**
+ * A throwaway agent dir with the fake stdio server and an mcp.json built from it. Code mode is off for the session unless
+ * `sessionCodemode`, so MCP's own install of it is what the older tests see.
+ */
+function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url: string) => void, sessionCodemode = () => false) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-durable-mcp-"));
 	const script = join(directory, "server.mjs");
 	writeFileSync(script, STDIO_SERVER);
@@ -178,6 +184,8 @@ function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url:
 	write(build(stdio));
 	const notices: string[] = [];
 	const registry = createRegistry();
+	const codemode = new SessionCodemode(registry, () => ({ enabled: sessionCodemode() }));
+	codemode.apply();
 	const mcp = new McpServers({
 		registry,
 		cwd: directory,
@@ -187,9 +195,10 @@ function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url:
 		credentials: new McpOAuthCredentialStore(new FileAuthStorageBackend(join(directory, "mcp-auth.json")), directory),
 		logPath: join(directory, "mcp.log"),
 		...(openUrl === undefined ? {} : { openUrl }),
+		codemode,
 	});
 	const tool = (name: string) => registry.snapshot().tools().find((entry) => entry.tool.name === name)?.tool;
-	return { directory, config, write, notices, registry, mcp, tool };
+	return { directory, config, write, notices, registry, mcp, tool, codemode };
 }
 
 test("exposures map onto Durable tools, and a Harness calls a direct tool and one through a codemode script", async () => {
@@ -200,8 +209,64 @@ test("exposures map onto Durable tools, and a Harness calls a direct tool and on
 	}));
 	try {
 		await directAndCodemode(s);
+		assert.equal(s.tool("pi.codemode.models.classify"), undefined, "MCP's code mode has no models");
 	} finally {
 		await s.mcp.close();
+		await s.codemode.close();
+	}
+});
+
+test("session code mode: MCP's codemode tools go through it, and it stays when no server needs it", async () => {
+	const s = setup(
+		(stdio) => ({
+			plain: stdio({ exposure: "direct", toolExposure: { secret: "hidden" } }),
+			code: stdio(),
+			later: stdio({ exposure: "deferred" }),
+		}),
+		undefined,
+		() => true,
+	);
+	try {
+		const before = s.registry.snapshot().extension("codemode");
+		assert.ok(before, "installed before any server connects");
+		assert.ok(s.tool("pi.codemode.models.classify"), "with models");
+		await directAndCodemode(s);
+		assert.equal(s.registry.snapshot().extension("codemode"), before, "MCP did not replace the session's");
+		s.write({});
+		await s.mcp.reload();
+		assert.equal(s.mcp.servers.length, 0);
+		assert.equal(s.registry.snapshot().extension("codemode"), before, "no server needs it, and it stays");
+		assert.equal(s.registry.snapshot().extension("tool-search"), undefined, "tool search is still MCP's");
+	} finally {
+		await s.mcp.close();
+		await s.codemode.close();
+	}
+});
+
+test("session code mode turned off: MCP installs its own while a server needs it, and the warning stays", async () => {
+	let enabled = true;
+	const s = setup((stdio) => ({ code: stdio() }), undefined, () => enabled);
+	const codemode = s.codemode;
+	try {
+		assert.ok(codemode.active, "on at the session's open");
+		enabled = false;
+		codemode.apply();
+		assert.equal(codemode.active, false);
+		assert.equal(s.registry.snapshot().extension("codemode"), undefined, "removed when turned off");
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		assert.ok(s.registry.snapshot().extension("codemode"), "MCP's, for the codemode-exposed server");
+		assert.equal(s.tool("pi.codemode.models.classify"), undefined);
+		enabled = true;
+		codemode.apply();
+		await s.mcp.reload();
+		assert.ok(s.tool("pi.codemode.models.classify"), "the session's again, with models");
+		s.write({});
+		await s.mcp.reload();
+		assert.ok(s.registry.snapshot().extension("codemode"), "and MCP does not remove it");
+	} finally {
+		await s.mcp.close();
+		await codemode.close();
 	}
 });
 
@@ -289,6 +354,7 @@ test("header auth from the environment connects; without it the server needs a s
 		assert.ok(s.notices.some((notice) => /oauth: needs sign-in/u.test(notice)), s.notices.join("\n"));
 	} finally {
 		await s.mcp.close();
+		await s.codemode.close();
 		await http.close();
 		delete process.env.PI_DURABLE_MCP_TEST_TOKEN;
 	}
@@ -326,6 +392,7 @@ test("disabling saves to mcp.json and drops the tools; /reload drops a removed s
 		assert.equal(s.registry.snapshot().extension("codemode"), undefined, "no server needs codemode");
 	} finally {
 		await s.mcp.close();
+		await s.codemode.close();
 	}
 });
 
@@ -355,6 +422,7 @@ test("OAuth: /mcp login registers a client, approves through the loopback callba
 		assert.doesNotMatch(readFileSync(join(s.directory, "mcp-auth.json"), "utf8"), /issued-token/u);
 	} finally {
 		await s.mcp.close();
+		await s.codemode.close();
 		await http.close();
 	}
 });
