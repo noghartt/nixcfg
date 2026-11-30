@@ -42,6 +42,16 @@ rex window new -s "$REX_BLOCK" Server -c "$PWD" --keep-open --focus=false --json
 
 Confirm readiness by capturing the pane or requesting the served address, not by sleeping.
 
+### Agent sessions in another tab
+
+When the user asks to open an agent session ("open a session in a new tab", "spawn an agent
+for X") and names no harness, start `pi-durable`, never plain `pi`. It is the user's official
+harness. Use `claude`, `codex` or `pi` only when the user names one.
+
+```sh
+rex window new -s "$REX_BLOCK" fix-login-redirect -c "$PWD" --keep-open --focus=false --json -- pi-durable
+```
+
 ### Long jobs the user may want to watch
 
 For a test suite or build the user cares about, run it in a visible pane and wait on it:
