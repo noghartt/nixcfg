@@ -587,7 +587,11 @@ resource is `.pi/hooks.json` is undecided, and untrusted, until `/trust`. Having
 session opened is no approval of either file appearing later (a checkout, or the model's own `write`): `/reload`
 decides again on the project as it is then, and the two files that run commands are not read on that implicit
 trust at all, so also not when one lands between that decision and the read. `/hooks` names a project file that
-was not read.
+was not read. Revoking trust takes effect at once: `commandsTrusted` reads `trust.json` live (again, under pi's lock,
+whenever the file changed; an unreadable one trusts nothing), and each project hook asks it as it is about to run, so
+once `pi` or another session revokes the project, its hooks stop with one warning before any `/reload` (a hook whose
+result was already memoized before the revocation is replayed as it ran). The project's MCP servers stay connected
+until `/reload`.
 
 **Events.**
 
@@ -747,7 +751,8 @@ attaching context, a Stop hook continuing once and letting go on `stop_hook_acti
 `/queue`, the continuation cap, SubagentStop by agent, SessionStart context by source, PreCompact blocking a
 manual compaction and SessionStart `compact` after one that ran, a timeout killing the hook and its child, the
 runner (abort, failing exit, a background child, a missing cwd), untrusted project hooks ignored until trusted,
-a project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
+a project hook not run once trust is revoked mid-session (and `commandsTrusted` following the trust store), a
+project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
 call parked at a later gate, the session closed and reopened), a fast hook not run again when the session closes
 while its slow sibling runs, and Notification, SessionEnd and `/hooks`; and through `openDurable`: a project with
 nothing to trust at the open whose `.pi/hooks.json` and `.pi/mcp.json` appear later, read by `/trust` and not by

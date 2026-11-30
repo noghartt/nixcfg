@@ -41,6 +41,7 @@ import {
 import { setKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { initTheme } from "#pi/index.js";
 import { KeybindingsManager } from "#pi/core/keybindings.js";
+import { ProjectTrustStore } from "#pi/core/trust-manager.js";
 import { PiResources } from "./resources.ts";
 import { isInput, openDurable } from "./runtime.ts";
 import { MessageBody } from "./tui.ts";
@@ -161,6 +162,10 @@ async function session(script: Script) {
 		trust: () => {
 			trusted = true;
 			hooks.reload();
+		},
+		/** Trust revoked elsewhere: no reload. */
+		revoke: () => {
+			trusted = false;
 		},
 		/** A file a hook command writes; its lines once it exists. */
 		file: (name: string) => join(directory, name),
@@ -815,6 +820,48 @@ test("project hooks are ignored until the project is trusted", async () => {
 	} finally {
 		await s.harness.close(context);
 	}
+});
+
+test("a project hook checks trust as it is about to run: revoked mid-session, it stops before any /reload", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-durable-hooks-revoke-"));
+	const s = await session({
+		directory,
+		projectHooks: { PreToolUse: [on("edit", "echo project says no >&2; exit 2")] },
+		hooks: { PreToolUse: [on("edit", `echo user >> "${join(directory, "user.txt")}"`)] },
+		trusted: true,
+		agent: (last) => (last.startsWith("go") ? edit("a.txt", last) : say("done")),
+	});
+	try {
+		assert.equal(s.hooks.config.hooks.length, 2);
+		assert.match(results(await ask(s, "go")).at(-1)!, /project says no/u);
+		assert.equal(s.edits.length, 0);
+		s.revoke();
+		await ask(s, "go again");
+		assert.deepEqual(s.edits, [{ path: "a.txt", text: "go again" }], "the revoked project's hook did not run");
+		assert.deepEqual(s.lines("user.txt"), ["user", "user"], "the agent dir's hook ran both times");
+		assert.equal(s.hooks.config.hooks.length, 2, "still loaded: only /reload drops it");
+		assert.ok(s.notices.some((notice) => /no longer trusted/u.test(notice)), s.notices.join("\n"));
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("commandsTrusted reads the trust store live: a decision saved or revoked by another process counts at once", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-hooks-live-"));
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "hooks.json"), JSON.stringify({ hooks: {} }));
+	const resources = await PiResources.load(cwd);
+	const store = new ProjectTrustStore(resources.agentDir);
+	assert.equal(resources.commandsTrusted, false);
+	await resources.trust();
+	assert.equal(resources.commandsTrusted, true);
+	// What `pi` or another session does to trust.json.
+	store.set(cwd, false);
+	assert.equal(resources.commandsTrusted, false, "revoked without a reload");
+	store.set(cwd, true);
+	assert.equal(resources.commandsTrusted, true);
+	store.set(cwd, null);
+	assert.equal(resources.commandsTrusted, false, "a forgotten decision trusts nothing");
 });
 
 test("a project whose only resource is .pi/hooks.json still needs a trust decision", async () => {

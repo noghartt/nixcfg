@@ -714,6 +714,8 @@ export class Hooks {
 	readonly #scanned = new Map<ConversationId, number>();
 	#scan: Promise<void> | undefined;
 	#scanAgain: (() => Promise<void>) | undefined;
+	/** Said once until the next reload: the project's hooks were skipped for a revoked trust. */
+	#revokedNoticed = false;
 
 	constructor(options: HooksOptions) {
 		this.#options = options;
@@ -733,6 +735,7 @@ export class Hooks {
 	reload(): void {
 		const { agentDir, cwd } = this.#options;
 		this.#config = loadHooksConfig({ agentDir, cwd, projectTrusted: this.#options.projectTrusted() });
+		this.#revokedNoticed = false;
 		for (const warning of this.#config.warnings) this.#options.notice("warning", `Hooks: ${warning}`);
 	}
 
@@ -801,12 +804,20 @@ export class Hooks {
 			CLAUDE_PROJECT_DIR: project,
 			PI_DURABLE_SESSION_DIR: sessionDir,
 		};
-		return Promise.all(
-			hooks.map(async (entry): Promise<Finished> => {
+		const projectFile = join(project, ".pi", "hooks.json");
+		let projectTrusted: boolean | undefined;
+		const ran = await Promise.all(
+			hooks.map(async (entry): Promise<Finished | undefined> => {
 				const name = `${memo?.prefix}.hook.${digest(entry.command)}`;
 				if (memo !== undefined) {
 					const stored = await memo.api.memo<StoredRun>(name, memo.context);
 					if (stored !== undefined) return restoreRun(entry, stored);
+				}
+				// `pi` or another session can revoke the project's trust mid-session: its hooks stop at once, not at /reload.
+				if (entry.source === projectFile && !(projectTrusted ??= this.#options.projectTrusted())) {
+					if (!this.#revokedNoticed) notice("warning", `Hooks: the project is no longer trusted, so ${projectFile} does not run.`);
+					this.#revokedNoticed = true;
+					return undefined;
 				}
 				const timeoutMs = limitMs === undefined ? entry.timeoutMs : Math.min(entry.timeoutMs, limitMs);
 				const run = await runHookCommand(entry.command, payload, { cwd: who.cwd, env, timeoutMs, ...(signal === undefined ? {} : { signal }) });
@@ -835,6 +846,7 @@ export class Hooks {
 				return finished;
 			}),
 		);
+		return ran.filter((finished) => finished !== undefined);
 	}
 
 	#record(finished: Finished, who: Who): void {
