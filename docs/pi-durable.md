@@ -253,8 +253,9 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
 - After every run that answered, the task asks the evaluator: one tool-less request with the conversation's model
   context serialized as `/btw` does (`serializeConversation`; only the newest ~60,000 tokens, or three quarters of
   the evaluator's window when that is smaller, so a check stays cheap on a long session), the conversation's todo
-  list when it has one (in `<todo>` tags, open and done items apart, outside the transcript budget so it is never
-  cut off), and the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
+  list when it has one (in `<todo>` tags, open and done items apart, up to 60 of each, apart from the transcript so
+  cutting the session never cuts it; itself at most a quarter of that budget, dropping done items first, oldest
+  first, then open ones from the end of the plan, each kind with a `… n more not shown` line), and the condition, answered with JSON `{"verdict": "met" | "not_met" | "impossible", "reason": ...}`. The reply is read as JSON, then loosely
   (`verdict: met`); an unreadable one counts as `not_met` with a note, and 3 unreadable replies in a row pause the
   goal as an evaluator error does. The verdict is memoized in the task, so a crash between asking and committing
   applies the same one. The evaluator is told that open items are what the agent itself still planned (so it can
@@ -337,7 +338,7 @@ idle), and `drop`, `run` and `clear`; unreadable verdicts pausing, the turn and 
 message resuming with fresh limits), the evaluator's transcript budget, a dropped verdict's spend still recorded,
 a goal set during evaluation holding the queue, a queued prompt kept apart from the user's follow-ups, the idle
 drain (sending a missed prompt, nothing while busy or after an abort), a drop that survives the head leaving, and
-the todo list in the evaluator's request (open and done apart) and in a continuation (the open items); plus the
+the todo list in the evaluator's request (open and done apart, capped at a quarter of a small window's budget) and in a continuation (the open items); plus the
 verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
 the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
 normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
@@ -353,7 +354,10 @@ its own. Every subagent (foreground, background, `parallel` children, worktree- 
 spawn`), every swarm member and the coordinator use the list of the root they descend from, found by following
 `pi-durable.identity` parents up to a conversation that has none (a swarm member's parent is the coordinator, which
 is main or a branch). A branch of a subagent has no Identity (forks start without it), so it is a root of its own,
-with an empty list.
+with an empty list: the subagent's edits went to its root's list, and its own (copied as of the fork point) never
+held any. There it is `main`, and item numbers in its copied transcript refer to the original root's list, which
+the original root (`/switch`) still shows. It is not seeded from that list: Durable reads a document as of an entry
+only through the reading conversation's own ancestry, and the original root is not in a subagent branch's.
 
 **State.** The conversation document `pi-durable.todo` of the root: the items and the next id. It is rewindable and
 forks as of the fork point, like `pi-durable.capability-profile`: a branch starts with the list as it was at the
@@ -367,7 +371,12 @@ An item has a stable id (`#n`, a per-list sequence never reused, also after remo
 line, up to 300 characters), status `pending | in_progress | done | blocked | cancelled`, an owner, who created it,
 when and by whom it was last updated, and an optional note (why it is blocked, how it was verified). Owners are
 names: `main` for the list's own conversation (also in a branch, which carries main's items on from its fork point),
-a subagent's or swarm member's name, `user` for `/todo`. A list holds at most 200 items.
+a subagent's or swarm member's name, `user` for `/todo`. Names can repeat (two foreground `general` subagents, the
+`parallel` children of two calls, background subagents of different parents), so an item another conversation
+takes also records that conversation (`ownerId`), and claims compare it: one `general` cannot start another
+`general`'s item without passing `owner` (the refusal names the conversation). An item assigned by name binds to
+the first conversation of that name to start it; the list's own conversation records no id, its `main` being
+unique in its list. A list holds at most 200 items.
 
 **The tool.** `todo`, offered to every conversation (and always kept by profiles, below):
 
@@ -425,7 +434,8 @@ one item of which one wins; a read-only `explore` subagent offered `todo` (and n
 main's list and closing its item, and the rule itself (`todo` passes a `tools: [read]` profile, `/todo` a
 `commands: none` one); a swarm member claiming and closing the item the coordinator assigned it, with `swarm status`
 and the board counting the list; a fork starting with the list as of its fork point (and `snapshotAsOf` agreeing)
-and diverging; a close cut between an `add`'s commit and its result, whose rerun after the reopen adds nothing
+and diverging; claims by conversation among same-named subagents (`applyTodo`) and a member's claim recording its
+conversation; a close cut between an `add`'s commit and its result, whose rerun after the reopen adds nothing
 twice; `/todo` parsing, completions and host commands on a subagent's root list; bounded results; and through
 `openDurable`, `/todo` edits followed by the view and the dashboard's count.
 

@@ -45,7 +45,7 @@ import {
 	UNREADABLE_RUNS,
 } from "./goals.ts";
 import { GOAL_KIND, GOAL_RESULT_KIND, Goal, type GoalNoteData, Queue } from "./state.ts";
-import { commitTodo } from "./todo.ts";
+import { commitTodo, evaluatorTodo, type TodoItem } from "./todo.ts";
 
 const context = BACKGROUND_CONTEXT;
 const WHOLE = { min: 1_000_000, max: 1_000_000 };
@@ -566,4 +566,33 @@ test("/queue drop removes the item the user saw, even when the head was sent mea
 	} finally {
 		await s.harness.close(context);
 	}
+});
+
+test("the todo block is at most a quarter of what the evaluator is sent: done items go first, then the end of the plan", () => {
+	const item = (id: number, status: "pending" | "done"): TodoItem => ({
+		id,
+		text: `step ${id} ${"x".repeat(290)}`,
+		status,
+		note: "n".repeat(290),
+		createdBy: "main",
+		created: id,
+		updated: id,
+	});
+	// The largest list the tool allows: 60 open and 60 done items of ~600 characters each are shown, ~75 KB.
+	const todo = { items: Array.from({ length: 200 }, (_, index) => item(index + 1, index % 2 === 0 ? "pending" : "done")), next: 201 };
+	const block = (request: string) => /<todo>\n([\s\S]*)\n<\/todo>/u.exec(request)![1]!;
+	const full = evaluatorTodo(todo)!;
+	assert.ok(full.length > 70_000, `${full.length}`);
+	assert.ok(block(evaluatorRequest([], "c", 1_000_000, todo)).length <= EVALUATOR_TOKENS, "a quarter of the 60k-token budget");
+	assert.match(full, /… 40 more not shown\nDone or cancelled:/u, "beyond 60 open, a count");
+	const small = 8_000;
+	const quarter = (small * 0.75 * 4) / 4;
+	const request = evaluatorRequest([{ role: "user", content: "y".repeat(100_000), timestamp: 0 }], "c", small, todo);
+	assert.ok(request.length < small * 0.75 * 4 + 200, `the whole request fits: ${request.length}`);
+	const cut = block(request);
+	assert.ok(cut.length <= quarter, `${cut.length} > ${quarter}`);
+	assert.match(cut, /^100\/200 done, 100 pending\.\nOpen:\n#1 \[ \] step 1 /u, "the counts and the top of the plan stay");
+	assert.match(cut, /Done or cancelled:\n… 100 more not shown$/u, "done items went first");
+	assert.match(cut, /\n… \d+ more not shown\nDone/u);
+	assert.match(request, /<session>\n\[earlier part of the session omitted\]\n\ny{1000}/u, "the session keeps the rest");
 });

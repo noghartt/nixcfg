@@ -35,6 +35,7 @@ import { Identity } from "./state.ts";
 import { createOrchestration } from "./subagent.ts";
 import { createSwarm, loadSwarmBoard, startSwarm, swarmInput } from "./swarm.ts";
 import {
+	applyTodo,
 	commitTodo,
 	createTodo,
 	formatList,
@@ -332,6 +333,7 @@ test("swarm members and the coordinator share the coordinator's list; status and
 		assert.match(sectionOf(s.requests.main[0]!, "swarm")!, /break the task into todo items with owners/u);
 		const item = (await list(s.harness, s.root.id))!.items[0]!;
 		assert.deepEqual([item.status, item.owner, item.updatedBy, item.note], ["done", "w", "w", "built and ran it"]);
+		assert.equal(item.ownerId, member, "its claim bound the item to the member's conversation");
 		const status = (await results(s.harness, s.root.id, "swarm"))[1]!.text;
 		assert.match(status, /Shared todo 1\/2 done, 1 open; todo list shows the items\./u);
 		const board = await loadSwarmBoard(s.harness);
@@ -501,4 +503,31 @@ test("results stay bounded on a long list, open items first", () => {
 	assert.ok(lines.includes("#61 [ ] step 61") && lines.includes("#80 [ ] step 80"), "every open item is shown");
 	assert.ok(lines.includes("#60 [x] step 60") && !lines.includes("#1 [x] step 1"), "the newest done ones fill the rest");
 	assert.equal(lines.at(-1), "… 50 more not shown (todo list shows them all)");
+});
+
+test("claims are by conversation, not name: a second subagent of the same name cannot take the first's item", () => {
+	const doc: TodoState = { items: [], next: 1 };
+	const main = { name: "main", now: 1 };
+	const first = { name: "general", now: 2, id: 5 };
+	const second = { name: "general", now: 3, id: 9 };
+	applyTodo(doc, { kind: "add", items: [{ text: "parser" }, { text: "docs", owner: "general" }, { text: "release" }] }, main);
+	assert.match(applyTodo(doc, { kind: "update", ids: [1], status: "in_progress" }, first), /\(general\)/u);
+	assert.deepEqual([doc.items[0]!.owner, doc.items[0]!.ownerId], ["general", 5]);
+	assert.throws(
+		() => applyTodo(doc, { kind: "update", ids: [1], status: "in_progress" }, second),
+		/#1 is in progress by general \(conversation #5\); leave it, or pass owner to take it over/u,
+	);
+	assert.match(applyTodo(doc, { kind: "update", ids: [1], status: "done" }, first), /Updated #1: done/u, "the owner itself still closes it");
+	// An item assigned by name goes to the first of that name to start it, and is then its alone.
+	applyTodo(doc, { kind: "update", ids: [2], status: "in_progress" }, second);
+	assert.equal(doc.items[1]!.ownerId, 9);
+	assert.throws(() => applyTodo(doc, { kind: "update", ids: [2], status: "in_progress" }, first), /in progress by general \(conversation #9\)/u);
+	assert.match(applyTodo(doc, { kind: "update", ids: [2], owner: "general", status: "in_progress" }, first), /owner general/u, "taken over explicitly");
+	assert.equal(doc.items[1]!.ownerId, 5);
+	// The list's own conversation has no id: `main` is unique in its list, also in a branch that carries the items on.
+	applyTodo(doc, { kind: "update", ids: [3], status: "in_progress" }, main);
+	assert.deepEqual([doc.items[2]!.owner, doc.items[2]!.ownerId], ["main", undefined]);
+	assert.match(applyTodo(doc, { kind: "update", ids: [3], status: "in_progress" }, { name: "main", now: 4 }), /Updated #3/u);
+	assert.throws(() => applyTodo(doc, { kind: "update", ids: [3], status: "in_progress" }, first), /in progress by main;/u);
+	assert.doesNotMatch(formatList(doc), /conversation/u, "the list shows names only");
 });
