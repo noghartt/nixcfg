@@ -10,6 +10,13 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: code mode on by default, with models: every session installs Durable's `codemode`
+  tool with `models.*` (classifiers and image models on the session's credentials), MCP or not, on one shared
+  sandbox; MCP no longer installs or removes it (only when it is turned off, as before). Off through pi's
+  `defaultTools` (`-codemode`, or a plain list without it) or `PI_DURABLE_CODEMODE=0`; `codemode.inlineBudget` is
+  honoured. Profiles filter it by the `tools` rule alone. While a conversation has it, the prompt says when a script
+  beats plain tool calls (dependent steps, large output, polling, repeated edits, parallel calls, judging images), and
+  the worker agents say so too (`docs/pi-durable.md` Code mode).
 - **home/noghartt/pi-durable**: a shared todo list: the `todo` tool (`list`, `add`, `update` by id with status
   `pending|in_progress|done|blocked|cancelled`, owner and note, `remove`), one Durable commit per action, on the
   root conversation's rewindable `pi-durable.todo` document, so subagents (also read-only ones: profiles always keep

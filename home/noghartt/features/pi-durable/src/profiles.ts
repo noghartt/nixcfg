@@ -100,8 +100,12 @@ export const ALWAYS_OFFERED: ReadonlySet<string> = new Set([
 	"swarm_wait",
 ]);
 
-/** Extensions whose tools are how MCP tools are reached (resources, code mode, tool search): kept while any MCP is. */
-const MCP_INFRASTRUCTURE: ReadonlySet<string> = new Set(["mcp", "codemode", "tool-search"]);
+/**
+ * Extensions whose tools are how MCP tools are reached (resources, tool search): kept while any MCP is. Code mode is
+ * not one: every session has it (`src/codemode.ts`), for the coding tools as much as MCP's, so it follows the `tools`
+ * rule alone.
+ */
+const MCP_INFRASTRUCTURE: ReadonlySet<string> = new Set(["mcp", "tool-search"]);
 
 /**
  * Tools only other tools call, by the tools that own them: a nested call of one passes only under its owner. Code
@@ -177,7 +181,7 @@ export function allowsMcpServer(profile: ResolvedProfile, server: string): boole
 }
 
 /**
- * Whether a profile may reach some MCP server at all, which decides the resource, code mode and search tools: some
+ * Whether a profile may reach some MCP server at all, which decides the resource and search tools: some
  * server the session has must pass every layer (layers that each allow another server leave none).
  */
 export function allowsAnyMcp(profile: ResolvedProfile, servers?: Iterable<string>): boolean {
@@ -192,8 +196,8 @@ export function allowsToolName(profile: ResolvedProfile, name: string): boolean 
 }
 
 /**
- * Whether a registered tool is offered under a profile. MCP tools follow `mcp`, never `tools`; code mode and tool search
- * need some MCP server and the `tools` rule, the resource tools only a server; tools only other tools call that a tool
+ * Whether a registered tool is offered under a profile. MCP tools follow `mcp`, never `tools`; tool search needs some
+ * MCP server and the `tools` rule, the resource tools only a server, code mode only the `tools` rule; tools only other tools call that a tool
  * owns (code mode's internals) are not filtered, since their owner is what the profile decides
  * on, and the hook refuses them under any other caller (`src/capabilities.ts`).
  */

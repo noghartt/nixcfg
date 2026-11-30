@@ -44,6 +44,7 @@ const { createPiPrompt } = await import("./prompt.ts");
 const { PiResources } = await import("./resources.ts");
 const { Sandboxes } = await import("./sandbox.ts");
 const { openDurable } = await import("./runtime.ts");
+const { SessionCodemode } = await import("./codemode.ts");
 type Host = import("./host.ts").Host;
 
 const context = BACKGROUND_CONTEXT;
@@ -173,7 +174,7 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 	assert.ok(!allowsTool(underMain, tool("bash"), "coding"));
 	assert.deepEqual(intersect(parent, parent).layers.length, 1, "repeated layers are kept once");
 
-	// MCP tools follow mcp, never tools; code mode follows MCP.
+	// MCP tools follow mcp, never tools; code mode follows tools alone (every session has it, MCP or not).
 	MCP_TOOLS.set("mcp__linear__list_issues", { server: "linear", tool: "list_issues", readOnly: true });
 	MCP_TOOLS.set("mcp__linear__create_issue", { server: "linear", tool: "create_issue", readOnly: false });
 	MCP_TOOLS.set("mcp__github__get_pr", { server: "github", tool: "get_pr", readOnly: true });
@@ -195,7 +196,11 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 	const readOnly = agentProfile(agents.get("reader"), UNRESTRICTED, profiles);
 	assert.deepEqual(deniedTools(readOnly, installed), ["codemode", "mcp__linear__create_issue"]);
 	const noMcp = { name: "n", layers: [parseCapabilities({ mcp: "none" })] };
-	assert.deepEqual(deniedTools(noMcp, installed), ["codemode", "mcp__github__get_pr", "mcp__linear__create_issue", "mcp__linear__list_issues"]);
+	assert.deepEqual(
+		deniedTools(noMcp, installed),
+		["mcp__github__get_pr", "mcp__linear__create_issue", "mcp__linear__list_issues"],
+		"code mode stays without MCP: its scripts call the coding tools too",
+	);
 });
 
 test("/profiles and /agents parse their arguments and complete names", () => {
@@ -238,7 +243,11 @@ function offered(messages: readonly Message[]): string[] {
 }
 
 /** A Harness with the coding, messaging, orchestration and capability extensions and a faux model per side. */
-async function session(files: Record<string, string>, script: { main: Step[]; child: Step[] }) {
+async function session(
+	files: Record<string, string>,
+	script: { main: Step[]; child: Step[] },
+	extra?: (registry: ReturnType<typeof createRegistry>) => void,
+) {
 	const sources = definitions(files);
 	const directory = sources.cwd;
 	const faux = fauxProvider();
@@ -261,6 +270,7 @@ async function session(files: Record<string, string>, script: { main: Step[]; ch
 	registry.install(tasks);
 	registry.install(orchestration);
 	registry.install(createMessaging(host));
+	extra?.(registry);
 	const requests: { main: Message[][]; child: Message[][] } = { main: [], child: [] };
 	const route: Step = (input, options, state, model) => {
 		const who = JSON.stringify(input.messages).includes("You are the subagent") ? "child" : "main";
@@ -306,6 +316,60 @@ test("a subagent gets its agent's profile inside its parent's: offered tools, th
 	assert.match(childResults.join("\n"), /Tool bash is not available/u, "left out of its enabled tools");
 	assert.match((await results()).join("\n"), /looked/u);
 	await harness.close(context);
+});
+
+test("session code mode: offered to main and to a subagent whose tools allow it, never to one whose tools leave it out", async () => {
+	let codemode: InstanceType<typeof SessionCodemode> | undefined;
+	const resources = await PiResources.load(mkdtempSync(join(tmpdir(), "pi-durable-profiles-codemode-")));
+	const { harness, ask, requests } = await session(
+		{
+			"agents/lookout.md": "---\nname: lookout\ntools: read\n---\nLook, never touch.\n",
+			"agents/scanner.md": "---\nname: scanner\ntools: read, codemode\nmcp: none\n---\nScan.\n",
+		},
+		{
+			main: [
+				call("subagent", { agent: "lookout", task: "look around" }),
+				call("subagent", { agent: "scanner", task: "scan" }),
+				fauxAssistantMessage("done"),
+			],
+			child: [
+				fauxAssistantMessage("looked"),
+				// A script sees only the tools its conversation has: bash is not among them.
+				call("codemode", { code: "return ALL_TOOLS.map((tool) => tool.name).sort().join(',');" }),
+				fauxAssistantMessage("scanned"),
+			],
+		},
+		(registry) => {
+			registry.install(createPiPrompt(resources));
+			codemode = new SessionCodemode(registry, () => ({ enabled: true }));
+			codemode.apply();
+		},
+	);
+	try {
+		await ask("delegate");
+		assert.ok(offered(requests.main[0]!).includes("codemode"), "main has code mode without any MCP server");
+		assert.ok(!offered(requests.main[0]!).some((name) => name.startsWith("pi.codemode.")), "its model tools are never offered");
+		assert.deepEqual(offered(requests.child[0]!), ["conversations", "read", "sessions"], "lookout's tools leave code mode out");
+		assert.deepEqual(offered(requests.child[1]!), ["codemode", "conversations", "read", "sessions"], "scanner's allow it, MCP or not");
+		// The rule on when to write a script is in the prompt only where code mode is offered.
+		const guidance = /Prefer one codemode script over a chain of tool calls/u;
+		assert.match(JSON.stringify(requests.main[0]), guidance);
+		assert.match(JSON.stringify(requests.child[1]), guidance);
+		assert.doesNotMatch(JSON.stringify(requests.child[0]), guidance, "lookout has no code mode");
+		const children = (await harness.commit((tx) => tx.scanConversations({}, 10), context)).items.filter((c) => c.owner !== undefined);
+		const results: string[] = [];
+		for (const child of children) {
+			for (const entry of (await (await harness.conversation(child.id, context))!.entries({}, 50, undefined, context)).items) {
+				if (entry.kind === "pi.tool-result") results.push(JSON.stringify(entry.model));
+			}
+		}
+		assert.match(results.join("\n"), /Script completed/u, results.join("\n"));
+		assert.match(results.join("\n"), /\bread\b/u);
+		assert.doesNotMatch(results.join("\n"), /\bbash\b|\bwrite\b/u, "the script's tools are the conversation's");
+	} finally {
+		await harness.close(context);
+		await codemode?.close();
+	}
 });
 
 test("the skills section and a switch asked for mid-turn follow the profile; the switch waits for the run's end", async () => {
@@ -518,7 +582,7 @@ test("parsing is strict: non-string list members and wrong field types are diagn
 	assert.deepEqual(agents.get("star").narrowing, { tools: {} }, "every tool, so MCP as its profile has it");
 });
 
-test("MCP: a server must survive every layer; code mode and tool search follow the tools rule too", () => {
+test("MCP: a server must survive every layer; code mode follows the tools rule, tool search that and MCP", () => {
 	const both = { name: "b", layers: [parseCapabilities({ mcp: { github: "*" } }), parseCapabilities({ mcp: { linear: "*" } })] };
 	assert.equal(allowsAnyMcp(both, ["github", "linear"]), false, "each layer allows a server the other does not");
 	assert.equal(allowsMcpServer(both, "github"), false);
@@ -535,7 +599,8 @@ test("MCP: a server must survive every layer; code mode and tool search follow t
 	assert.equal(allowsTool(readOnly, tool("list_mcp_resources"), "mcp"), true, "resource tools follow mcp only");
 	const withCode = { name: "c", layers: [parseCapabilities({ tools: ["read", "codemode"], mcp: "*" })] };
 	assert.equal(allowsTool(withCode, tool("codemode"), "codemode"), true);
-	assert.equal(allowsTool(both, tool("codemode"), "codemode"), false, "no server survives");
+	assert.equal(allowsTool(both, tool("codemode"), "codemode"), true, "code mode needs no MCP server");
+	assert.equal(allowsTool(both, tool("tool_search"), "tool-search"), false, "tool search does: no server survives");
 	// Tools-only tools: kept when a tool owns them (the hook checks the caller); an unclaimed one follows the tools rule.
 	assert.equal(allowsTool(withCode, tool("pi.codemode.classify", ["tools"]), "codemode"), true);
 	assert.equal(allowsTool(readOnly, tool("someone-elses", ["tools"]), "other"), false);
@@ -853,7 +918,14 @@ test("MCP resource tools list and read only the servers the conversation's profi
 	writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers: { alpha: server("alpha"), beta: server("beta") } }));
 	const registry = createRegistry();
 	registry.install(createCapabilities(registry));
-	const mcp = new McpServers({ registry, cwd: directory, agentDir: directory, projectTrusted: () => false, notice: () => {} });
+	const mcp = new McpServers({
+		registry,
+		cwd: directory,
+		agentDir: directory,
+		projectTrusted: () => false,
+		notice: () => {},
+		codemode: new SessionCodemode(registry, () => ({ enabled: false })),
+	});
 	const faux = fauxProvider();
 	const models = createModels();
 	models.setProvider(faux.provider);

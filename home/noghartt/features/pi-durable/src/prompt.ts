@@ -12,6 +12,15 @@ import { createRexContext } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy } from "./shell-env.ts";
 
+/**
+ * When a code mode script beats plain tool calls: whenever the calls depend on each other's output, would flood the
+ * context, wait for something, or repeat over many items.
+ */
+export const CODEMODE_GUIDELINE = [
+	"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); you poll (loop over a bash sleep and a check, or over swarm_wait/read_board, and return only the final or new state; scripts have no timers); the same change goes to many files; calls are independent (Promise.all); or many screenshots or images need judging (models.classify instead of reading each).",
+	"Use plain tool calls for a single simple call.",
+].join(" ");
+
 const CONTRIBUTIONS = {
 	read: readToolSystemPromptContribution,
 	bash: {
@@ -60,6 +69,12 @@ const CONTRIBUTIONS = {
 	todo: {
 		snippet: "Plan and track multi-step work as a todo list shared with your subagents and swarm members (see the todo section)",
 		guidelines: [],
+	},
+	// Only while the conversation has code mode (`src/codemode.ts`): models rarely reach for it unprompted, and chain
+	// grep -> read, page through long output, or poll with sleep instead.
+	codemode: {
+		snippet: "Run a JavaScript script that calls the other tools (tools.<name>(args)) and models.*; only its output reaches you",
+		guidelines: [CODEMODE_GUIDELINE],
 	},
 };
 

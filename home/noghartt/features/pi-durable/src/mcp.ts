@@ -3,9 +3,7 @@
 // and OAuth auth, the credential store (mcp-auth.json), tool and resource adapters and the `/mcp` manager view are
 // pi's own modules; this file only maps them onto Durable extensions. See docs/pi-durable.md (MCP).
 
-import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { type Extension, type Registry, section, type ToolRegistration } from "@earendil-works/pi-durable";
-import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createMcpToolName, mcpNamespace, mcpServerSummary, StdioTransport } from "@earendil-works/pi-mcp";
 import { compile } from "@earendil-works/pi-schema";
@@ -86,6 +84,11 @@ export interface McpOptions {
 	readonly credentials?: McpOAuthCredentialStore;
 	readonly logPath?: string;
 	readonly loadConfig?: () => LoadedMcpConfig;
+	/**
+	 * The session's code mode (`src/codemode.ts`). While it is `active` the session owns the `codemode` extension and
+	 * MCP never installs or removes it; otherwise MCP installs `forMcp()` while a server's tools need it, as pi does.
+	 */
+	readonly codemode: { readonly active: boolean; forMcp(): Extension };
 }
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -258,7 +261,6 @@ export class McpServers {
 	readonly #installed = new Map<string, string>();
 	/** Stored tokens of servers waiting for a sign-in, to notice one done elsewhere (`pi-durable mcp login`). */
 	readonly #tokensAtSignIn = new Map<McpServerConnection, string>();
-	#codemodeSandbox: CodemodeSandbox | undefined;
 	#startup: Promise<void> = Promise.resolve();
 	/** pi's MCP client, OAuth and transports, loaded only once a server is enabled (as pi's `runtime.lazy`). */
 	#runtimeLoad: Promise<McpRuntime> | undefined;
@@ -662,13 +664,13 @@ export class McpServers {
 			});
 			install(serverExtensionName(server.entry.name), built, () => this.#serverExtension(server));
 		}
-		// Durable's code mode and tool search are the ways to reach tools not declared to the model; each is installed
-		// only while some server's tools need it, as pi activates them.
-		if (exposures.has("codemode") && this.#autoEnableCodemode) {
-			install("codemode", "", () => {
-				this.#codemodeSandbox ??= new CodemodeSandbox();
-				return createCodemodeExtension({ sandbox: this.#codemodeSandbox, models: false });
-			});
+		// Durable's code mode and tool search are the ways to reach tools not declared to the model. Code mode is the
+		// session's own unless it is turned off (`src/codemode.ts`): then it, like tool search, is installed only while
+		// some server's tools need it, as pi activates them. The session's is never MCP's to remove.
+		if (this.#options.codemode.active) {
+			this.#installed.delete("codemode");
+		} else if (exposures.has("codemode") && this.#autoEnableCodemode) {
+			install("codemode", "", () => this.#options.codemode.forMcp());
 		} else if (exposures.has("codemode") && !exposures.has("deferred") && !this.#warnedUnreachable) {
 			this.#warnedUnreachable = true;
 			// tool_search reaches codemode tools too, as in pi, but only a deferred server installs it.

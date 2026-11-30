@@ -1426,8 +1426,9 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
   MCP resource tools stay while some server the session has passes every layer, and list, read and
-  name in the `mcp_servers` section only such servers; code mode (`codemode`) and tool search
-  (`tool_search`) need that and the `tools` rule too, since a script calls tools;
+  name in the `mcp_servers` section only such servers; tool search (`tool_search`) needs that and
+  the `tools` rule too; code mode (`codemode`) only the `tools` rule, since every session has it for
+  its other tools too (see Code mode), and a script calls only the tools its conversation has;
   `conversations`, `sessions`, `todo` and the swarm's tools are always kept: they coordinate, they give no
   capability, so a read-only reviewer or scout still claims and closes its verification items. Tools only other tools call are
   owned by one: code mode's internal `pi.codemode.*` by `codemode`; they are not filtered, but the
@@ -1479,12 +1480,14 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
 Tests (`tests/profiles.test.ts`): parsing, `extends` and a `main` override, bad files, strict
 validation (non-string list members, field types), globs and filters, the session command
 exemption, narrowing and intersection, an agent's tools list without `mcp`, tool filtering by kind,
-code mode and tool search under the tools rule, an MCP server surviving every layer, the
+code mode under the tools rule alone and tool search under it and MCP, an MCP server surviving every layer, the
 `/profiles` and `/agents` parsers, a switch keeping the agent's layers; the hook directly: a
 tools-only tool under its owner and refused from code mode (also unrestricted), a script's nested
 calls and a newly installed tool under the tools rule; through a Harness with the faux model, a
 narrowed subagent's offered tools and stored snapshot, a call the hook refuses, the skills section
-following the profile, a switch asked for mid-turn applied at the run's end with its entry, one
+following the profile, session code mode offered to main and to a subagent whose tools allow it (its
+script seeing only its conversation's tools) but not to one whose tools leave it out, with the code mode
+rule in the prompt only where it is offered, a switch asked for mid-turn applied at the run's end with its entry, one
 asked for while the final answer streams applied before a queued follow-up's run, a fork's profile
 and filter as of its fork point, MCP resource tools (a fake stdio server) listing and reading only
 allowed servers; and through `openDurable`, `--profile`, a refused skill command, `/profiles use`,
@@ -1511,6 +1514,48 @@ subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conve
 `pi-durable.files` (rewindable) and `pi-durable.file-captures` per conversation (Checkpoints and rewind, defined in
 `src/checkpoints.ts`), and the session-wide `pi-durable.restore` (the same), `pi-durable.labels`, `pi-durable.swarm` and
 `pi-durable.sandbox` (the session's sandbox).
+
+## Code mode
+
+Every session has Durable's `codemode` tool (`src/codemode.ts`, from `@earendil-works/pi-durable/codemode`), with or
+without MCP: the model writes a JavaScript script that calls the conversation's other tools as `tools.<name>(args)`,
+in a QuickJS sandbox, and only what the script returns reaches the model. pi turns it on only through `defaultTools`
+or `--tools`; pi-durable turns it on by default, because the models never reach for a tool that is not there and
+spend turns on chains (grep, then read each hit), whole files and paged output, `sleep`/`tail` polling and
+`swarm_wait`/`read_board` loops instead. Scripts are durable as Durable makes them: a restart replays the script
+from its journal, and its nested calls are ordinary Durable tool calls that never run twice.
+
+- **Models on.** `models.*` is there (`models: true`): the catalog, `models.classify()` (classifiers, also over
+  images, for example many screenshots judged at once instead of read one by one) and `models.generateImages()`,
+  on the session's credentials (Durable's model registry, so accounts and usage work as for the model's own
+  requests). Each is an internal tool (`pi.codemode.models.*`) only `codemode` may call (see Profiles).
+- **One sandbox per session.** One `CodemodeSandbox` (each script a worker thread), shared with MCP's fallback
+  below, closed with the session. Scripts have no deadline unless their options line sets `timeout_ms`.
+- **Turning it off.** pi's `defaultTools` (global settings merged with a trusted project's, as pi merges them):
+  `-codemode` turns it off, a list of plain names keeps it only if it names `codemode`, an empty list turns it
+  off, and `+codemode` turns it back on (an unset `defaultTools`, or one that only adds other tools, keeps it).
+  `PI_DURABLE_CODEMODE=0` (or `false`, `off`, `no`) turns it off whatever the settings say.
+  `codemode.inlineBudget` sets how many estimated tokens the `codemode` section spends on tool declarations
+  (default 3000). `/reload` and `/trust` read them again and install or remove it. pi's `--tools` is not
+  parsed by pi-durable, so `--tools -codemode` is not available; use the variable. Off, MCP installs code mode
+  as before while a server with `codemode` exposure needs it (see MCP).
+- **Profiles.** Code mode follows the `tools` rule alone (not MCP): a subagent whose agent's `tools` list leaves
+  out `codemode` is never offered it; the read-only agents list it. A script sees only its conversation's tools,
+  and its nested calls go through the same `beforeTool` hooks as the model's: the profile hook refuses what the
+  profile denies, PreToolUse hooks (and their `ask` approvals) run for them, and `write`/`edit` from a script are
+  checkpointed for `/rewind`.
+- **The prompt.** While a conversation has `codemode`, the rules section says when a script beats plain tool
+  calls: the next step depends on a previous output (grep, then read the hits or slices around the matches),
+  output may be large (filter or aggregate in the script, instead of `cat`, whole or paged reads), polling (a loop
+  over a bash `sleep` and a check, or over `swarm_wait`/`read_board`, returning only the final or new state; scripts
+  have no timers), the same change across many files, independent calls (`Promise.all`), and many images to judge
+  (`models.classify`); plain tools for a single simple call. The worker agents (`opus-worker`, `sonnet-worker`,
+  `codex-worker`) say the same in brief.
+
+Tests (`tests/codemode.test.ts`): the `defaultTools` rules, the setting from real global and project settings
+files (an untrusted project's ignored) and the environment, `inlineBudget`, installing with models and no MCP,
+removing and reinstalling as the setting changes, and a Harness turn whose script runs two tool calls with
+`Promise.all`. MCP's side is in `tests/mcp.test.ts`, profiles' in `tests/profiles.test.ts`.
 
 ## MCP
 
@@ -1553,10 +1598,11 @@ and exposure maps onto Durable's own:
 - `codemode` (pi's default) and `deferred`: both `deferred: true`, as pi's `toToolExposure` maps them, so they
   stay out of the declared tools and of the codemode section's declarations (which lists only the `mcp__*`
   namespaces for them, so the prompt does not change as servers connect). Scripts call them and find them with
-  `searchTools()`; `tool_search` loads them for the model. The two differ only in what they install while any
-  server needs it: `codemode`, Durable's `codemode` extension (QuickJS in a worker, `models` off) unless
-  `autoEnableCodemode` is false; `deferred`, Durable's `tool-search` extension. With neither installed, a warning
-  says the tools cannot be reached.
+  `searchTools()`; `tool_search` loads them for the model. Every session has code mode of its own (see Code
+  mode), which MCP never installs or removes; `deferred` installs Durable's `tool-search` extension while any
+  server needs it. Only with the session's code mode turned off does `codemode` exposure install code mode as pi
+  does, while a server needs it (`models` off, the same sandbox) unless `autoEnableCodemode` is false; with
+  neither that nor tool search installed, a warning says the tools cannot be reached.
 - `hidden`: not registered. `toolExposure` overrides per tool, as in pi.
 
 Results are pi's: text over 20 KB keeps its start and end and saves the whole to a temp file (on this machine,
@@ -1586,8 +1632,10 @@ Tests (`tests/mcp.test.ts`) run a fake stdio server and a fake streamable-HTTP s
 authorization server: the exposure mapping, a Harness turn whose faux model calls a direct tool and a codemode
 script that calls codemode-exposed tools (one breaking its own output schema), an `Authorization` header from the environment, a 401 server shown as
 needing sign-in, `/mcp login` through registration, an approved authorization and the loopback callback to a
-connected server with stored tokens, `/mcp logout`, enable/disable saved to `mcp.json`, and `/reload` dropping a
-removed server.
+connected server with stored tokens, `/mcp logout`, enable/disable saved to `mcp.json`, `/reload` dropping a
+removed server; with the session's code mode on, the same turn through it, which MCP neither replaces nor removes
+when no server needs it; with it off, MCP's own (no `models`) while a server needs it, replaced by the session's
+when it is turned on again.
 
 ## Sandboxes
 
