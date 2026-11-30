@@ -27,6 +27,7 @@ import { formatWhen, nextAfter, resolveSchedule, type ScheduleRequest } from "./
 import {
 	Goal,
 	Queue,
+	type QueuedItem,
 	type QueueState,
 	SCHEDULE_KIND,
 	type ScheduleNoteData,
@@ -61,7 +62,8 @@ const COMPLETED = { status: "terminal", outcome: { status: "completed", result: 
 export interface ScheduleOptions {
 	/**
 	 * A fire's prompt as a typed prompt is sent (skills, templates, references; the profile's and sandbox's checks), at
-	 * fire time; as written without one. A throw fails that fire.
+	 * fire time; as written without one. A throw fails that fire. `context` is the fire task's: a cancel or the close
+	 * aborts it, and the expansion should stop waiting then.
 	 */
 	readonly expand?: (conversationId: ConversationId, text: string, context: Context) => Promise<string>;
 	/** Refuse a prompt at creation that a fire could not send (a command the profile leaves out). */
@@ -222,30 +224,42 @@ export function createSchedules(options: ScheduleOptions = {}): ScheduleService 
 					current.fires = fire;
 					current.lastFire = now;
 					const queue = await tx.doc(Queue, id);
+					const free = idle && !inboxPending(await tx.doc(InboxDoc, id));
+					// At most one submission per fire, so its request ID names it. Rejected when a run is going: the run's end sends
+					// the queue's head then.
+					const send = async (text: string, entry: QueuedItem["entry"]): Promise<boolean> => {
+						try {
+							const requestId = `schedule:${key}:${fire}`;
+							await handle.submit(tx, { type: "input", content: text, whenBusy: "reject", requestId, ...(entry === undefined ? {} : { entry }) });
+							return true;
+						} catch (error) {
+							if (!(error instanceof ConversationBusy)) throw error;
+							return false;
+						}
+					};
 					if (failure !== undefined) {
 						current.failed += 1;
 						current.lastError = failure;
 						report = `Schedule ${current.name}: not sent: ${failure}`;
-					} else if (queue.items.some((item) => item.schedule === key)) {
-						// The previous fire still waits: the conversation is not keeping up, and fires do not pile up.
-						current.skipped += 1;
 					} else {
-						current.runs += 1;
-						const data: ScheduleNoteData = { title: `schedule ${current.name} · run ${current.runs}`, text: current.prompt, schedule: key };
-						const entry = { kind: SCHEDULE_KIND, data };
-						let sent = false;
-						if (idle && queue.items.length === 0 && !inboxPending(await tx.doc(InboxDoc, id))) {
-							try {
-								// Rejected when a run is going: then it waits like a queued prompt.
-								await handle.submit(tx, { type: "input", content: content!, whenBusy: "reject", requestId: `schedule:${key}:${fire}`, entry });
-								sent = true;
-							} catch (error) {
-								if (!(error instanceof ConversationBusy)) throw error;
+						// A queue of fires alone with the conversation idle is stalled: a stopped or failed run has no end that sends
+						// it, and the idle drain leaves the queue to the user's next prompt then. Its head goes now (this schedule's
+						// own expanded afresh); one holding the user's own prompts stays paused, as they do.
+						const head = queue.items[0];
+						const stalled = free && head !== undefined && queue.items.every((item) => item.schedule !== undefined);
+						const unstuck = stalled && (await send(head.schedule === key ? content! : head.content, head.entry));
+						if (unstuck) queue.items.shift();
+						if ((unstuck && head.schedule === key) || queue.items.some((item) => item.schedule === key)) {
+							// The previous fire still waited (now sent in this one's place, or still waiting): fires do not pile up.
+							current.skipped += 1;
+						} else {
+							current.runs += 1;
+							const data: ScheduleNoteData = { title: `schedule ${current.name} · run ${current.runs}`, text: current.prompt, schedule: key };
+							const entry = { kind: SCHEDULE_KIND, data };
+							if (unstuck || !(free && queue.items.length === 0 && (await send(content!, entry)))) {
+								queue.items.push({ id: queue.next, text: `[${data.title}] ${current.prompt}`, content: content!, added: now, schedule: key, entry });
+								queue.next += 1;
 							}
-						}
-						if (!sent) {
-							queue.items.push({ id: queue.next, text: `[${data.title}] ${current.prompt}`, content: content!, added: now, schedule: key, entry });
-							queue.next += 1;
 						}
 					}
 					if (current.spec.kind === "at") {
@@ -260,6 +274,13 @@ export function createSchedules(options: ScheduleOptions = {}): ScheduleService 
 					const next = nextAfter(current.spec, now);
 					if (next === undefined) {
 						end(doc, current, "done", "no later time matches", now);
+						return COMPLETED;
+					}
+					// Never sleep into the past: the wake would come at once and fire again, back to back.
+					if (next <= now) {
+						current.lastError = `its next fire came out at ${formatWhen(next, now)}, not after now`;
+						end(doc, current, "failed", current.lastError, now);
+						report = `Schedule ${current.name} stopped: ${current.lastError}`;
 						return COMPLETED;
 					}
 					if (current.expiresAt !== undefined && next > current.expiresAt) {

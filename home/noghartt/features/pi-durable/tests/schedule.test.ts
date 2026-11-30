@@ -1,12 +1,14 @@
-// Schedules: the cron parser and next-fire computation (DST in America/New_York), times, durations and /schedule's
-// arguments; then a Harness with the goals and schedules extensions, a faux model and a fake clock (each test moves it
-// and calls resume(), as a host wakeup does): a one-shot `in` firing once, `every` up to maxRuns, a fire while busy
-// waiting for the run to end, a skip while the previous fire waits, cancel, a reopen past due firing exactly once (and
-// one past its expiry not at all), the tool absent for subagents; and /schedule through openDurable.
+// Schedules: the cron parser and next-fire computation (DST in America/New_York, also from inside the fall-back hour's
+// second pass), times, durations and /schedule's arguments; then a Harness with the goals and schedules extensions, a
+// faux model and a fake clock (each test moves it and calls resume(), as a host wakeup does): a one-shot `in` firing
+// once, `every` up to maxRuns, a fire while busy waiting for the run to end, a skip while the previous fire waits, a
+// waiting fire after Esc sent by the next one, a cron made in the repeated hour, cancel, a reopen past due firing
+// exactly once (and one past its expiry not at all), the tool absent for subagents; and /schedule through openDurable,
+// with a reopen's past-due fire waiting for the SessionStart hooks.
 // No network: package.nix runs this in the install check with PI_CODING_AGENT_DIR on a temp dir.
 
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,7 +32,7 @@ process.env.TZ = "America/New_York";
 const AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-durable-schedule-agent-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 
-const { createGoals } = await import("./goals.ts");
+const { createGoals, enqueue } = await import("./goals.ts");
 const {
 	formatInterval,
 	MIN_INTERVAL_MS,
@@ -44,7 +46,7 @@ const {
 	resolveSchedule,
 } = await import("./schedule-spec.ts");
 const { createSchedules, describeSchedules, MAX_ACTIVE, scheduleCompletions } = await import("./schedules.ts");
-const { Queue, SCHEDULE_KIND, Schedules } = await import("./state.ts");
+const { HOOK_KIND, Queue, SCHEDULE_KIND, Schedules } = await import("./state.ts");
 const { Agents } = await import("./agents.ts");
 const { allowsCommand, parseCapabilities, Profiles } = await import("./profiles.ts");
 const { createOrchestration } = await import("./subagent.ts");
@@ -149,6 +151,41 @@ test("cron next fire: weekdays, steps, day-of-month or day-of-week, never, and D
 	assert.equal(nextAfter({ kind: "every", ms: 24 * HOUR, anchor: before }, before + 1)! - before, 24 * HOUR);
 });
 
+test("the fall-back hour's second pass: the next fire and clock time are always ahead; fixed times fire once, wildcards through it", () => {
+	// 2026-11-01 in New York: 01:00-01:59 EDT (05:00-05:59Z), then 01:00-01:59 EST again (06:00-06:59Z).
+	const est = (hour: number, minute: number, second = 0) => Date.UTC(2026, 10, 1, hour + 5, minute, second);
+	const edt = (hour: number, minute: number) => Date.UTC(2026, 10, 1, hour + 4, minute);
+	// A local start in the second pass read as the first, an hour back, made a schedule sleep into the past and refire.
+	assert.equal(nextCron(parseCron("*/15 * * * *"), est(1, 20)), est(1, 30));
+	assert.equal(nextCron(parseCron("* * * * *"), est(1, 20, 30)), est(1, 21));
+	assert.equal(nextCron(parseCron("30 1 * * *"), est(1, 5)), Date.UTC(2026, 10, 2, 6, 30), "01:30 had its fire in the first pass");
+	assert.equal(nextCron(parseCron("*/15 * * * *"), edt(1, 59)), est(1, 0), "a wildcard goes on through the repeated hour");
+	assert.equal(nextCron(parseCron("0 * * * *"), edt(1, 0)), est(1, 0));
+	assert.equal(nextCron(parseCron("0 1 * * *"), edt(1, 0)), Date.UTC(2026, 10, 2, 6, 0));
+	// Fire after fire through the day, as a schedule does: always ahead, and counted per expression.
+	const count = (expression: string): number => {
+		const cron = parseCron(expression);
+		let fires = 0;
+		for (let at = local(2026, 10, 31, 23, 59); ; fires++) {
+			const next = nextCron(cron, at)!;
+			assert.ok(next > at, `${expression}: ${new Date(next).toISOString()} after ${new Date(at).toISOString()}`);
+			if (next >= local(2026, 11, 2)) return fires;
+			at = next;
+		}
+	};
+	assert.equal(count("30 1 * * *"), 1, "a fixed time fires once");
+	assert.equal(count("0 1 * * *"), 1);
+	assert.equal(count("*/15 * * * *"), 100, "a 25-hour day of quarter hours");
+	assert.equal(count("0 * * * *"), 25);
+	assert.equal(count("*/15 1 * * *"), 8, "a wildcard minute in the repeated hour: both passes");
+	// A clock time entered in the second pass: its own second pass when still ahead, else tomorrow's.
+	assert.equal(parseTime("01:30", est(1, 5)), est(1, 30));
+	assert.equal(parseTime("01:30", edt(0, 50)), edt(1, 30), "before the fold: the first pass");
+	assert.equal(parseTime("01:30", edt(1, 40)), est(1, 30), "between the passes: the second");
+	assert.equal(parseTime("01:30", est(1, 40)), Date.UTC(2026, 10, 2, 6, 30));
+	assert.equal(parseTime("09:00", est(1, 40)), local(2026, 11, 1, 9, 0));
+});
+
 test("resolveSchedule: one spec, bounds, the 7-day expiry, every's slots from its anchor", () => {
 	const now = local(2026, 5, 4, 10, 0);
 	assert.throws(() => resolveSchedule({}, now), /needs one of at/u);
@@ -239,9 +276,13 @@ const Hold = defineExtension({
 			description: "Waits until released",
 			parameters: obj({}),
 			replay: "safe",
-			execute: async () => {
+			execute: async (_args, _api, context) => {
 				hold.holding = true;
-				await new Promise<void>((resolve) => (hold.release = resolve));
+				// Esc stops it too.
+				await new Promise<void>((resolve) => {
+					hold.release = resolve;
+					context.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+				});
 				hold.holding = false;
 				return { output: [{ type: "text" as const, text: "held" }] };
 			},
@@ -430,6 +471,78 @@ test("a fire while busy waits in the queue until the run ends; the next one is s
 		assert.match(describeSchedules({ schedules: await s.records(), next: 2 }, clock.now), /s1 ci · every 1m · next \d\d:\d\d · 2 runs, 1 skipped/u);
 		await s.service.cancel(s.root, s.root.id, "ci", clock.now, context);
 		await until(async () => (await taskStatus(s.harness, record.taskId)) === "terminal", "the task to end");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("a fire waiting behind a run Esc stopped goes at the next fire; one waiting with the user's own queued prompt stays paused", async () => {
+	const clock = { now: START };
+	const s = await session(clock);
+	const queue = async () => (await s.harness.snapshot(Queue, s.root.id, context))?.items ?? [];
+	const stop = async () => {
+		await s.root.abort(context);
+		await until(async () => (await s.harness.snapshot(LiveDoc, s.root.id, context))?.runFailure?.reason === "aborted", "the stopped run");
+	};
+	try {
+		const { record } = await s.schedule("check ci", { every: "1m" }, "ci");
+		await s.root.submit({ type: "input", content: "work" }, context);
+		await until(() => hold.holding, "the run to hold");
+		s.advance(MINUTE + 1000);
+		await until(async () => (await queue()).length === 1, "the fire to wait for the run");
+		// Esc: a stopped run has no end that sends the queue, and the idle drain leaves it to the user's next prompt.
+		await stop();
+		assert.equal((await queue()).length, 1);
+		s.advance(MINUTE);
+		await until(async () => (await fires(s.root)).length === 1, "the next fire to send the waiting one");
+		await settled(s.harness, s.root);
+		const [fire] = await fires(s.root);
+		assert.equal((fire!.data as ScheduleNoteData).title, "schedule ci · run 1", "the waiting fire, in this one's place");
+		assert.equal(textOf(fire!.model?.[0]), "[expanded] check ci");
+		assert.deepEqual(await queue(), []);
+		const sent = (await s.records()).s1!;
+		assert.deepEqual([sent.fires, sent.runs, sent.skipped], [2, 1, 1]);
+
+		// With the user's own prompt queued as well, Esc pauses both until the user goes on.
+		await s.root.submit({ type: "input", content: "work" }, context);
+		await until(() => hold.holding, "the second run to hold");
+		s.advance(MINUTE);
+		await until(async () => (await queue()).length === 1, "the next fire to wait");
+		assert.equal(await enqueue(s.root, s.harness, "my own", "my own", clock.now, context), false);
+		await stop();
+		s.advance(MINUTE);
+		await until(async () => (await s.records()).s1!.skipped === 2, "the fire after");
+		assert.deepEqual(
+			(await queue()).map((item) => item.schedule ?? item.text),
+			["s1", "my own"],
+		);
+		assert.equal((await fires(s.root)).length, 1, "nothing sent past the user's paused prompt");
+		await s.service.cancel(s.root, s.root.id, "ci", clock.now, context);
+		await until(async () => (await taskStatus(s.harness, record.taskId)) === "terminal", "the task to end");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("a cron made in the fall-back hour's second pass fires at its next slot ahead, once, then sleeps to the one after", async () => {
+	// 01:20 EST on 2026-11-01, the second 01:20 that night.
+	const clock = { now: Date.UTC(2026, 10, 1, 6, 20) };
+	const s = await session(clock);
+	try {
+		const { record } = await s.schedule("quarter check", { cron: "*/15 * * * *" }, "quarter");
+		assert.equal(record.next, Date.UTC(2026, 10, 1, 6, 30), "01:30 EST, not 01:30 EDT an hour back");
+		await until(async () => (await taskStatus(s.harness, record.taskId)) === "sleeping", "the first sleep");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal((await s.records()).s1!.fires, 0, "nothing before its time");
+		s.advance(10 * MINUTE + 1000);
+		await until(async () => (await fires(s.root)).length === 1, "the fire");
+		await settled(s.harness, s.root);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const after = (await s.records()).s1!;
+		assert.deepEqual([after.fires, after.runs, after.next], [1, 1, Date.UTC(2026, 10, 1, 6, 45)]);
+		assert.equal((await fires(s.root)).length, 1, "once, not again and again");
+		assert.equal(await taskStatus(s.harness, record.taskId), "sleeping");
+		await s.service.clear(s.root, s.root.id, clock.now, context);
 	} finally {
 		await s.harness.close(context);
 	}
@@ -645,5 +758,52 @@ test("/schedule through openDurable: create, the agents panel, list, cancel, and
 		assert.equal(opened.view.current().activity.find((candidate) => candidate.kind === "schedule"), undefined, "gone from the panel");
 	} finally {
 		await opened.close();
+	}
+});
+
+test("openDurable: a fire past due at reopen waits for the SessionStart hooks' context, and a cancel stops one waiting there", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-schedule-start-"));
+	const go = join(cwd, "go");
+	mkdirSync(join(cwd, ".pi"));
+	// The project's file (other tests open sessions on this file's agent dir); the hook holds until the test lets it go.
+	const hook = `until [ -e "${go}" ]; do sleep 0.05; done; echo "start context"`;
+	writeFileSync(join(cwd, ".pi", "hooks.json"), JSON.stringify({ hooks: { SessionStart: [{ matcher: "", hooks: [{ type: "command", command: hook }] }] } }));
+	const first = await openDurable({ cwd, target: { kind: "new" } });
+	let due = 0;
+	try {
+		await first.controller.trust();
+		await first.controller.schedule("in 2s --name ping ping");
+		await first.controller.schedule("in 2s --name later later");
+		due = Date.now() + 2000;
+	} finally {
+		await first.close();
+	}
+	assert.ok(Date.now() < due, "closed before the fires were due");
+	await new Promise((resolve) => setTimeout(resolve, due - Date.now() + 200));
+	const second = await openDurable({ cwd, target: { kind: "continue" } });
+	try {
+		const kinds = () => second.view.current().conversation.entries.map((entry) => entry.kind);
+		// Both woke past due at the open, and neither goes before the hook is done; a cancel joins its fire's run, which
+		// stops waiting.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const cancelled = second.controller.schedule("cancel later").then(() => "cancelled");
+		const outcome = await Promise.race([cancelled, new Promise((resolve) => setTimeout(() => resolve("stuck"), 3000))]);
+		assert.equal(outcome, "cancelled", "a cancel stops a fire waiting for the hooks");
+		assert.deepEqual(
+			(await second.controller.schedules()).map((record) => [record.name, record.status, record.runs]),
+			[
+				["ping", "active", 0],
+				["later", "cancelled", 0],
+			],
+			"ping waits for the hook",
+		);
+		assert.ok(!kinds().includes(SCHEDULE_KIND));
+		writeFileSync(go, "");
+		await until(() => kinds().includes(SCHEDULE_KIND), "the fire once the hook is done");
+		const order = kinds().filter((kind) => kind === HOOK_KIND || kind === SCHEDULE_KIND);
+		assert.deepEqual(order, [HOOK_KIND, SCHEDULE_KIND], "the SessionStart context first");
+	} finally {
+		writeFileSync(go, "");
+		await second.close();
 	}
 });
