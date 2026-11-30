@@ -72,7 +72,7 @@ import {
 	setGoal,
 } from "./goals.ts";
 import { type Host, requireHarness } from "./host.ts";
-import { Hooks } from "./hooks.ts";
+import { Hooks, stripPromptContext } from "./hooks.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
 import { createResearch } from "./research.ts";
@@ -547,7 +547,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			cwd: location.cwd,
 			sessionId: location.id,
 			sessionDir: location.directory,
-			projectTrusted: () => resources.trusted,
+			projectTrusted: () => resources.commandsTrusted,
 			notice: (level, message) => mcpNotice(level, message),
 			approvals,
 		});
@@ -578,7 +578,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			registry,
 			cwd: location.cwd,
 			agentDir: resources.agentDir,
-			projectTrusted: () => resources.trusted,
+			projectTrusted: () => resources.commandsTrusted,
 			notice: (level, message) => mcpNotice(level, message),
 			providerToken: async (provider) => {
 				try {
@@ -1293,7 +1293,9 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const entry = entries.get(nodeId);
 			if (entry === undefined) throw new Error(`No such entry: ${nodeId}`);
 			const owner = (await opened.conversation(entry.conversationId, context))!;
-			const text = isInput(entry) ? inputText(entry) : undefined;
+			// Without a UserPromptSubmit hook's context: sending the text again runs the hook again.
+			const typed = isInput(entry) ? inputText(entry) : undefined;
+			const text = typed === undefined ? undefined : stripPromptContext(typed);
 			const target = text === undefined ? entry : await entryBefore(owner, entry.id);
 			const withText = <T extends object>(value: T) => (text === undefined ? value : { ...value, text });
 			if (target === undefined) {
@@ -1595,6 +1597,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					warnDefinitions();
 					await servers.reload();
 					hooks.reload();
+					// Trust was decided again: what appeared since the open in a project that had nothing to trust waits for /trust.
+					if (resources.undecided) notice("warning", "Project resources are not trusted yet; /trust loads them.");
 					notice(
 						"info",
 						`Reloaded: ${resources.skills.length} skills, ${resources.prompts.length} prompt templates, ${agents.all.length} agents, ${profiles.all.length} profiles, ${servers.servers.length} MCP servers, ${hooks.config.hooks.length} hooks.`,
@@ -1923,6 +1927,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			.recover(context)
 			.catch((error: unknown) => `A file restore was interrupted and could not be finished: ${error instanceof Error ? error.message : String(error)}`);
 		if (restored !== undefined) notice("warning", restored);
+		// Before recovered work resumes, which may ask at once.
+		approvals.onAsk = (request) => void hooks.notification(request.message, request.title);
 		// Recovered work from an interrupted turn continues now.
 		harness.resume();
 		requestDrain();
@@ -1942,7 +1948,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			if (pendingSwitches.has(id)) await promote(id);
 			return expandPrompt(to, text, false, within);
 		});
-		approvals.onAsk = (request) => void hooks.notification(request.message, request.title);
 		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.
 		// Prompts and Esc from `pi-durable follow` panes (a /tree branch opened beside this one in Rex) go to their branch.

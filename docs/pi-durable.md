@@ -21,7 +21,10 @@ wherever possible:
   the project's `.pi/skills` and `.agents/skills` up to the repository root, `skills`
   settings and packages. Project resources follow Pi's trust: a decision saved in
   `trust.json` (by `pi` or `/trust`), or trusted when the project has nothing that needs
-  trust. An undecided project loads untrusted, with a notice pointing at `/trust`.
+  trust. An undecided project loads untrusted, with a notice pointing at `/trust`. `/reload`
+  decides again on the project as it is then: resources that appeared since the open (a checkout,
+  a file a tool wrote) in a project that had nothing to trust make it undecided, where `pi` would
+  save trust for them.
 - **System prompt:** Pi's `buildSystemPromptSections()` with those skills and context files,
   re-read on every request, so `/reload` and `/trust` reach the next one. An `agency` section
   after the rules (`src/prompt.ts`) makes acting on the clear next step the default (watching
@@ -574,10 +577,14 @@ hooks and a warning. `timeout` is in seconds, 60 by default. `/reload` reads bot
 project's. Hooks that are identical commands for one event run once.
 
 **Security.** Hooks run arbitrary commands with the user's full environment, so the project's file is read only
-when the project is trusted, by the rules of `.pi/mcp.json` (a saved decision in pi's `trust.json`, made by `pi`
-or `/trust`). Pi's own list of project resources that need a decision does not know `hooks.json`, so
-`src/resources.ts` adds it: a project whose only resource is `.pi/hooks.json` is undecided, and untrusted, until
-`/trust`. `/hooks` names a project file that was not read.
+on a saved decision that trusts the project (pi's `trust.json`, made by `pi` or `/trust`), as is `.pi/mcp.json`,
+whose stdio servers are commands too (`PiResources.commandsTrusted`, `src/resources.ts`). Pi's own list of project
+resources that need a decision does not know `hooks.json`, so `src/resources.ts` adds it: a project whose only
+resource is `.pi/hooks.json` is undecided, and untrusted, until `/trust`. Having had nothing to trust when the
+session opened is no approval of either file appearing later (a checkout, or the model's own `write`): `/reload`
+decides again on the project as it is then, and the two files that run commands are not read on that implicit
+trust at all, so also not when one lands between that decision and the read. `/hooks` names a project file that
+was not read.
 
 **Events.**
 
@@ -597,9 +604,11 @@ or `/trust`). Pi's own list of project resources that need a decision does not k
   JSON on stdout: `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow" | "deny"
   | "ask", "permissionDecisionReason": "...", "updatedInput": {...}}}`, or the older `{"decision": "block" |
   "approve", "reason": "..."}`. The decisions of all matching hooks combine: deny over ask over allow. `ask` goes
-  to the approval dialog (`src/approvals.ts`) with the reason and the arguments, and is refused without one (no
-  TUI yet, or none any more). `updatedInput` replaces the arguments whole (as in Claude Code; the last hook in
-  file order that gives one wins) and Durable validates them again. The extension is installed right after the
+  to the approval dialog (`src/approvals.ts`) with the reason and the arguments the call would run with (a hook's
+  `updatedInput` included) as indented JSON, whole up to 200,000 characters (`APPROVAL_LIMIT`, a note says what is
+  cut), and is refused without one (no TUI yet, or none any more). `updatedInput` replaces the arguments whole (as
+  in Claude Code; the last hook in file order that gives one wins) and Durable validates them again; one that is
+  not an object denies the call, since running the original arguments is not what the hook asked for. The extension is installed right after the
   profile's (`pi-durable-capabilities`) and before everything else: `beforeTool` hooks run in extension order and
   the first block ends the chain, so a hook never runs for a call the profile refuses, and later `beforeTool`
   hooks (checkpoints capturing file pre-images) see the rewritten arguments. Nested calls (a code mode script's)
@@ -610,7 +619,9 @@ or `/trust`). Pi's own list of project resources that need a decision does not k
   reads `[warn] PostToolUse hook: ...` in the `<harness>` block after the output, and the output itself stays the
   tool's own, so truncation, the spill hook and a nested call's program see what the tool wrote. It fires for
   results the tool produced, errors included (`tool_response.is_error`); not for calls that never ran to a result
-  of their own (refused, invalid arguments, aborted, interrupted).
+  of their own (refused, invalid arguments, aborted, interrupted). `tool_input` is what the call ran with: Durable
+  hands `afterTool` the call as the model made it, so a PreToolUse rewrite is kept in the tool task's memo
+  `hooks.pre.input` and reported instead.
 - **`UserPromptSubmit`** fires where pi-durable expands a prompt's skills, templates and references and submits it
   (`prompt` in `src/runtime.ts`): the TUI's Enter and follow-up key, `/research`, `--prompt-file`, and prompts
   from `pi-durable follow` panes. `/queue <message>` fires it when the prompt is queued, with the user there to
@@ -700,29 +711,44 @@ a timeout, or a command that cannot start is a warning notice and does not block
 that guards something must fail closed itself). `systemMessage` in the JSON is shown as a notice, and
 `continue: false` (with `stopReason`) is read as the event's block: a denial, a blocked prompt, feedback after a
 tool; for Stop it lets the answer stand. At most 10,000
-characters of a hook's words reach the model (`MODEL_LIMIT`); 256 KB of stdout and of stderr are kept.
+characters of a hook's words reach the model (`MODEL_LIMIT`); 256 KiB of stdout and of stderr are kept.
+Exit 0's stdout that cannot be read fails closed (`readOutput`): stdout that starts as JSON (`{`) but is not a JSON
+object, or that passed 256 KiB and was cut (for `PreToolUse` whatever it was; elsewhere when it started as JSON or
+was blank so far), counts as a block with a message saying so, where the event can block: a denial, a blocked
+prompt, feedback after a tool, a Stop continuation, a declined manual compaction; for `SessionStart` a warning
+without context. Read as plain text, such output would drop the decision it carried (a denial with a long reason,
+an `updatedInput` holding a whole file) and the call would run as the model made it. `/hooks` lists the run as
+`unreadable output (blocking)`.
 
 **Across a crash and a reopen.** Hook commands are side effects, so a finished hook's outcome is memoized in the
 task that asked, and a replay reuses it: the tool task's memos for `PreToolUse` (by a digest of the arguments,
 with the approval's answer beside it) and `PostToolUse` (by a digest of the result), the hook task's for
 `Stop`/`SubagentStop`, the compaction's for `PreCompact`. That matters most for `PreToolUse`: Durable runs a
 call's whole `beforeTool` chain again on every wake before intent ("Gates", spec §7.2), and after a crash before
-the result is committed. The memo is written after the commands exit, so a hook cut off by a crash runs again:
-hooks should be idempotent. The host-side events have no task to memoize in: `UserPromptSubmit` runs before the
+the result is committed. Each command's result is memoized as it exits (under the event's memo name, a digest
+of the command; its stderr kept to `MODEL_LIMIT`), and the combined outcome once all have: a crash while a slow
+hook runs repeats only the hooks that had not finished, not a fast sibling's side effect. A hook cut off by a
+crash, or aborted, runs again: hooks should be idempotent. The host-side events have no task to memoize in: `UserPromptSubmit` runs before the
 prompt exists anywhere durable (a crash before the submission runs it again with the prompt), `SessionStart`
 runs at every open by definition, and a `compact` one lost to a crash is covered by the `resume` that follows.
 
 Tests (`tests/hooks.test.ts`) run fake hook commands against a Harness with a faux model: matchers and aliases,
 the parser's warnings, a denial by exit 2 (and the payload, environment and cwd the hook got) and by JSON, deny
 winning over allow, `updatedInput` rewriting the arguments, `ask` refused without a dialog and following it with
-one, PostToolUse feedback reaching the model and not firing for a denied call, UserPromptSubmit blocking and
+one, the dialog's message holding the rewritten arguments whole and `MessageBody` wrapping, scrolling, expanding
+and dropping escapes, unreadable output denying (a denial past 256 KiB, plain text past it, broken JSON, an
+`updatedInput` that is not an object) and blocking a prompt, objecting after a tool, continuing a Stop and only
+warning for SessionStart, PostToolUse getting the rewritten `tool_input`, PostToolUse feedback reaching the model
+and not firing for a denied call, UserPromptSubmit blocking and
 attaching context, a Stop hook continuing once and letting go on `stop_hook_active`, the order with `/goal` and
 `/queue`, the continuation cap, SubagentStop by agent, SessionStart context by source, PreCompact blocking a
 manual compaction and SessionStart `compact` after one that ran, a timeout killing the hook and its child, the
 runner (abort, failing exit, a background child, a missing cwd), untrusted project hooks ignored until trusted,
 a project with only `.pi/hooks.json` needing a trust decision, a reopen not running a finished hook again (its
-call parked at a later gate, the session closed and reopened), and Notification, SessionEnd and `/hooks`; and
-through `openDurable`, on a project's `.pi/hooks.json`: nothing runs before `/trust`, a blocked prompt reports
+call parked at a later gate, the session closed and reopened), a fast hook not run again when the session closes
+while its slow sibling runs, and Notification, SessionEnd and `/hooks`; and through `openDurable`: a project with
+nothing to trust at the open whose `.pi/hooks.json` and `.pi/mcp.json` appear later, read by `/trust` and not by
+`/reload`; on a project's `.pi/hooks.json`: nothing runs before `/trust`, a blocked prompt reports
 back (`submit` resolves false), a sent one carries the hook's context, SessionEnd hears the close's reason, and a
 reopened session and one `/new` opened get their `resume` and `clear` context.
 
@@ -1130,7 +1156,9 @@ login <provider>` covers OAuth; API keys go through `pi auth login`), `/settings
 
 Durable's coding tools (read, write, edit, bash) and the agent tools below. Durable tools get no UI, so a tool that must
 ask the user goes through `src/approvals.ts`: the TUI shows a yes/no list in place of the
-editor, and with no TUI every request is refused.
+editor, under the request's message in full (`MessageBody` in `src/tui.ts`: wrapped, never cut, its own escape
+sequences dropped; ten lines at a time, pgup/pgdn scroll, the expand key makes it most of the screen), and with no
+TUI every request is refused.
 
 **Secrets in commands** (`src/shell-env.ts`): pi-durable starts from an interactive zsh that exports API keys
 (`features/cli/secrets-env.nix`), and Durable's local environment hands all of `process.env` to every command. So
@@ -1389,8 +1417,8 @@ pi-durable is an MCP client (`src/mcp.ts`): pi's built-in MCP support (`dist/ext
 retries), the OAuth credential store and sign-in, the tool and resource adapters, the `mcp_servers` prompt section
 and the `/mcp` manager view. So it reads the same files as `pi`, and either can configure and sign in for both:
 
-- Servers: `<agent dir>/mcp.json` and, in a trusted project, `.pi/mcp.json` (`mcpServers`, the shape Claude Code
-  and Cursor use). `pi-durable mcp add|remove|list|login|logout` is pi's `pi mcp` on those files (its help still
+- Servers: `<agent dir>/mcp.json` and, in a project trusted by a saved decision (never by having had nothing to
+  trust at the open, see Hooks, Security), `.pi/mcp.json` (`mcpServers`, the shape Claude Code and Cursor use). `pi-durable mcp add|remove|list|login|logout` is pi's `pi mcp` on those files (its help still
   says `pi mcp`). After editing them, `/reload` (or `/trust` for the project file) applies the change: new servers
   connect in the background, removed ones close, changed ones start over, the rest are kept as they are (a server
   that failed with an unchanged config is not retried: `/mcp reconnect` does that).
@@ -1437,8 +1465,9 @@ need a sign-in are one warning notice. Server log messages go to `<agent dir>/mc
 
 **`/mcp`.** Bare, pi's manager in place of the editor: servers by what needs attention, then per server its
 transport, config file, how it authenticates and its state, with Sign in, Tools, Reconnect, Sign out, Exposure,
-Disable (and Enable/Disable in this project for a global server). Changes are saved to the `mcp.json` that
-defines (or overrides) the server. `/mcp login|logout|reconnect [server]` act directly once the startup
+Disable (and Enable/Disable in this project for a global server, offered once a saved decision trusts the
+project, whose `.pi/mcp.json` it writes). Changes are saved to the `mcp.json` that defines (or overrides) the
+server. `/mcp login|logout|reconnect [server]` act directly once the startup
 connections settled: only `login` and an ambiguous unnamed choice open the view; `logout` answers with a notice
 and `reconnect` runs in the background and notices its outcome. `/mcp status` is one notice with every server's
 state.

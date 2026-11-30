@@ -1,7 +1,8 @@
 // User hooks: shell commands the user configures in `hooks.json` (Claude Code's format, so a block from its settings can
 // be pasted in) that run at points of the agent loop and may refuse a tool call, rewrite its arguments, add context, or
-// send the agent back to work. Each event maps onto a Durable hook; the commands' outcomes are memoized in the task
-// that asked, so a replay after a crash reuses a finished hook's decision instead of running it again.
+// send the agent back to work. Each event maps onto a Durable hook; each command's outcome is memoized in the task
+// that asked as soon as it exits, so a replay after a crash reuses a finished hook's decision instead of running it
+// again, also while a sibling hook was still running.
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -68,6 +69,10 @@ const CAPTURE_LIMIT = 256 * 1024;
 const EXIT_DRAIN_MS = 250;
 /** How much of a tool's output a PostToolUse hook is given. */
 const RESPONSE_LIMIT = 100_000;
+/** How much of a call's arguments a PreToolUse hook's `ask` shows; the dialog scrolls. */
+const APPROVAL_LIMIT = 200_000;
+/** The tool task's memo of the arguments a PreToolUse hook gave the call, which PostToolUse reports. */
+const RAN_WITH = "hooks.pre.input";
 
 /**
  * Claude Code's names for Durable's tools, so a matcher written for it (`Edit|Write`, `Bash`) finds them. Tools Claude
@@ -275,6 +280,8 @@ export type HookRun = {
 	/** Why it could not be started. */
 	readonly error?: string;
 	readonly durationMs: number;
+	/** It printed more than the capture keeps: `stdout` is cut. */
+	readonly stdoutOverflow: boolean;
 };
 
 /**
@@ -288,7 +295,7 @@ export function runHookCommand(
 ): Promise<HookRun> {
 	return new Promise((resolve) => {
 		const started = Date.now();
-		const none = { exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false } as const;
+		const none = { exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, stdoutOverflow: false } as const;
 		if (options.signal?.aborted === true) return resolve({ ...none, aborted: true, durationMs: 0 });
 		let child: ReturnType<typeof spawn>;
 		try {
@@ -303,6 +310,7 @@ export function runHookCommand(
 		}
 		let stdout = "";
 		let stderr = "";
+		let stdoutOverflow = false;
 		let exitCode: number | null = null;
 		let timedOut = false;
 		let aborted = false;
@@ -343,12 +351,14 @@ export function runHookCommand(
 				aborted,
 				...(failure === undefined ? {} : { error: failure }),
 				durationMs: Date.now() - started,
+				stdoutOverflow,
 			});
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		child.stdout?.setEncoding("utf-8");
 		child.stderr?.setEncoding("utf-8");
 		child.stdout?.on("data", (chunk: string) => {
+			if (stdout.length + chunk.length > CAPTURE_LIMIT) stdoutOverflow = true;
 			if (stdout.length < CAPTURE_LIMIT) stdout += chunk.slice(0, CAPTURE_LIMIT - stdout.length);
 		});
 		child.stderr?.on("data", (chunk: string) => {
@@ -372,8 +382,79 @@ export function runHookCommand(
 	});
 }
 
-/** One hook's run, with its stdout as JSON when it printed an object and exited 0. */
-type Finished = { readonly hook: ConfiguredHook; readonly run: HookRun; readonly json?: Record<string, unknown> };
+/**
+ * One hook's run, with its stdout as JSON when it printed an object and exited 0, or why that output could not be read
+ * (`unreadable`), which counts as a block wherever the event can block.
+ */
+type Finished = {
+	readonly hook: ConfiguredHook;
+	readonly run: HookRun;
+	readonly json?: Record<string, unknown>;
+	readonly unreadable?: string;
+};
+
+/**
+ * Exit 0's stdout: JSON when it is an object, else plain text, except output that may hold a decision nobody can read:
+ * cut at the capture limit (for PreToolUse whatever it was; elsewhere when it may have been JSON), or starting as JSON
+ * without being an object. Read as plain text, such output would drop what it carried, a denial with a long reason or
+ * an `updatedInput` with a whole file, and the call would run as it was: it fails closed instead.
+ */
+function readOutput(hook: ConfiguredHook, run: HookRun): Pick<Finished, "json" | "unreadable"> {
+	if (run.exitCode !== 0 || run.error !== undefined || run.timedOut || run.aborted) return {};
+	const head = run.stdout.trimStart();
+	// Their output is not read.
+	const ignored = hook.event === "SessionEnd" || hook.event === "Notification";
+	const unreadable = (why: string) =>
+		ignored ? {} : { unreadable: `${hook.event} hook (${short(hook.command, 60)}) ${why}: its answer cannot be read` };
+	if (run.stdoutOverflow) {
+		if (hook.event === "PreToolUse" || head === "" || head.startsWith("{")) {
+			return unreadable(`printed more than ${CAPTURE_LIMIT / 1024} KiB to stdout, which was cut`);
+		}
+		return {};
+	}
+	if (!head.startsWith("{")) return {};
+	try {
+		const parsed: unknown = JSON.parse(run.stdout);
+		if (isRecord(parsed)) return { json: parsed };
+	} catch {
+		// Below.
+	}
+	return unreadable("printed stdout that starts as JSON but is not a JSON object");
+}
+
+/** A finished hook as its memo keeps it: what combining the results reads, its stderr bounded. */
+type StoredRun = {
+	exitCode: number | null;
+	stderr: string;
+	timedOut: boolean;
+	aborted: boolean;
+	error?: string;
+	json?: JsonObject;
+	unreadable?: string;
+};
+
+function storeRun(finished: Finished): StoredRun {
+	const { run, json, unreadable } = finished;
+	return {
+		exitCode: run.exitCode,
+		stderr: run.stderr.slice(0, MODEL_LIMIT),
+		timedOut: run.timedOut,
+		aborted: run.aborted,
+		...(run.error === undefined ? {} : { error: run.error }),
+		...(json === undefined ? {} : { json: json as JsonObject }),
+		...(unreadable === undefined ? {} : { unreadable }),
+	};
+}
+
+function restoreRun(hook: ConfiguredHook, stored: StoredRun): Finished {
+	const { json, unreadable, ...run } = stored;
+	return {
+		hook,
+		run: { ...run, stdout: "", durationMs: 0, stdoutOverflow: false },
+		...(json === undefined ? {} : { json }),
+		...(unreadable === undefined ? {} : { unreadable }),
+	};
+}
 
 /** A run `/hooks` lists. */
 export type HookRunRecord = {
@@ -436,6 +517,10 @@ export function combinePreToolUse(all: readonly Finished[]): PreDecision {
 			take("deny", complaint(finished));
 			continue;
 		}
+		if (finished.unreadable !== undefined) {
+			take("deny", finished.unreadable);
+			continue;
+		}
 		const json = finished.json;
 		if (json === undefined) continue;
 		if (json.continue === false) {
@@ -448,7 +533,10 @@ export function combinePreToolUse(all: readonly Finished[]): PreDecision {
 			take(asked, text(output?.permissionDecisionReason) ?? text(json.reason));
 		} else if (json.decision === "block") take("deny", text(json.reason));
 		else if (json.decision === "approve") take("allow", text(json.reason));
-		if (isRecord(output?.updatedInput)) input = output.updatedInput as JsonObject;
+		if (output?.updatedInput === undefined) continue;
+		// Arguments the hook meant to replace and that cannot replace them: running the original call is not what it asked.
+		if (isRecord(output.updatedInput)) input = output.updatedInput as JsonObject;
+		else take("deny", `PreToolUse hook (${short(finished.hook.command, 60)}) gave an updatedInput that is not an object of arguments`);
 	}
 	const reason = decision === "none" ? undefined : reasons[decision]!.join("\n");
 	return {
@@ -473,6 +561,10 @@ export function combinePostToolUse(all: readonly Finished[]): PostFeedback {
 			object(complaint(finished));
 			continue;
 		}
+		if (finished.unreadable !== undefined) {
+			object(finished.unreadable);
+			continue;
+		}
 		const json = finished.json;
 		if (json === undefined) continue;
 		if (json.continue === false) object(text(json.stopReason) ?? "a hook asked to stop");
@@ -490,6 +582,10 @@ export function combinePrompt(all: readonly Finished[], event: "UserPromptSubmit
 	for (const finished of all.filter(spoke)) {
 		if (finished.run.exitCode === 2) {
 			blocks.push(complaint(finished));
+			continue;
+		}
+		if (finished.unreadable !== undefined) {
+			blocks.push(finished.unreadable);
 			continue;
 		}
 		const json = finished.json;
@@ -514,6 +610,7 @@ export function combineBlock(all: readonly Finished[], yielding: boolean): strin
 	const reasons: string[] = [];
 	for (const finished of all.filter(spoke)) {
 		if (finished.run.exitCode === 2) reasons.push(complaint(finished));
+		else if (finished.unreadable !== undefined) reasons.push(finished.unreadable);
 		else if (finished.json?.continue === false) {
 			if (yielding) return undefined;
 			reasons.push(text(finished.json.stopReason) ?? "a hook asked to stop");
@@ -586,6 +683,8 @@ export function isStopContinuation(entry: EntryRecord): boolean {
 }
 /** Context a UserPromptSubmit hook attached to a prompt; the transcript shows only that it is there. */
 export const PROMPT_CONTEXT = /\n\n\[UserPromptSubmit hook\]\n[\s\S]*$/u;
+/** A sent prompt without what a UserPromptSubmit hook attached: the text to put back in the editor, which sends it again. */
+export const stripPromptContext = (sent: string): string => sent.replace(PROMPT_CONTEXT, "");
 
 export interface HooksOptions {
 	readonly agentDir: string;
@@ -663,16 +762,25 @@ export class Hooks {
 		};
 	}
 
-	/** Run an event's hooks side by side and record them; failures that do not block become warnings. */
+	/**
+	 * Run an event's hooks side by side and record them; failures that do not block become warnings. With `memo`, each
+	 * hook's result is memoized in the asking task as that hook finishes, and a hook whose result is there is not run
+	 * again: a crash while a slow hook runs repeats only the hooks that had not finished.
+	 */
 	async #run(
 		event: HookEvent,
 		hooks: readonly ConfiguredHook[],
 		fields: Record<string, unknown>,
 		who: Who,
-		signal?: AbortSignal,
-		/** A bound on each hook's time besides its own. */
-		limitMs?: number,
+		options: {
+			signal?: AbortSignal | undefined;
+			/** A bound on each hook's time besides its own. */
+			limitMs?: number;
+			/** Where the results go: the asking task's memos, under `prefix` and a digest of each command. */
+			memo?: { api: Pick<HookApi, "memo">; prefix: string; context: Context };
+		} = {},
 	): Promise<Finished[]> {
+		const { signal, limitMs, memo } = options;
 		const { sessionId, sessionDir, cwd: project, notice } = this.#options;
 		const payload = JSON.stringify({
 			session_id: sessionId,
@@ -695,18 +803,24 @@ export class Hooks {
 		};
 		return Promise.all(
 			hooks.map(async (entry): Promise<Finished> => {
+				const name = `${memo?.prefix}.hook.${digest(entry.command)}`;
+				if (memo !== undefined) {
+					const stored = await memo.api.memo<StoredRun>(name, memo.context);
+					if (stored !== undefined) return restoreRun(entry, stored);
+				}
 				const timeoutMs = limitMs === undefined ? entry.timeoutMs : Math.min(entry.timeoutMs, limitMs);
 				const run = await runHookCommand(entry.command, payload, { cwd: who.cwd, env, timeoutMs, ...(signal === undefined ? {} : { signal }) });
-				let json: Record<string, unknown> | undefined;
-				if (run.exitCode === 0 && run.stdout.trimStart().startsWith("{")) {
+				const finished: Finished = { hook: entry, run, ...readOutput(entry, run) };
+				// An aborted hook did not finish: a rerun runs it again.
+				if (memo !== undefined && !run.aborted) {
 					try {
-						const parsed: unknown = JSON.parse(run.stdout);
-						if (isRecord(parsed)) json = parsed;
-					} catch {
-						// Not JSON after all: plain output.
+						await memo.api.memo<StoredRun>(name, storeRun(finished), memo.context);
+					} catch (error) {
+						// Closing rejects later commits; the hook runs again after the reopen.
+						if (signal?.aborted !== true) throw error;
 					}
 				}
-				const finished: Finished = { hook: entry, run, ...(json === undefined ? {} : { json }) };
+				const json = finished.json;
 				const said = text(json?.systemMessage);
 				if (said !== undefined) notice("info", `Hook ${event}: ${short(said, 400)}`);
 				const failed = run.error !== undefined
@@ -734,9 +848,11 @@ export class Hooks {
 					? "aborted"
 					: run.exitCode === 2
 						? "exit 2 (blocking)"
-						: run.exitCode === 0
-							? decision ?? (json?.continue === false ? "stop" : "ok")
-							: `exit ${run.exitCode ?? "signal"}`;
+						: finished.unreadable !== undefined
+							? "unreadable output (blocking)"
+							: run.exitCode === 0
+								? decision ?? (json?.continue === false ? "stop" : "ok")
+								: `exit ${run.exitCode ?? "signal"}`;
 		this.#recent = [
 			...this.#recent,
 			{
@@ -770,7 +886,7 @@ export class Hooks {
 			if (decided === undefined) {
 				const who = await this.#who(api, api.conversationId, context);
 				const fields = { tool_name: call.name, tool_input: call.arguments, tool_use_id: call.id };
-				const finished = await this.#run("PreToolUse", hooks, fields, who, signal);
+				const finished = await this.#run("PreToolUse", hooks, fields, who, { signal, memo: { api, prefix: key, context } });
 				stopIfAborted(signal);
 				decided = await api.memo<PreDecision>(key, combinePreToolUse(finished), context);
 			}
@@ -779,14 +895,17 @@ export class Hooks {
 				let allowed = await api.memo<boolean>(`${key}.ask`, context);
 				if (allowed === undefined) {
 					const approvals = this.#options.approvals;
-					const shown = JSON.stringify(decided.input ?? call.arguments);
+					// What runs when allowed, in full: a shortened view could hide the part of the arguments that matters.
+					const shown = JSON.stringify(decided.input ?? call.arguments, null, 2);
+					const cut = shown.length > APPROVAL_LIMIT ? `\n[${shown.length - APPROVAL_LIMIT} more characters not shown]` : "";
+					const reason = decided.reason ?? "A PreToolUse hook asks to confirm this call.";
 					const answer =
 						approvals === undefined
 							? false
 							: await approvals.request(
 									{
 										title: `A hook asks: allow ${call.name}?`,
-										message: `${decided.reason ?? "A PreToolUse hook asks to confirm this call."} ${short(shown, 300)}`,
+										message: `${reason}\n\n${call.name} with ${decided.input === undefined ? "" : "the hook's "}arguments:\n${shown.slice(0, APPROVAL_LIMIT)}${cut}`,
 									},
 									context,
 								);
@@ -797,7 +916,10 @@ export class Hooks {
 					return { block: `PreToolUse hook asked for confirmation, which was not given${decided.reason === undefined ? "" : `: ${decided.reason}`}` };
 				}
 			}
-			return decided.input === undefined ? undefined : { arguments: decided.input };
+			if (decided.input === undefined) return undefined;
+			// Durable hands `afterTool` the call as the model made it; PostToolUse reports what ran.
+			await api.memo<JsonObject>(RAN_WITH, decided.input, context);
+			return { arguments: decided.input };
 		};
 
 		const postTool = async (call: ToolHookCall, result: ToolExecutionResult, api: HookApi, context: Context) => {
@@ -817,7 +939,7 @@ export class Hooks {
 				const who = await this.#who(api, api.conversationId, context);
 				const fields = {
 					tool_name: call.name,
-					tool_input: call.arguments,
+					tool_input: (await api.memo<JsonObject>(RAN_WITH, context)) ?? call.arguments,
 					tool_use_id: call.id,
 					tool_response: {
 						output: output.slice(0, RESPONSE_LIMIT),
@@ -825,7 +947,7 @@ export class Hooks {
 						...(output.length > RESPONSE_LIMIT ? { truncated: true } : {}),
 					},
 				};
-				const finished = await this.#run("PostToolUse", hooks, fields, who, signal);
+				const finished = await this.#run("PostToolUse", hooks, fields, who, { signal, memo: { api, prefix: key, context } });
 				stopIfAborted(signal);
 				feedback = await api.memo<PostFeedback>(key, combinePostToolUse(finished), context);
 			}
@@ -871,7 +993,8 @@ export class Hooks {
 							? message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("")
 							: "";
 						const fields = { stop_hook_active: streak > 0, last_assistant_message: last.slice(0, RESPONSE_LIMIT) };
-						const finished = await this.#run(event, found.hooks, fields, found.who, runtime.signal);
+						const memos = { api: runtime, prefix: `hooks.stop.${event}`, context };
+						const finished = await this.#run(event, found.hooks, fields, found.who, { signal: runtime.signal, memo: memos });
 						stopIfAborted(runtime.signal);
 						memo = await runtime.memo<StopMemo>("hooks.stop", { reason: combineBlock(finished, true) ?? null }, context);
 					}
@@ -925,7 +1048,8 @@ export class Hooks {
 						if (memo === undefined) {
 							const who = await this.#who(api, api.conversationId, context);
 							const fields = { trigger, custom_instructions: compaction.instructions ?? "" };
-							const finished = await this.#run("PreCompact", hooks, fields, who, signal);
+							const memos = { api, prefix: "hooks.precompact", context };
+							const finished = await this.#run("PreCompact", hooks, fields, who, { signal, memo: memos });
 							stopIfAborted(signal);
 							memo = await api.memo<{ blocked: string | null }>("hooks.precompact", { blocked: combineBlock(finished, false) ?? null }, context);
 						}
@@ -986,10 +1110,12 @@ export class Hooks {
 			if (hooks.length === 0) return;
 			const who = await this.#who(reader, conversation.id, context);
 			const finished = await this.#run("SessionStart", hooks, { source }, who);
-			for (const each of finished) {
-				if (each.run.exitCode === 2) this.#options.notice("warning", `SessionStart hook: ${short(complaint(each), 400)}`);
+			// SessionStart cannot block: exit 2 and output that could not be read are warnings, and add no context.
+			const blocked = (each: Finished) => each.run.exitCode === 2 || each.unreadable !== undefined;
+			for (const each of finished.filter(blocked)) {
+				this.#options.notice("warning", `SessionStart hook: ${short(each.unreadable ?? complaint(each), 400)}`);
 			}
-			const said = combinePrompt(finished.filter((each) => each.run.exitCode !== 2), "SessionStart").context;
+			const said = combinePrompt(finished.filter((each) => !blocked(each)), "SessionStart").context;
 			if (said === undefined) return;
 			const data: HookNoteData = { event: "SessionStart", title: `SessionStart hook (${source})`, text: said };
 			const draft: SubmissionDraft = {
@@ -1062,7 +1188,7 @@ export class Hooks {
 		try {
 			const hooks = this.#matching("SessionEnd", [reason]);
 			if (hooks.length === 0) return;
-			await this.#run("SessionEnd", hooks, { reason }, { cwd: this.#options.cwd, subagent: false }, undefined, SESSION_END_MS);
+			await this.#run("SessionEnd", hooks, { reason }, { cwd: this.#options.cwd, subagent: false }, { limitMs: SESSION_END_MS });
 		} catch {
 			// Closing goes on.
 		}
