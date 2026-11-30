@@ -761,12 +761,18 @@ removed its undo and Antigravity's CLI rewinds only the chat, so restoring the f
 **What is tracked.** Calls of `write` and `edit`, the only Durable coding tools that change files, whoever issues them
 (the model, a code mode script). Not tracked: anything a command does through `bash`, the user's own `!` commands, MCP
 tools, and edits made outside pi-durable; the selector and every restore notice say so. A file larger than 10 MB
-(`MAX_FILE_BYTES`), a directory in a file's place, or a file that cannot be read is recorded as untracked with its
-reason and a warning notice, and never restored.
+(`MAX_FILE_BYTES`), a directory in a file's place, anything that is not a regular file (a FIFO, a socket, a device:
+never opened, since a read of one can wait forever, also behind a symbolic link, whose target is looked at first), or
+a file that cannot be read is recorded as untracked with its reason and a warning notice, and never restored. Calls on
+a file after it became untracked are counted (`uncounted`), so a rewind names it only when something happened to it
+after the message rewound to.
 
 **Capture.** One Durable extension (`pi-durable-checkpoints`) with two hooks on the tool task. It is installed after
 every extension that may rewrite a call's arguments (the profile's hook, user hooks) and right before the spill
-extension, so its `beforeTool` sees the arguments the tool runs with.
+extension, so its `beforeTool` sees the arguments the tool runs with. A second, tiny one (`captureReset`,
+`pi-durable-checkpoints-reset`) is installed before every other hook, the profile's included: its `beforeTool` drops
+the capture a crashed attempt of the same call left, so every pass of a call starts without one even when a later hook
+refuses, parks or is stopped in.
 
 - `beforeTool` resolves the call's `path` as the tool will (then canonically, as Durable's file mutation queue keys
   files, so one file reached through a symlinked directory has one history), reads the file through the conversation's
@@ -776,13 +782,30 @@ extension, so its `beforeTool` sees the arguments the tool runs with.
   so a rerun after a crash records what is there then, and it never runs once the tool may have written.
 - `afterTool` runs on every result the tool task writes, also an abort's or an interruption's. It reads the file again,
   stores that blob, and in one commit removes the capture and writes the change into `pi-durable.files`. A call that
-  failed or wrote the same content leaves no history.
-- A capture that fails (an unreadable environment, a commit refused while closing) is a warning notice; the edit is not
-  refused because its checkpoint failed.
+  left the file holding what it found (it failed before writing, or wrote the same content) leaves no history; a
+  failed call that did write is recorded like any other. A result the Harness wrote without running the tool
+  (`blocked`, `invalid_arguments`, `tool_unavailable`, `abandoned`) only drops the capture: whatever the file holds
+  then is not the call's doing.
+- A call a crash cut off (`interrupted`, `restart_limit`, or no result hook at all) is settled at the next open, after
+  whatever was done to the file while the session was down. If the file is as the call found it, nothing is recorded;
+  if it holds exactly what a `write` was to write, that is recorded; anything else is recorded as a change whose
+  result is unknown (`current: "unknown"`, `UNKNOWN`), so a rewind takes the file as changed outside and asks. The
+  same when the file's environment is gone (a sandbox removed since): that one change is unread, the file stays
+  tracked.
+- A capture that fails (an unreadable environment, a commit refused while closing) is a warning notice and removes the
+  call's capture, so none of an earlier pass stands in; the edit is not refused because its checkpoint failed.
+- Not serialized with the tool: Durable's file mutation queue is not exported and a hook runs before the tool takes
+  its slot. Two calls on one file at the same time (main and a subagent sharing its checkout) can both record the same
+  pre-image, so the state between their writes is in no history; a rewind to before both still restores the right
+  content.
 
 **Blobs.** Contents live on this machine in `<session dir>/file-history/<sha256>`, also for files in a sandbox:
-content-addressed, so a version is stored once however often it recurs, written through a rename, mode 0600 in a 0700
-directory since edited files can hold secrets. Nothing prunes them: they go when the session directory goes (a
+content-addressed, so a version is stored once however often it recurs, mode 0600 in a 0700 directory since edited
+files can hold secrets. A blob is written to a temp file, flushed (`fsync`), renamed into place, and the directory
+flushed, all before the commit that names it, so a power loss cannot leave a capture without its content. A blob
+already there is kept only at its full size (a shorter one, torn before blobs were flushed, is written again), and
+every read checks the content against its name: a restore refuses a missing or damaged blob for that one file, which
+is kept as it is and reported, and goes on with the rest. Nothing prunes them: they go when the session directory goes (a
 session nobody wrote to is deleted on close; others stay until removed by hand). The cost is one copy of every
 version of every edited file, pre-image and post-image, so about the sum of the sizes of all versions the agent
 produced, plus each file's original; `du -sh <session dir>/file-history` shows it.
@@ -807,8 +830,10 @@ after the latest change; a hash names a blob and `null` means the file does not 
 - A code-only restore is itself recorded as a change of each file it wrote (the content it replaced joins `before`),
   so a later rewind to a message between the restore's target and now finds the state there: rewinding back and then
   forward again works.
-- The document takes one small delta per change and a full base every 128 deltas; bases of a rewindable document are
-  never reclaimed, and each holds every file's list, so they are kept few.
+- The document takes one small delta per change and a full base every 512 deltas. Bases of a rewindable document are
+  never reclaimed and each holds every file's whole list, so their total grows with the square of the number of
+  changes: about 65 bytes a change in each base, so n changes store about n² / 16 bytes of bases (1 MB at 4,000
+  changes, 100 MB at 40,000). Hence few bases; a document per file would make it linear and is not done.
 
 **Subagents.** A subagent without isolation works in its parent's directory, so each of its changes is written into its
 own document and, in the same commit, into every ancestor's up to the first conversation with its own worktree or
@@ -818,9 +843,11 @@ The changes land in the parent's history in commit order with its own, so rewind
 worktree or a sandbox changes its own checkout and is outside its parent's rewind: its work comes back as a git branch.
 
 **`/rewind`** is a session command. It opens pi's tree selector under the `/fork` header (`branchTree`) on a chain of
-the shown conversation's user messages (`pi.user` entries of its visible history, inherited ones included), the newest
-selected, each labelled with how many tracked files changed after it (`2 files changed`; the label editor is off
-here). Enter on a message offers, for the state just before it:
+the shown conversation's user messages (`pi.user` entries of its visible history, inherited ones included; a Stop
+hook's continuation, which nobody typed, is not one), the newest selected, each labelled with how many tracked files
+changed after it (`2 files changed`; the label editor is off here). A message is shown, named in notices and put in
+the editor as typed: without the context a UserPromptSubmit hook attached to it. Enter on a message offers, for the
+state just before it:
 
 - **Restore code and conversation**: the branch `/fork` would continue on (the one ending just before the message,
   else a fork there), shown, with the message's text in the editor, and the files restored. The original conversation
@@ -831,10 +858,20 @@ here). Enter on a message offers, for the state just before it:
   the transcript shows it as a collapsed `files restored` card.
 
 With no tracked file changed after the message only the conversation is offered. `/rewind` is refused in a subagent's
-conversation (its edits are in its parent's history), and a restore of files is refused while the conversation has a
-run or one of its background subagents works: files are not restored under a working agent. A branch made by `/fork` alone, or the
-original after a rewind onto a branch, has a history that no longer matches the disk; rewinding there finds the
-differences as outside changes and asks.
+conversation (its edits are in its parent's history). A branch made by `/fork` alone, or the original after a rewind
+onto a branch, has a history that no longer matches the disk; rewinding there finds the differences as outside changes
+and asks.
+
+**Nobody at work.** Files are not restored under a working agent. A restore is refused, with nothing changed, while
+any conversation whose tools work in the same place has a run (`workingInCheckout`: the same sandbox or this machine,
+and the same working directory, read from `pi-durable.identity`, the sandbox documents and `pi.agent`'s `cwd`), or
+while a `!` command runs. That covers the conversation itself, main while a branch is rewound, sibling branches, swarm
+members on the shared checkout, and a background subagent's children; a subagent or member in its own worktree or
+sandbox works elsewhere and does not count. It is asked three times (`CheckpointOptions.working`): before a restore
+is planned, after the dialog below (which waits for the user while prompts queue, schedules fire and subagents
+report), and once more after the branch of a code-and-conversation rewind was made (the refusal then names that
+branch). A run that starts in the moment between the last check and a write is covered by the next paragraph's
+re-read.
 
 Double Esc is not bound to it. Pi has a `doubleEscapeAction` setting (`tree`, `fork` or `none`) for double Escape
 with an empty editor, so the key belongs to that setting, which pi-durable does not implement, and Esc here aborts
@@ -843,21 +880,34 @@ the run.
 **Safety.** A restore first reads every file it would change (storing what it finds as a blob, so what an overwrite
 replaces is still in the file history). A file already as wanted is left alone; one whose content is what the history
 last recorded is restored; any other was changed outside this conversation (by the user, a shell command, another
-conversation). Those are listed in a dialog (`Approvals.choose`, a list in place of the editor as approvals are):
-overwrite them, keep them and restore the rest, or cancel. Without a dialog (no TUI) the restore is refused and nothing
-is touched; dismissing the dialog cancels. Restoring a file that did not exist deletes it (directories the agent's
-write created stay). Files tracked in another environment than the conversation's current one (the session's sandbox
-was attached or detached since) are listed as not restored.
+conversation, a call a crash cut off). Those are listed in a dialog (`Approvals.choose`, a list in place of the editor
+as approvals are): overwrite them, keep them and restore the rest, or cancel. Without a dialog (no TUI) the restore is
+refused and nothing is touched; dismissing the dialog cancels. Restoring a file that did not exist deletes it
+(directories the agent's write created stay). Files tracked in another environment than the conversation's current
+one (the session's sandbox was attached or detached since) are listed as not restored.
+
+Each file is read again right before its write, however long ago the plan was made, and that read is stored as a blob
+too. A file that is by then neither as planned nor as wanted was saved meanwhile (the user fixing it while the dialog
+was open, a run that just started): it is kept and reported as `changed since the restore was planned, kept`, and
+what it held is in the file history. The blob is read and checked before the file is touched. The write replaces the
+file in place (through `ExecutionEnv.writeFile`, then `flushFile`), not through a temp file and a rename, which the
+`ExecutionEnv` could do but only by losing the file's mode (an executable script), its hard links and its inode; the
+torn file a crash in the middle of a write leaves is handled by the plan instead (below).
 
 **Crash and reopen.** The capture's two commits bracket the tool call: a crash before intent reruns `beforeTool`, a
 crash during the call ends it with Durable's `interrupted` result, whose `afterTool` records what the file holds, and
-the capture's removal and the history's change are one commit, so nothing is recorded twice. A capture whose call
-never recorded a result (cut off past Durable's restart limit, where hooks are skipped) is settled on the next open
-from what the file holds then. A restore writes its plan (the files, what each should hold, what each held when
-planned) to the session document `pi-durable.restore` before the first write, and one commit records the outcome
-(the histories' new contents, the model's entry) and removes the plan. On reopen, before recovered work resumes,
-`Checkpoints.recover` finishes a plan still there: a file already as wanted is done, one still as planned is written,
-one changed meanwhile is kept and named, and a warning notice says what was done and where its branch is. A crash
+the capture's removal and the history's change are one commit, so nothing is recorded twice. A crash between the
+capture's commit and the call's intent leaves a capture behind; the rerun drops it first (`captureReset`), so a rerun
+that is then refused, stopped or fails to capture records nothing in its name. A capture whose call never recorded a
+result (cut off past Durable's restart limit, where hooks are skipped) is settled on the next open as a cut-off call
+(Capture, above). A restore writes its plan (the files, what each should hold, what each held when planned) to the
+session document `pi-durable.restore` before the first write, and one commit records the outcome (the histories' new
+contents, the model's entry) and removes the plan. Around each write the plan names the file being written
+(`writing`, set by a commit before the write and cleared by one after the flush). On reopen, before recovered work
+resumes, `Checkpoints.recover` finishes a plan still there: a file already as wanted is done, one still as planned is
+written, the one named in `writing` is written again whatever it holds (the crash cut its write short, and its old
+content is a blob; an edit made to that one file while the session was down goes to the file history with it), any
+other changed meanwhile is kept and named, and a warning notice says what was done and where its branch is. A crash
 between making the branch and writing the plan leaves an empty branch and untouched files.
 
 Tests (`tests/checkpoints.test.ts`) run a Harness with the coding tools, the orchestration and the checkpoint hooks on
@@ -868,8 +918,14 @@ branch rewinding through inherited history, a plain fork starting with its fork 
 refused without a dialog and then cancelled, kept and overwritten, a non-isolated subagent's edit restored by main's
 rewind (and `sharers` stopping at a worktree), a file too large to keep, a restore cut off after its first write and
 finished on reopen with a file changed meanwhile reported, a call cut off after its write recorded by its `interrupted`
-result on reopen, a leftover capture settled, the capture seeing arguments an
-earlier hook rewrote, capture and restore inside an sbx sandbox (the fake provider), and `/rewind` through `openDurable`.
+result on reopen (and with its result unknown when the file was edited before the reopen), a leftover capture and one
+whose environment is gone settled as unknown and asked about, the capture seeing arguments an
+earlier hook rewrote, capture and restore inside an sbx sandbox (the fake provider), files saved while the dialog was
+open kept and stored, a write cut short rewritten on reopen, a damaged blob refused for its file alone and repaired by
+the next `put`, a run starting during the dialog refusing the restore while one in another directory does not, a
+crashed attempt's capture not becoming history when the rerun is stopped in an earlier hook, refused, or fails to
+capture, a FIFO (direct and behind a link) skipped unread, a hooked prompt offered and drafted as typed with a Stop
+continuation left out, an untracked file named only when touched since, and `/rewind` through `openDurable`.
 
 ## Trace
 
