@@ -1,5 +1,5 @@
 // Git plumbing for seeding sandboxes and pulling their branches back: local
-// commands and the scripts run on the sandbox. seed.ts drives them.
+// commands and the scripts run on the sandbox. core.ts drives them.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
@@ -51,36 +51,38 @@ export interface ResolvedRepo {
   label: string;
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024 });
+// `env` is a local git command's whole environment, this process's when absent
+// (see LocalGitOptions in core.ts).
+async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  const { stdout } = await run("git", ["-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, env });
   return stdout.trim();
 }
 
-const hasRef = (cwd: string, ref: string) =>
-  git(cwd, ["rev-parse", "-q", "--verify", `${ref}^{commit}`]).then(
+const hasRef = (cwd: string, ref: string, env?: NodeJS.ProcessEnv) =>
+  git(cwd, ["rev-parse", "-q", "--verify", `${ref}^{commit}`], env).then(
     (sha) => sha,
     () => undefined,
   );
 
-export async function resolveRepo(source: string, branch?: string, cwd = process.cwd()): Promise<ResolvedRepo> {
+export async function resolveRepo(source: string, branch?: string, cwd = process.cwd(), env?: NodeJS.ProcessEnv): Promise<ResolvedRepo> {
   const path = resolve(cwd, source);
   if (existsSync(path) && statSync(path).isDirectory()) {
-    const top = await git(path, ["rev-parse", "--show-toplevel"]).catch(() => {
+    const top = await git(path, ["rev-parse", "--show-toplevel"], env).catch(() => {
       throw new Error(`${path} is not a git checkout`);
     });
-    const remote = await git(top, ["remote", "get-url", "origin"]).catch(() => "");
+    const remote = await git(top, ["remote", "get-url", "origin"], env).catch(() => "");
     const github = parseGithubRemote(remote);
-    const current = await git(top, ["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "");
+    const current = await git(top, ["symbolic-ref", "--short", "-q", "HEAD"], env).catch(() => "");
     const b = branch ?? (current || undefined);
     if (!b) throw new Error(`${top} has a detached HEAD; pass --branch`);
     let ref = `refs/heads/${b}`;
-    let commit = await hasRef(top, ref);
+    let commit = await hasRef(top, ref, env);
     if (!commit) {
       ref = `refs/remotes/origin/${b}`;
-      commit = await hasRef(top, ref);
+      commit = await hasRef(top, ref, env);
     }
     if (!commit) throw new Error(`${top} has no branch ${b}, locally or on origin`);
-    const dirty = b === current && (await git(top, ["status", "--porcelain"])) !== "";
+    const dirty = b === current && (await git(top, ["status", "--porcelain"], env)) !== "";
     return { local: top, github, branch: b, commit, ref, dirty, label: github ?? top.split("/").pop()! };
   }
   if (isGithubSlug(source)) return { github: source, branch, dirty: false, label: source };
@@ -97,9 +99,9 @@ export function bundleArgs(file: string, ref: string, thin: boolean): string[] {
 }
 
 /** Writes a bundle; false when there is nothing to bundle (git refuses empty bundles). */
-export async function createBundle(repo: string, file: string, ref: string, thin: boolean): Promise<boolean> {
+export async function createBundle(repo: string, file: string, ref: string, thin: boolean, env?: NodeJS.ProcessEnv): Promise<boolean> {
   try {
-    await run("git", ["-C", repo, ...bundleArgs(file, ref, thin)], { maxBuffer: 64 * 1024 * 1024 });
+    await run("git", ["-C", repo, ...bundleArgs(file, ref, thin)], { maxBuffer: 64 * 1024 * 1024, env });
     return true;
   } catch (error) {
     const stderr = String((error as { stderr?: string }).stderr ?? "");
@@ -179,12 +181,18 @@ export function pullFetchArgs(bundle: string, name: string, branches: readonly s
   return ["fetch", "--no-write-fetch-head", bundle, ...specs];
 }
 
-export async function fetchBundle(repo: string, bundle: string, name: string, branches: readonly string[]): Promise<string> {
-  const { stderr } = await run("git", ["-C", repo, ...pullFetchArgs(bundle, name, branches)], { maxBuffer: 64 * 1024 * 1024 });
+export async function fetchBundle(
+  repo: string,
+  bundle: string,
+  name: string,
+  branches: readonly string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<string> {
+  const { stderr } = await run("git", ["-C", repo, ...pullFetchArgs(bundle, name, branches)], { maxBuffer: 64 * 1024 * 1024, env });
   return stderr.trim();
 }
 
 /** Whether the local repository has `commit`, so a bundle based on it can be fetched. */
-export async function hasCommit(repo: string, commit: string): Promise<boolean> {
-  return (await hasRef(repo, commit)) !== undefined;
+export async function hasCommit(repo: string, commit: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
+  return (await hasRef(repo, commit, env)) !== undefined;
 }

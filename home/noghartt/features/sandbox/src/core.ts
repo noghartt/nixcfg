@@ -28,20 +28,35 @@ export interface CreateOptions {
   repo?: RepoSpec;
 }
 
+/** How seeding and pulling run their git commands on this machine. */
+export interface LocalGitOptions {
+  /**
+   * Their whole environment, this process's when absent. Git runs the
+   * repository's hooks and filters in it, so a caller whose repository someone
+   * else can write (an agent's) passes one without its secrets.
+   */
+  env?: NodeJS.ProcessEnv;
+}
+
 /** Creates a sandbox and seeds its checkout; a failed seed removes the sandbox. */
-export async function createSandbox(provider: SandboxProvider, spec: CreateOptions, o: OperationOptions = {}): Promise<Sandbox> {
-  const repo = spec.repo ? await resolveRepo(spec.repo.source, spec.repo.branch) : undefined;
+export async function createSandbox(
+  provider: SandboxProvider,
+  spec: CreateOptions,
+  o: OperationOptions & LocalGitOptions = {},
+): Promise<Sandbox> {
+  const { env, ...operation } = o;
+  const repo = spec.repo ? await resolveRepo(spec.repo.source, spec.repo.branch, undefined, env) : undefined;
   const box = await provider.create(
     {
       kind: spec.kind,
       name: spec.name,
       checkout: repo ? { repo: repo.label, branch: repo.branch, commit: repo.commit } : undefined,
     },
-    o,
+    operation,
   );
   if (!repo) return box;
   try {
-    await seedCheckout(box, repo, { ...o, gitRemote: provider.gitRemote?.bind(provider) });
+    await seedCheckout(box, repo, { ...operation, env, gitRemote: provider.gitRemote?.bind(provider) });
     return box;
   } catch (error) {
     await provider.remove(box).catch((e) => o.onProgress?.((e as Error).message));
@@ -58,7 +73,7 @@ async function check(box: Sandbox, script: string, what: string, signal?: AbortS
 export async function seedCheckout(
   box: Sandbox,
   repo: ResolvedRepo,
-  o: OperationOptions & { gitRemote?: (github: string) => string | undefined } = {},
+  o: OperationOptions & LocalGitOptions & { gitRemote?: (github: string) => string | undefined } = {},
 ): Promise<void> {
   const progress = o.onProgress ?? (() => {});
   const dir = workdir(repo.label);
@@ -75,7 +90,7 @@ export async function seedCheckout(
       const tmp = await mkdtemp(join(tmpdir(), "sbx-"));
       try {
         const file = join(tmp, "seed.bundle");
-        if (await createBundle(repo.local, file, repo.ref, thin)) {
+        if (await createBundle(repo.local, file, repo.ref, thin, o.env)) {
           await box.writeFile(SEED_BUNDLE, await readFile(file), { signal: o.signal });
           bundle = SEED_BUNDLE;
         }
@@ -123,13 +138,18 @@ async function bundleBranches(box: Sandbox, file: string, branches: readonly str
  * Fetches the sandbox's branches into `localRepo` as sbx/<name>/<branch>. Only
  * commits after the seed commit travel when this repository has that commit.
  */
-export async function pullBranches(box: Sandbox, localRepo: string, branches: readonly string[] = [], o: OperationOptions = {}) {
-  const base = box.info.commit && (await hasCommit(localRepo, box.info.commit)) ? box.info.commit : undefined;
+export async function pullBranches(
+  box: Sandbox,
+  localRepo: string,
+  branches: readonly string[] = [],
+  o: OperationOptions & LocalGitOptions = {},
+) {
+  const base = box.info.commit && (await hasCommit(localRepo, box.info.commit, o.env)) ? box.info.commit : undefined;
   const tmp = await mkdtemp(join(tmpdir(), "sbx-"));
   try {
     const file = join(tmp, "pull.bundle");
     if (!(await bundleBranches(box, file, branches, base, o.signal))) return { fetched: false, output: "" };
-    return { fetched: true, output: await fetchBundle(localRepo, file, box.name, branches) };
+    return { fetched: true, output: await fetchBundle(localRepo, file, box.name, branches, o.env) };
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

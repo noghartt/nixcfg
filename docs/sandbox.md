@@ -146,6 +146,12 @@ way the checkout ends at the exact commit, or seeding fails and the sandbox is r
 `sbx pull <name> [branch...]` fetches the sandbox's branches as `sbx/<name>/<branch>`,
 bundling only commits after the seed commit when the local repository has it.
 
+The local git commands of seeding and pulling run the repository's hooks and filters
+(`reference-transaction` on a pull's fetch, `core.fsmonitor` on the dirty check, ...). Library
+callers whose repository someone else can write pass `env` (`LocalGitOptions`, taken by
+`createSandbox`, `seedCheckout` and `pullBranches`): those commands' whole environment, in place
+of this process's. The CLI passes none.
+
 ## Reaper
 
 `sbx reap [--days 7]` removes sandboxes unused for that many days (last use, else creation);
@@ -175,7 +181,8 @@ GitHub access.
   `package.nix` links this package's `lib/sbx`) and reads the same `config.json` and kinds. It
   implements Durable's `ExecutionEnv` on `Sandbox.exec`/`readFile`/`writeFile`, so its coding tools
   run in a sandbox; seeds sandbox-isolated subagents and session sandboxes with `createSandbox` and
-  brings their work back with `pullBranches`; and runs `sandbox_run` like `sbx run`. It uses the
+  brings their work back with `pullBranches`, both with its scrubbed environment as `env` (the
+  agent writes that repository's hooks); and runs `sandbox_run` like `sbx run`. It uses the
   provider interface and capabilities only (`httpsUrl` decides whether its prompt offers port
   URLs), so a new provider works there unchanged. Its tests run on `src/testing.ts`. Names it
   makes start with `pd-` (session hash and key), so a rerun after a crash finds its sandbox;
