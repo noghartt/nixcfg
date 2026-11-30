@@ -41,4 +41,4 @@ Code: `features/pi-durable/src/rex.ts` (status from the TUI's view and approvals
 in `prompt.ts`) and `features/pi-next/extensions/rex/` for `pi` (Pi's agent, tool, `ui_prompt`
 and `agent_settled` events, `before_agent_start` for the section). Change both together.
 
-To watch what Rex receives: `rex events -s "$REX_BLOCK" --json | grep program_status`.
+To watch what Rex receives: `rex events -s "${REX_SESSION:-$REX_BLOCK}" --json | grep program_status`.

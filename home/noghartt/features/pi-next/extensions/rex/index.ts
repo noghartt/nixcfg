@@ -21,7 +21,7 @@ function nameTab(text: string, window: string | undefined): string {
 	const target = window ?? "<window_id from `rex whoami --json`>";
 	const paragraph = [
 		"Name this tab (a Rex window) as part of handling the first request that identifies the work; never rename",
-		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_BLOCK:-$REX_SESSION}" ${target} <label>\``,
+		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_SESSION:-$REX_BLOCK}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",

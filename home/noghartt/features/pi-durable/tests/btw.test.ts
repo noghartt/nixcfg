@@ -163,7 +163,7 @@ test("spawn_session asks first, then opens pi-durable --prompt-file in a Rex tab
 		rex: true,
 		ask: async (request: ApprovalRequest) => (asked.push(request), answer),
 	};
-	await withEnv({ PI_DURABLE_REX: bin, PI_DURABLE_BIN: "pi-durable", REX_BLOCK: "blk-1" }, async () => {
+	await withEnv({ PI_DURABLE_REX: bin, PI_DURABLE_BIN: "pi-durable", REX_BLOCK: "blk-1", REX_SESSION: "" }, async () => {
 		const spawn = createBtwTools(env).find((tool) => tool.definition.name === "spawn_session")!;
 		assert.equal(spawn.summary({ prompt: "x", label: "fix-tests" }), 'spawn_session "fix-tests"');
 		const args = { prompt: "Fix the flaky test", label: "fix-tests", reference: true, cwd: "sub" };
@@ -197,6 +197,10 @@ test("spawn_session asks first, then opens pi-durable --prompt-file in a Rex tab
 			"--label",
 			"btw",
 		]);
+		// Where Rex sets REX_SESSION, a tab opens in it: those builds reject a block ID in `-s`.
+		await withEnv({ REX_SESSION: "ses-1" }, async () =>
+			assert.deepEqual(rexOpenArgs("tab", { cwd: dir, label: "btw", command: ["pi-durable"] }).slice(0, 4), ["window", "new", "-s", "ses-1"]),
+		);
 		// A label is a positional argument of `rex window new`: never a flag.
 		assert.equal(tabLabel("--server=evil host", "x"), "server-evil-host");
 		assert.equal(tabLabel("-", "Deploy the app"), "deploy-the-app");

@@ -175,6 +175,10 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable, pi-next, rex-workflows**: tab renames and new tabs work again on Rex builds that set
+  `REX_SESSION`, which reject a block ID in `-s` ("is a block ID, not a session"). The tab-naming prompt, `/btw` and
+  `/tree` tabs, and the skill pass `-s "${REX_SESSION:-$REX_BLOCK}"`; Rex 0.1 still gets `REX_BLOCK`.
+- **home/noghartt/rex-workflows**: an agent tab the user asks for runs `pi-durable` unless they name another harness.
 - **home/noghartt/pi-durable**: Claude account fallback blocks per model family, not per account: a Fable 429
   no longer parks an account for Opus. A limit block is re-checked after 15 minutes at most; the reset the
   headers name (often the weekly window) is kept as `resetAt` and shown, not trusted. With every account marked

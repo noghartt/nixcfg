@@ -148,7 +148,7 @@ export function nameTab(text: string, window: string | undefined): string {
 	const target = window ?? "<window_id from `rex whoami --json`>";
 	const paragraph = [
 		"Name this tab (a Rex window) as part of handling the first request that identifies the work; never rename",
-		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_BLOCK:-$REX_SESSION}" ${target} <label>\``,
+		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_SESSION:-$REX_BLOCK}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",
@@ -197,6 +197,15 @@ export function createRexContext(): ((input: PromptInput, context: Context) => P
 	};
 }
 
+/**
+ * What `-s` takes to select this pane's Rex session: REX_SESSION where Rex sets it, since servers that set it reject a
+ * block ID there ("is a block ID, not a session"); else REX_BLOCK, whose full ID selects its session on Rex 0.1, which
+ * sets no REX_SESSION.
+ */
+export function rexSessionScope(): string | undefined {
+	return process.env.REX_SESSION || process.env.REX_BLOCK || undefined;
+}
+
 /** Where /tree opens a conversation beside this pane: a split to its right, or a new tab. */
 export type RexPlacement = "split" | "tab";
 
@@ -216,10 +225,11 @@ export function piDurableBinary(): string {
  */
 export function rexOpenArgs(placement: RexPlacement, options: { cwd: string; label: string; command: readonly string[] }): string[] {
 	const block = process.env.REX_BLOCK;
+	const scope = rexSessionScope();
 	const args =
 		placement === "split"
 			? ["split", ...(block ? ["-b", block] : []), "--split=right", "-c", options.cwd, "--label", options.label]
-			: ["window", "new", ...(block ? ["-s", block] : []), options.label, "-c", options.cwd];
+			: ["window", "new", ...(scope ? ["-s", scope] : []), options.label, "-c", options.cwd];
 	return [...args, "--autostart=false", "--", ...options.command];
 }
 
