@@ -3,11 +3,12 @@
 // the install check with PI_CODING_AGENT_DIR on a temp dir.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+	type Api,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	createAssistantMessageEventStream,
@@ -23,6 +24,8 @@ import {
 	authPathOf,
 	blockText,
 	extraAccountNames,
+	modelFamily,
+	PROBE_MS,
 	type PoolAccount,
 	recordLogin,
 	removeAccount,
@@ -75,11 +78,11 @@ test("the overview lists Claude first with its extra accounts, then every provid
 	assert.equal(main!.signedIn, true);
 	assert.equal(work!.active, true);
 	assert.equal(work!.pooled, true);
-	assert.deepEqual(work!.block, { blockedUntil: now + 60_000, reason: "limit" });
+	assert.deepEqual(work!.blocks, { "*": { blockedUntil: now + 60_000, reason: "limit" } });
 	assert.equal(spare!.signedIn, false);
 	assert.equal(groups[2]!.accounts[0]!.pooled, false);
-	assert.equal(blockText(work!.block, now)?.startsWith("limited until"), true);
-	assert.equal(blockText(work!.block, now + 120_000), undefined);
+	assert.equal(blockText(work!.blocks, now)?.startsWith("limited until"), true);
+	assert.equal(blockText(work!.blocks, now + 120_000), undefined);
 });
 
 test("an account dir whose auth.json holds no credential is not an account", () => {
@@ -284,7 +287,7 @@ test("an AccountPool with one account passes through, and gains and loses accoun
 	// The answer resolves on its done event; the pool records the account it used just after.
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(pool.active, "work");
-	assert.equal(state.read().main?.reason, "limit");
+	assert.equal(state.read().main?.claude?.reason, "limit");
 	assert.match(notices.join("\n"), /continuing on "work"/u);
 
 	// Kept accounts keep their opened Models; a fresh one is reopened.
@@ -303,4 +306,192 @@ test("an AccountPool with one account passes through, and gains and loses accoun
 	calls.length = 0;
 	assert.equal(text(await pool.completeSimple(MODEL, { messages: [] })), "from main");
 	assert.deepEqual(calls, ["main"]);
+});
+
+// --- Blocks by model family, re-checks, and the causes recorded with each block.
+
+const OPUS = { ...MODEL, id: "claude-opus-5-5" } as Model<"anthropic-messages">;
+const FABLE = { ...MODEL, id: "claude-fable-5-2" } as Model<"anthropic-messages">;
+const DAY = 24 * 3_600_000;
+
+/**
+ * A Models that sends each request through the caller's fetch (as the provider does) and fails with a 429 before any
+ * content when `limited(model id)` holds; the caller's fetch answers with the given rate-limit headers.
+ */
+function familyFake(name: string, limited: (id: string) => boolean, calls: string[]): Models {
+	const stream = (model: Model<Api>, _context: unknown, options?: { fetch?: typeof globalThis.fetch }): AssistantMessageEventStream => {
+		calls.push(`${name}:${model.id}`);
+		const out = createAssistantMessageEventStream();
+		void (async () => {
+			if (limited(model.id)) {
+				await options?.fetch?.(`https://fake.invalid/${name}`);
+				const failed = { ...message("", "429 rate_limit_error: usage limit reached (key sk-ant-oat01-SECRET)"), model: model.id };
+				out.push({ type: "error", reason: "error", error: failed });
+				out.end(failed);
+			} else {
+				const done = { ...message(`from ${name}`), model: model.id };
+				out.push({ type: "start", partial: done } as never);
+				out.push({ type: "text_delta", contentIndex: 0, delta: `from ${name}`, partial: done } as never);
+				out.push({ type: "done", reason: "stop", message: done });
+				out.end(done);
+			}
+		})();
+		return out;
+	};
+	return { streamSimple: stream, checkAuth: async () => ({ type: "oauth" }) } as unknown as Models;
+}
+
+function limitFetch(headers: Record<string, string>): typeof globalThis.fetch {
+	return async () => new Response(null, { status: 429, headers });
+}
+
+function familyPool(limited: Record<string, (id: string) => boolean>) {
+	const dir = agentDir();
+	let now = 1_800_000_000_000;
+	const calls: string[] = [];
+	const models = Object.fromEntries(Object.entries(limited).map(([name, test]) => [name, familyFake(name, test, calls)]));
+	const accounts: PoolAccount[] = Object.keys(limited).map((name) => ({ name, open: async () => models[name]! }));
+	const state = new AccountState(join(dir, "accounts", "state.json"), () => now);
+	const pool = new AccountPool({ primary: models.main!, accounts, state, now: () => now });
+	const notices: string[] = [];
+	pool.onNotice = (_level, notice) => notices.push(notice);
+	return {
+		dir,
+		pool,
+		state,
+		calls,
+		notices,
+		get now() {
+			return now;
+		},
+		advance(ms: number) {
+			now += ms;
+		},
+	};
+}
+
+test("modelFamily scopes Claude ids by family", () => {
+	assert.equal(modelFamily("claude-opus-5-5"), "opus");
+	assert.equal(modelFamily("claude-fable-5-2"), "fable");
+	assert.equal(modelFamily("claude-3-5-haiku-20241022"), "haiku");
+	assert.equal(modelFamily("claude-sonnet-4-5-20250929"), "sonnet");
+	assert.equal(modelFamily("claude-zephyr-1"), "zephyr");
+	assert.equal(modelFamily("claude"), "claude");
+});
+
+test("a Fable limit on every account blocks Fable only; Opus still goes to the first account", async () => {
+	const fableLimited = (id: string) => id.includes("fable");
+	const run = familyPool({ main: fableLimited, work: fableLimited });
+	const reset = String(Math.floor((run.now + 3 * DAY) / 1000));
+	const fetch = limitFetch({ "anthropic-ratelimit-unified-reset": reset, "anthropic-ratelimit-unified-status": "rejected" });
+
+	const failed = await run.pool.completeSimple(FABLE, { messages: [] }, { fetch });
+	assert.equal(failed.stopReason, "error");
+	assert.deepEqual(run.calls, ["main:claude-fable-5-2", "work:claude-fable-5-2"]);
+	assert.match(run.notices.join("\n"), /no other account is left/u);
+	assert.ok(run.state.read().main?.fable);
+	assert.ok(run.state.read().work?.fable);
+	assert.equal(run.state.read().main?.opus, undefined);
+	assert.equal(run.state.read().main?.["*"], undefined);
+
+	run.calls.length = 0;
+	const opus = await run.pool.completeSimple(OPUS, { messages: [] }, { fetch });
+	assert.equal(text(opus), "from main");
+	assert.deepEqual(run.calls, ["main:claude-opus-5-5"]);
+	assert.equal(run.pool.status()[0]!.blocks?.fable?.reason, "limit");
+	assert.equal(run.pool.status()[0]!.blocks?.opus, undefined);
+});
+
+test("a multi-day reset is kept as resetAt but the account is re-checked after PROBE_MS, and success lifts the block", async () => {
+	let mainLimited = true;
+	const run = familyPool({ main: () => mainLimited, work: () => false });
+	const reset = run.now + 3 * DAY;
+	const fetch = limitFetch({ "anthropic-ratelimit-unified-reset": String(Math.floor(reset / 1000)) });
+
+	assert.equal(text(await run.pool.completeSimple(FABLE, { messages: [] }, { fetch })), "from work");
+	const block = run.state.read().main!.fable!;
+	assert.equal(block.blockedUntil, run.now + PROBE_MS);
+	assert.equal(block.resetAt, Math.floor(reset / 1000) * 1000);
+	assert.match(blockText(run.state.live("main"), run.now)!, /fable limited until .*window resets/u);
+
+	// Within the re-check interval main is skipped.
+	run.calls.length = 0;
+	await run.pool.completeSimple(FABLE, { messages: [] }, { fetch });
+	assert.deepEqual(run.calls, ["work:claude-fable-5-2"]);
+
+	// After it, main is tried again; it answers, so its block is gone.
+	mainLimited = false;
+	run.advance(PROBE_MS + 1);
+	run.calls.length = 0;
+	assert.equal(text(await run.pool.completeSimple(FABLE, { messages: [] }, { fetch })), "from main");
+	assert.deepEqual(run.calls, ["main:claude-fable-5-2"]);
+	assert.equal(run.state.read().main, undefined);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(run.pool.active, "main");
+});
+
+test("with every account marked limited, each is still tried, soonest block first, and a stale block is lifted", async () => {
+	// The observed case: main carries a stale block while really free; work is really limited and frees up sooner.
+	const run = familyPool({ main: () => false, work: (id) => id.includes("fable") });
+	run.state.block("main", { blockedUntil: run.now + 3 * DAY, reason: "limit" }, "fable");
+	run.state.block("work", { blockedUntil: run.now + 2 * DAY, reason: "limit" }, "fable");
+	const fetch = limitFetch({ "retry-after": "60" });
+
+	const answer = await run.pool.completeSimple(FABLE, { messages: [] }, { fetch });
+	assert.equal(text(answer), "from main");
+	assert.deepEqual(run.calls, ["work:claude-fable-5-2", "main:claude-fable-5-2"]);
+	assert.match(run.notices.join("\n"), /trying "main" anyway/u);
+	assert.equal(run.state.read().main, undefined);
+	// work's block was refreshed from its own 429: a short retry-after, not the two days it carried.
+	assert.equal(run.state.read().work?.fable?.blockedUntil, run.now + 60_000);
+});
+
+test("each block records its cause without secrets, in state.json and blocks.jsonl", async () => {
+	const run = familyPool({ main: () => true, work: () => false });
+	const fetch = limitFetch({
+		"anthropic-ratelimit-unified-status": "rejected",
+		"anthropic-ratelimit-unified-representative-claim": "seven_day",
+		"anthropic-ratelimit-unified-reset": String(Math.floor((run.now + DAY) / 1000)),
+		"retry-after": "120",
+		"request-id": "req_123",
+		"anthropic-organization-id": "org-should-not-be-kept",
+		"set-cookie": "session=nope",
+	});
+	await run.pool.completeSimple(OPUS, { messages: [] }, { fetch });
+	const why = run.state.read().main!.opus!.why!;
+	assert.equal(why.at, run.now);
+	assert.equal(why.model, "claude-opus-5-5");
+	assert.equal(why.status, 429);
+	assert.deepEqual(Object.keys(why.headers ?? {}), [
+		"anthropic-ratelimit-unified-representative-claim",
+		"anthropic-ratelimit-unified-reset",
+		"anthropic-ratelimit-unified-status",
+		"request-id",
+		"retry-after",
+	]);
+	assert.match(why.error!, /usage limit reached/u);
+	assert.doesNotMatch(why.error!, /SECRET/u);
+
+	const onDisk = readFileSync(join(run.dir, "accounts", "state.json"), "utf8");
+	assert.doesNotMatch(onDisk, /SECRET|org-should-not|session=/u);
+	const log = join(run.dir, "accounts", "blocks.jsonl");
+	assert.ok(existsSync(log));
+	const lines = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	assert.equal(lines[0].event, "blocked");
+	assert.equal(lines[0].account, "main");
+	assert.equal(lines[0].scope, "opus");
+	assert.equal(lines[0].why.status, 429);
+});
+
+test("state.json in the old flat form keeps auth blocks account-wide and drops its stale limit blocks", () => {
+	const dir = agentDir();
+	const path = join(dir, "accounts", "state.json");
+	mkdirSync(join(dir, "accounts"), { recursive: true });
+	const later = Date.now() + 3 * DAY;
+	writeFileSync(path, JSON.stringify({ main: { blockedUntil: later, reason: "limit" }, work: { blockedUntil: later, reason: "auth" } }));
+	const state = new AccountState(path);
+	assert.equal(state.read().main, undefined);
+	assert.equal(state.read().work?.["*"]?.reason, "auth");
+	assert.equal(state.blockFor("work", "opus")?.reason, "auth");
+	assert.match(blockText(state.live("work"))!, /^auth failed/u);
 });

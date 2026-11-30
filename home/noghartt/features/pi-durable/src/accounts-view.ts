@@ -66,7 +66,7 @@ export function accountsLines(groups: readonly ProviderAccountsView[], now = Dat
 			const state = !row.signedIn
 				? theme.fg("warning", "not signed in")
 				: theme.fg("success", row.type === "api_key" ? "API key" : "signed in");
-			const block = blockText(row.block, now);
+			const block = blockText(row.blocks, now);
 			const parts = [
 				state,
 				row.email === undefined ? undefined : theme.fg("muted", row.email),

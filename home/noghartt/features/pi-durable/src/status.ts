@@ -4,7 +4,7 @@ import type { Cursor, EntryRecord, Harness } from "@earendil-works/pi-durable";
 import { Container, type Focusable, getKeybindings, Spacer, Text } from "@earendil-works/pi-tui";
 import { DynamicBorder } from "#pi/index.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
-import { type AccountStatus, clock } from "./accounts.ts";
+import { type AccountStatus, blockText } from "./accounts.ts";
 import { type AccountIdentity, accountIdentities, createLimitsPoller, type LimitsCache, type ProviderLimits } from "./limits.ts";
 import { sessionConversations, withSession } from "./messaging.ts";
 import { isSessionOpen, listAllSessions } from "./sessions.ts";
@@ -246,10 +246,8 @@ export function statusLines(report: StatusReport): string[] {
 	if (report.claudeAccounts !== undefined) {
 		lines.push(`  ${theme.bold("Claude fallback")}`);
 		for (const account of report.claudeAccounts) {
-			const state =
-				account.blockedUntil === undefined
-					? theme.fg("success", "free")
-					: theme.fg("warning", `${account.reason === "auth" ? "auth failed, skipped" : "limited"} until ${clock(account.blockedUntil)}`);
+			const blocked = blockText(account.blocks);
+			const state = blocked === undefined ? theme.fg("success", "free") : theme.fg("warning", blocked);
 			lines.push(`    ${account.active ? "▸" : " "} ${account.name.padEnd(16)} ${state}`);
 		}
 	}

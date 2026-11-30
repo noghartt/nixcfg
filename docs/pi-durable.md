@@ -1060,18 +1060,30 @@ on the next one, and requests go back to the first account once its window reset
   (preference order, not sticky). Other providers pass straight through; only Claude pools accounts
   (`accountsOverview()` lists rows per provider, so another provider could gain extra accounts later).
 - A request's events are held back until its first content event. If it ends before that in a
-  429, a rate- or usage-limit error, the account is blocked and the same request goes to the next
-  account, so the transcript gets one answer and no error. The block lasts until
-  `anthropic-ratelimit-unified-reset`, else `retry-after`, else 1 hour when the unified status is
-  `rejected`, else 5 minutes (at least 30 seconds). The pool passes the provider a `fetch` that
-  records each response's status and headers, since `onResponse` never sees a failed request.
-  An extra account without a login, or whose auth fails (refresh failure, 401), is skipped for
-  an hour with reason `auth`; `main`'s auth errors pass through for the user to fix. Errors after
-  content, and any error with no other account free, pass through unchanged, so the Harness's
-  retry and failure apply as before (a retry tries the account free soonest).
-- Blocks live in `<agent dir>/accounts/state.json` (name to `{ blockedUntil, reason }`, no
-  credentials), written through a rename and re-read when its mtime moves, so every pi-durable
-  process skips an account another one found limited.
+  429, a rate- or usage-limit error, the account is blocked for that model's family (`modelFamily()`:
+  `opus`, `sonnet`, `haiku`, `fable`, ...; usage limits are counted per family, so a Fable limit leaves Opus
+  on the same account usable) and the same request goes to the next account, so the transcript gets one
+  answer and no error. The reset the headers name (`anthropic-ratelimit-unified-reset`, else `retry-after`,
+  else 1 hour when the unified status is `rejected`, else 5 minutes) is kept as `resetAt`, but the account is
+  re-checked after at most `PROBE_MS` (15 minutes; at least 30 seconds): the unified reset is the weekly
+  window's, and trusting it turned one model-specific or transient 429 into a multi-day block. A re-check still
+  limited costs one 429 before any content. The pool passes the provider a `fetch` that records each
+  response's status and headers, since `onResponse` never sees a failed request.
+- Picking: the first account free for the request's family (an account-wide `*` block covers every family);
+  with none free, the untried account whose block ends first, and so on through every account, so a request is
+  tried everywhere before its error passes through (a stale block is found out, the notice says "trying ...
+  anyway"). A request that reaches content lifts its account's block for that family and any account-wide one.
+- An extra account without a login, or whose auth fails (refresh failure, 401), is skipped for
+  an hour with reason `auth`, account-wide; `main`'s auth errors pass through for the user to fix. Errors after
+  content, and any error once every account was tried, pass through unchanged, so the Harness's retry and
+  failure apply as before.
+- Blocks live in `<agent dir>/accounts/state.json`: account to scope (family or `*`) to `{ blockedUntil,
+  reason, resetAt?, why? }`, where `why` is the cause: time, model, HTTP status, the `anthropic-ratelimit-*`,
+  `retry-after`, `x-should-retry` and `request-id` headers, and the error trimmed to 300 characters with
+  token-like text masked; no credentials. Written through a rename and re-read when its mtime moves, so every
+  pi-durable process skips an account another one found limited. Each block set or lifted is also appended to
+  `accounts/blocks.jsonl` (kept to its last 1000 lines past 512 KB), which keeps causes after blocks expire.
+  The older flat form (account to one block) keeps its auth blocks account-wide and drops its limit blocks.
 - A switch shows a warning notice (`Claude account "main" limited until 18:40; continuing on
   "work"`), and the return to an earlier account an info one. With more than one account the
   footer shows the active one after an `anthropic` model, and `/status` lists them.
@@ -1081,7 +1093,9 @@ on the next one, and requests go back to the first account once its window reset
 
 The login flow (CLI and `/accounts add`) was checked up to the code prompt; a full sign-in needs a
 browser. `tests/accounts.test.ts` covers the overview, add/remove bookkeeping, the `/accounts` parser
-and completions, emails, and a pool gaining and losing accounts while open; the install check runs it.
+and completions, emails, a pool gaining and losing accounts while open, family-scoped blocks, the re-check and
+block lifting, trying every account when all are marked limited, recorded causes, and the old state form; the
+install check runs it.
 
 **Branches.** A session is one SQLite database holding conversations: `main`, branches
 (Durable forks) and subagents. `/tree` shows main and its branches as Pi's tree, with each

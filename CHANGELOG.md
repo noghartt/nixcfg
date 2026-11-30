@@ -168,6 +168,14 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable**: Claude account fallback blocks per model family, not per account: a Fable 429
+  no longer parks an account for Opus. A limit block is re-checked after 15 minutes at most; the reset the
+  headers name (often the weekly window) is kept as `resetAt` and shown, not trusted. With every account marked
+  limited, a request is still tried on each, soonest block first, so a stale block is found out, and a request
+  that reaches content lifts its account's block. Each block records its cause (status, rate-limit headers,
+  model, time, trimmed error, no credentials) in `accounts/state.json` and `accounts/blocks.jsonl`; the old flat
+  state keeps auth blocks and drops its limit blocks (`docs/pi-durable.md` Accounts).
+
 - **home/noghartt/pi-durable**: model-run commands no longer see secrets. The local `bash` environment, `watch`
   commands, `!` commands, git and `git twig` for worktrees and sandbox seeding/pull-back (git runs repository hooks
   and filters), and the research tools' Chrome and `gh` and `/btw`'s Rex start without variables named like `*KEY*`,

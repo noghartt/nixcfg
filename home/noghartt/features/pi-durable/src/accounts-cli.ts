@@ -96,11 +96,11 @@ async function login(name: string, browser: boolean): Promise<number> {
 
 function list(): number {
 	const agentDir = getAgentDir();
-	const blocks = accountState(agentDir).read();
+	const blocks = accountState(agentDir);
 	const now = Date.now();
 	const names = [MAIN_ACCOUNT, ...extraAccountNames(agentDir)];
 	for (const name of names) {
-		const state = blockText(blocks[name], now) ?? "free";
+		const state = blockText(blocks.live(name, now), now) ?? "free";
 		console.log(`${name.padEnd(16)} ${(signedIn(name, agentDir) ? "signed in" : "not signed in").padEnd(14)} ${state}`);
 	}
 	if (names.length === 1) console.log(`\nNo extra accounts; add one with pi-durable accounts login <name>.`);
