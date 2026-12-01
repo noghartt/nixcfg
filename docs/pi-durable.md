@@ -86,6 +86,25 @@ cost, and a line of activity. A process writes that status to its session's `met
 (`live`) and clears it on close. Enter opens a closed session; an open one belongs to its process
 (reference or message it instead).
 
+**Rex board.** `pi-durable rex` is the dashboard for Rex: every session on this machine in one live view
+(`src/rex-board.ts` for the data, `src/rex-board-view.ts` for the TUI), meant for its own Rex tab or floating pane.
+Each refresh (2 s) reads the sessions as the dashboard does, then every Rex terminal pane (`rex ls`,
+`session.view` per Rex session, `program_status` per pane, eight at a time, `--autostart=false`), and joins an open
+session to the pane whose pi-durable root record is owned by the session's `live.pid`. The state comes from that
+record when there is one (what the TUI reports to Rex: `blocked`, `error`, `done`, `working`, `idle`; `done` with a
+subagent still at work counts as working), else from `live.busy`. Sections, most urgent first: Needs you (blocked,
+error), Done, Working, Idle, Closed (the last 3 days; Tab or a filter shows them all). A row shows the Rex
+session and tab, the project, the pane's last message (or `live.activity`), working child records as agents, model,
+cost and age. Enter on a row in a pane runs `rex focus -s <session> <block>`, then `rex do session.select` so the
+app shows it; that second call needs Rex.app's Remote Control setting (General) and one app connected, and its
+error is shown under the summary with the focus kept. Enter on a closed session opens `pi-durable --session <dir>`
+in a new tab of the board's Rex session, named after the session (outside Rex the board closes and opens it in
+its own terminal, like `pi-durable agents`); on one open outside Rex it says where it runs. Inside Rex the board
+reports its own Program Status as app `pi-durable-board` (`blocked` with "N need you" while a session is blocked
+or failed, `working` while one works, idle otherwise), so its tab tells from anywhere that an agent waits, and
+clears it on exit. `tests/rex-board.test.ts` covers the parsing, the join and order, the commands and the
+closed-session filter with a stand-in `rex` (a function, and a script on `PI_DURABLE_REX`).
+
 **Side questions.** `/btw <question>` asks about the shown conversation without steering it
 (`src/btw.ts`), after Claude Code's `/btw`. It runs outside the session, on the
 conversation's model (reasoning models think at `low`): the conversation's model context goes in

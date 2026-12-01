@@ -104,7 +104,9 @@ rex block call -s "$scope" -b "$block" program_status   # .records[] with state,
 ```
 
 Use it before touching a shared checkout another agent is editing, or to tell the user which
-of their agents is waiting on them.
+of their agents is waiting on them. For every pi-durable session at once, point the user at
+`pi-durable rex` (a live board, Enter jumps to the pane), or open it for them in a tab:
+`rex window new -s "$scope" agents --focus=false -- pi-durable rex`.
 
 ### Remote machines
 

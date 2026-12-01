@@ -43,6 +43,8 @@ let
     "harness-setup"
     "completions"
     "rex"
+    "rex-board"
+    "rex-board-view"
     "branches"
     "transcript"
     "peek"

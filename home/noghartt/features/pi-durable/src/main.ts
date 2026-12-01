@@ -8,12 +8,14 @@ import { parseMainArgs } from "./cli-args.ts";
 import { runFollow } from "./follow.ts";
 import { type OpenDurableResult, openDurable } from "./runtime.ts";
 import type { SessionTarget } from "./sessions.ts";
+import { REX_BOARD_USAGE, runRexBoard } from "./rex-board-view.ts";
 import { runTrace } from "./trace-cli.ts";
 import { runDashboard, runDurableTui } from "./tui.ts";
 
 const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind[:name]]]
                   [--profile <name>] [--agent <name>] [--draft <file> | --prompt-file <file>]
        pi-durable agents
+       pi-durable rex
        pi-durable accounts list | login <name> | remove <name>
        pi-durable mcp add | remove | list | login | logout ...
        pi-durable trace [session] [--no-open] [--port <n>]
@@ -38,6 +40,8 @@ prompt templates); Pi extensions are not loaded.
   --prompt-file <file>  Send the file's text as the first prompt at once, as a prompt (what
                         /btw's spawn_session opens); a handoff pi-durable wrote is deleted
   agents                Every session and its agents, by project; enter opens one
+  rex                   Every session in one live board, by what it needs from you; enter jumps
+                        to its Rex pane or reopens it in a Rex tab (rex --help)
   accounts              Claude accounts to fall back on at a usage limit (accounts --help)
   mcp                   MCP servers in pi's mcp.json, shared with pi: add, check, sign in (mcp --help)
   trace                 Web trace of a session's agents and tasks, live while it runs (trace --help)
@@ -53,11 +57,17 @@ let agent: string | undefined;
 /** `--draft` and `--prompt-file`, for the first session opened. */
 let startup: { draft?: string; prompt?: string } = {};
 
-function parseArgs(argv: readonly string[]): SessionTarget | "agents" {
+function parseArgs(argv: readonly string[]): SessionTarget | "agents" | "rex" {
 	const args = parseMainArgs(argv);
 	switch (args.kind) {
 		case "agents":
 			return "agents";
+		case "rex":
+			if (args.help === true) {
+				console.log(REX_BOARD_USAGE);
+				return process.exit(0);
+			}
+			return "rex";
 		case "help":
 			console.log(USAGE);
 			return process.exit(0);
@@ -94,7 +104,8 @@ if (process.argv[2] === "mcp") {
 
 // /new and /resume end the TUI with the session to open next; the open one closes first, its work kept for later.
 const parsed = parseArgs(process.argv.slice(2));
-let target: SessionTarget | undefined = parsed === "agents" ? await runDashboard() : parsed;
+let target: SessionTarget | undefined =
+	parsed === "agents" ? await runDashboard() : parsed === "rex" ? await runRexBoard() : parsed;
 /** The session about to open was asked for by /new: its SessionStart hooks hear `clear`. */
 let cleared = false;
 while (target !== undefined) {

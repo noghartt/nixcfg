@@ -10,6 +10,12 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `pi-durable rex`, a board of every pi-durable session for its own Rex tab: open
+  sessions are joined to the Rex pane they run in (by the pid owning the pane's Program Status record) and sorted
+  by what they need (blocked or failed, done, working, idle, then recently closed), with the Rex session and tab,
+  project, last message, agents at work, model and cost. Enter focuses the pane and switches the app to it (with
+  Remote Control on), or reopens a closed session in a new Rex tab; the board's own tab reports how many sessions
+  wait on you (`docs/pi-durable.md` Rex board, `tests/rex-board.test.ts`).
 - **home/noghartt/pi-durable**: code mode on by default, with models: every session installs Durable's `codemode`
   tool with `models.*` (classifiers and image models on the session's credentials), MCP or not, on one shared
   sandbox; MCP no longer installs or removes it (only when it is turned off, as before). Off through pi's

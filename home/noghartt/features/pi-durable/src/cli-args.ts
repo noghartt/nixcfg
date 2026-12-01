@@ -5,6 +5,8 @@ import type { SessionTarget } from "./sessions.ts";
 /** What the main command was asked for. */
 export type MainArgs =
 	| { readonly kind: "agents" }
+	/** `pi-durable rex`: the Rex board; `help` for `rex --help`. */
+	| { readonly kind: "rex"; readonly help?: boolean }
 	| { readonly kind: "help" }
 	| { readonly kind: "version" }
 	| { readonly kind: "error"; readonly message: string }
@@ -25,6 +27,12 @@ export type MainArgs =
 
 export function parseMainArgs(argv: readonly string[]): MainArgs {
 	if (argv[0] === "agents" || argv[0] === "--dashboard") return { kind: "agents" };
+	if (argv[0] === "rex") {
+		const rest = argv.slice(1);
+		if (rest.some((arg) => arg === "--help" || arg === "-h")) return { kind: "rex", help: true };
+		if (rest.length > 0) return { kind: "error", message: `Unknown argument: ${rest[0]}` };
+		return { kind: "rex" };
+	}
 	let target: SessionTarget = { kind: "new" };
 	let sandbox: string | undefined;
 	let draft: string | undefined;

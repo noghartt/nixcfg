@@ -27,7 +27,7 @@ function encode(text: string, bytes: number): string {
 	return Buffer.from(line).toString("base64");
 }
 
-type Report = {
+export type Report = {
 	state: "idle" | "working" | "done" | "blocked" | "error" | "clear";
 	id?: string;
 	kind?: "permission" | "question" | "auth";
@@ -35,12 +35,13 @@ type Report = {
 	msg?: string;
 };
 
-function sequence(report: Report): string {
+/** A Program Status report as its OSC 7501 sequence; `app` names the reporter (the Rex board reports as its own app). */
+export function sequence(report: Report, app = APP): string {
 	const pairs = [`state=${report.state}`];
 	if (report.id !== undefined) pairs.push(`id=${report.id}`);
 	if (report.kind !== undefined) pairs.push(`kind=${report.kind}`);
 	// Every report replaces its record, so `app` goes on each root report; children inherit it.
-	if (report.id === undefined && report.state !== "clear") pairs.push(`app=${APP}`);
+	if (report.id === undefined && report.state !== "clear") pairs.push(`app=${app}`);
 	if (report.title) pairs.push(`title=${encode(report.title, 160)}`);
 	if (report.msg) pairs.push(`msg=${encode(report.msg, 1500)}`);
 	return `\x1b]7501;${pairs.join(":")}\x1b\\`;

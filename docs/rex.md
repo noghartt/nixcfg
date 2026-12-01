@@ -15,6 +15,10 @@ terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only
   with the subagent's name), so background subagents show while main is idle.
 - **Branches beside the session** (pi-durable). `/tree` opens a branch in a Rex split or tab
   (`rex split` / `rex window new` running `pi-durable follow`); see `docs/pi-durable.md` Branches.
+- **Board of every session** (pi-durable). `pi-durable rex` lists every pi-durable session with the Rex session
+  and tab it runs in and the Program Status it reported there, most urgent first; Enter jumps to the pane
+  (`rex focus`, then `session.select` when Rex.app's Remote Control is on) or reopens a closed session in a new
+  tab. Its own tab reports how many sessions wait on the user. See `docs/pi-durable.md` Rex board.
 - **Side questions that act** (pi-durable). `/btw` gets a `rex` tool (the CLI, argv only,
   `--autostart=false`) and `spawn_session` (a new pi-durable session in a tab or split, prompt
   sent at once), and Shift+S / Shift+W fork an answered btw into a new session with it as a
