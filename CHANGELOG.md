@@ -175,6 +175,9 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/sandbox**: cancelling a sandbox command (Ctrl-C, an aborted tool call, a dropped stream) now kills its
+  whole process group on exe.dev. Ubuntu's `/bin/sh` is dash, whose `kill` refuses `--`, so `kill -TERM -- -PGID`
+  failed and the fallback killed only the group leader, leaving its children running. Found by the first live run.
 - **home/noghartt/pi-durable, pi-next, rex-workflows**: tab renames and new tabs work again on Rex builds that set
   `REX_SESSION`, which reject a block ID in `-s` ("is a block ID, not a session"). The tab-naming prompt, `/btw` and
   `/tree` tabs, and the skill pass `-s "${REX_SESSION:-$REX_BLOCK}"`; Rex 0.1 still gets `REX_BLOCK`.
