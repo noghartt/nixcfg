@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { type FSWatcher, watch as watchPath } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -451,6 +450,9 @@ export async function sendToSession(directory: string, message: InboxMessage | I
 	await rename(temporary, join(dir, name));
 }
 
+/** How often a session looks in its inbox: one readdir of a directory that is nearly always empty. */
+export const INBOX_POLL_MS = 250;
+
 /**
  * Deliver inbox messages to this session as inputs, until stopped. A message's file name is its request ID, so a crash
  * between delivering and deleting it never delivers it twice.
@@ -529,21 +531,14 @@ export function startInbox(
 				}
 			});
 	};
-	let watcher: FSWatcher | undefined;
-	void mkdir(dir, { recursive: true }).then(() => {
-		if (stopped) return;
-		try {
-			watcher = watchPath(dir, () => kick());
-		} catch {}
-		kick();
-	});
-	// fs.watch misses events on some filesystems; a slow poll catches those.
-	const poll = setInterval(kick, 5_000);
+	void mkdir(dir, { recursive: true }).then(kick);
+	// A poll, not fs.watch: on macOS a directory watch is an FSEvents stream, and closing it blocks the whole process
+	// until fseventsd answers (seconds, a minute when it is busy), so every session close would hang on it.
+	const poll = setInterval(kick, INBOX_POLL_MS);
 	poll.unref();
 	return () => {
 		stopped = true;
 		clearInterval(poll);
-		watcher?.close();
 	};
 }
 

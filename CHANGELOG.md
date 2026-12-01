@@ -181,6 +181,10 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable**: closing a session no longer hangs for seconds (up to a minute) on macOS. The
+  session inbox watched its directory with `fs.watch`, an FSEvents stream whose close blocks the whole process until
+  fseventsd answers; the inbox now polls every 250 ms instead. This also fixes the intermittent install-check failure
+  in `tests/schedule.test.ts` ("closed before the fires were due").
 - **home/noghartt/sandbox**: cancelling a sandbox command (Ctrl-C, an aborted tool call, a dropped stream) now kills its
   whole process group on exe.dev. Ubuntu's `/bin/sh` is dash, whose `kill` refuses `--`, so `kill -TERM -- -PGID`
   failed and the fallback killed only the group leader, leaving its children running. Found by the first live run.

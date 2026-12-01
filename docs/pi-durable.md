@@ -1359,7 +1359,7 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   `conversations`, calls that instead.
 - **`sessions`** lists other sessions, reads one (at a label), and sends its agent a message.
   A message is a file in the receiver's `inbox/`; the process holding that session delivers it
-  (watched, plus a 5 s poll) as an input to main or a named conversation, with the file name as
+  (polled every 250 ms) as an input to main or a named conversation, with the file name as
   request ID, then deletes it. A closed session gets it when it next opens.
 - **`todo`** (`src/todo.ts`, everywhere) keeps the shared todo list of the conversation's root; see Todo list.
 
