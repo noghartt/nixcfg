@@ -10,6 +10,12 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `watch` with `pane: true` runs a command in a Rex tab of its own (named after the
+  watcher, unfocused, kept open), so the user watches a test suite, build or server live while the agent is woken by
+  its exit (with the pane's last lines) or a matching line. The tab outlives pi-durable: a reopen waits on the same
+  pane instead of reporting it stopped; stopping the watcher closes it, and a rerun with the same name replaces its
+  finished tab. Same scrubbed environment as a hidden watcher; outside Rex or in a sandbox it runs hidden
+  (`docs/pi-durable.md` Tools, `tests/watch.test.ts`).
 - **home/noghartt/pi-durable**: `pi-durable rex`, a board of every pi-durable session for its own Rex tab: open
   sessions are joined to the Rex pane they run in (by the pid owning the pane's Program Status record) and sorted
   by what they need (blocked or failed, done, working, idle, then recently closed), with the Rex session and tab,
@@ -234,6 +240,14 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/cli**: one `rex` skill for when and how to use Rex (rex-workflows merged in, plus verifying results
+  where the user can see them), linked where `rex skill setup` puts its stub (`~/.claude/skills`, `~/.agents/skills`),
+  replacing that stub (activation removes it); the full command guide stays `rex skill show`.
+- **home/noghartt/pi-durable**, **home/noghartt/pi-next**: the Rex prompt section says when to use Rex as concrete
+  triggers (long jobs and servers in a visible tab, long output in a tab, reading a pane the user mentions, other
+  agents' status before shared edits, results reported with their pane) instead of a general nudge; pi-durable
+  subagents get a short Rex section of their own (read panes, jobs in their own tab, never touch the user's tab), and
+  sandboxed conversations none (`docs/rex.md`).
 - **home/noghartt/pi-durable**: MCP stdio servers start with the scrubbed environment plus their configured `env`
   (which wins, `${VAR}` and `!command` included): a server that read a key from the shell now needs it in its
   `env` (`"GITHUB_TOKEN": "${GITHUB_TOKEN}"`). HTTP servers' header credentials are unchanged.

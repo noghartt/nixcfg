@@ -26,12 +26,27 @@ function nameTab(text: string, window: string | undefined): string {
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",
 		"",
-		"Use Rex proactively, not only when asked: background tabs for servers and long jobs, a tab for large diffs or",
-		"output instead of pasting them, reading the user's panes (with scrollback) instead of asking for a paste, other",
-		"agents' status, remote hosts. The rex-workflows skill says when and how; read it with the rex skill.",
+		USE_REX,
 	].join("\n");
 	return SESSION_NAMING.test(text) ? text.replace(SESSION_NAMING, paragraph) : `${text}\n\n${paragraph}`;
 }
+
+// pi-durable's USE_REX without its `watch` tool: triggers the model can match, since a general "use Rex proactively"
+// left agents renaming their tab and nothing else.
+const USE_REX = [
+	"Use Rex unprompted where it lets the user see and check your work; the rex skill has the commands (read it before",
+	"your first Rex step beyond naming the tab):",
+	"- Test suites, builds and dev servers the user may want to watch run in a visible tab, not hidden in your shell",
+	"  (`rex window new ... --focus=false`; for a job that ends, `rex wait --for 10m` on its block gives the exit status;",
+	"  never wait on a server, which does not end).",
+	"- Diffs, logs or reports for the user longer than about 40 lines go in a tab they can scroll instead of your answer,",
+	"  which summarises them.",
+	"- When the user mentions a failure, a server or another pane, read that pane with its scrollback",
+	"  (`rex block call ... format`) instead of asking for a paste.",
+	"- Before editing a checkout another agent may be working in, check its pane's `program_status`.",
+	"- Report a verified result with where it is shown (\"tests pass, exit 0, in the `Tests` tab\").",
+	"Quick, quiet commands stay in plain bash. Open panes with --focus=false and close the ones you no longer need.",
+].join("\n");
 
 const rex = (args: string[]): Promise<string | undefined> =>
 	promisify(execFile)("rex", [...args, "--autostart=false"], { timeout: 3000 })

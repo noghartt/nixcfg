@@ -28,7 +28,7 @@ hosts/common/local.nix       per-machine private additions, imported by every ho
 hosts/<host>/                host specs, routed to mkNixOSConfig or mkDarwinConfig
 home/<user>/user.nix         cross-platform user factory (functor + overrideAttrs)
 home/<user>/home.nix         portable HM baseline imported on every host
-home/<user>/features/cli/    shared shell/dev tools; agents/ holds Claude, Codex, OpenCode, agent-path gh shim, shared skills (skills.nix; own ones in skills/, e.g. pr-babysit, rex-workflows)
+home/<user>/features/cli/    shared shell/dev tools; agents/ holds Claude, Codex, OpenCode, agent-path gh shim, shared skills (skills.nix; own ones in skills/, e.g. pr-babysit, rex, which replaces Rex's stub skill)
 home/<user>/features/desktop/ portable desktop default + platform-specific modules
 home/<user>/features/herdr/  standalone Herdr feature: native HM settings + pinned package
 home/<user>/features/pi/     previous Pi setup: settings + packaged extensions OmO inherits; no longer installs `pi`
@@ -158,7 +158,7 @@ before changing a feature, and update it in the same change.
 
 - `docs/sandbox.md`: `sbx` sandboxes: provider interface, kinds, exe.dev provider, auth, git flow, reaper, adding a provider, consumers.
 - `docs/herdr.md`: Herdr launch from Ghostty, saved machines, plugins and keybindings.
-- `docs/rex.md`: Rex (replaces Herdr): program status and session context from `pi` and pi-durable.
+- `docs/rex.md`: Rex (replaces Herdr): program status, session context and when-to-use-Rex prompt from `pi` and pi-durable, the `rex` skill, jobs in Rex tabs.
 - `docs/git-twig.md`: CoW worktrees, and every place (pi-durable, Pi extensions, Herdr patch, Claude hooks) that creates them.
 - `docs/pi-durable.md`: the Durable agent, its TUI (skills, /tree branches, labels, sessions, dashboard, /swarm), agent tools
   (profiles, subagent, parallel, watch, agents, sessions), sandboxes (sbx ExecutionEnv, sandbox subagents and sessions), re-porting.

@@ -1,8 +1,9 @@
 # Rex
 
 Rex (Superlogical's terminal multiplexer) replaced Herdr as the terminal workspace; it is installed
-and updated outside Nix (`rex skill setup` puts its skill into `~/.agents/skills/rex`, which
-Claude Code, Codex, OpenCode and Pi all read, and its SessionStart hook into Claude Code and Codex).
+and updated outside Nix. `rex skill setup` installs its SessionStart hook into Claude Code and Codex,
+and a stub `rex` skill ("run `rex __internal skill`") into `~/.claude/skills/rex` and
+`~/.agents/skills/rex` (Codex, OpenCode, Pi); our own `rex` skill replaces that stub (below).
 Pi has no hook support, so both Pi harnesses carry their own integration, active only inside a Rex
 terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only in the TUI (in rpc/json modes stdout is the protocol):
 
@@ -30,16 +31,30 @@ terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only
   `rex`, so a Rex upgrade updates it. Its session-naming paragraph is swapped for one that names
   the agent's own tab (`rex window rename`, window ID resolved with `rex whoami --json`) and
   forbids renaming the session, since one session holds many tabs; if Rex rewords the paragraph
-  the tab one is appended instead. pi-durable gives it to user-facing conversations only:
-  subagents would otherwise rename the user's tab. The section also tells the agent to use Rex
-  unprompted and to read the `rex-workflows` skill.
-- **`rex-workflows` skill** (`features/cli/agents/skills/rex-workflows/`, linked into every
-  harness by `skills.nix`). Rex's own guide covers how each command works; this skill covers when
-  to use them: background tabs for servers and long jobs (paired with pi-durable's `watch` via
-  `rex wait`), tabs for big diffs or output, reading other panes with scrollback (`format`, not
-  `capture`), other agents' `program_status`, remote hosts (`-S`), API-only layouts and Lua.
-  It overrides the guide's session naming. Recheck it against `rex __internal skill` and
-  `rex api list` after Rex upgrades.
+  the tab one is appended instead. After it comes `USE_REX`: when to use Rex, as triggers the
+  model can match against what it is about to do (long jobs and servers in a visible tab, output
+  over ~40 lines in a tab, reading a pane the user mentions, `program_status` before touching
+  another agent's checkout, reporting a result with the pane it is in), since the earlier "use Rex
+  proactively, read the rex-workflows skill" left agents renaming their tab and little else
+  (14 days of sessions: ~16k bash calls, ~20 `rex window new`, ~40 `rex capture`). pi-durable
+  gives Rex's text to user-facing conversations only, since it tells the agent to name the tab;
+  subagents get `SUBAGENT_REX` instead (read panes and `program_status`, a long job in a tab of
+  its own through `watch`'s `pane`, never rename, focus or type into the user's pane). A
+  conversation in an sbx sandbox gets neither: its commands cannot reach the Rex server.
+- **Jobs in a Rex tab** (pi-durable). `watch` with `pane: true` runs its command in a tab of its
+  own that wakes the agent on exit; the prompt suggests it for test suites, builds and servers.
+  See `docs/pi-durable.md` Tools.
+- **`rex` skill** (`features/cli/agents/skills/rex/`), one skill for when and how: background tabs
+  for servers and long jobs, tabs for big diffs or output, reading other panes with scrollback
+  (`format`, not `capture`), other agents' `program_status`, verifying results where the user can
+  see them, remote hosts (`-S`), driving shells, API-only layouts and Lua, with the commands for
+  each; the full command guide stays upstream (`rex skill show`), so it follows Rex upgrades. It
+  overrides the guide's session naming. `skills.nix` links it exactly where Rex puts its stub,
+  `~/.claude/skills/rex` and `~/.agents/skills/rex` (not `~/.codex/skills` or Pi's agent dir,
+  which would load it twice), and an activation step removes Rex's stub first (only a file
+  carrying Rex's "Installed by" marker, which would block the link). `rex skill setup` leaves a
+  `rex` skill it did not install alone (it reports a conflict) and still manages
+  its hooks. Recheck the skill against `rex skill show` and `rex api list` after Rex upgrades.
 
 Code: `features/pi-durable/src/rex.ts` (status from the TUI's view and approvals, prompt section
 in `prompt.ts`) and `features/pi-next/extensions/rex/` for `pi` (Pi's agent, tool, `ui_prompt`

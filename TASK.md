@@ -114,7 +114,9 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [x] `pi-durable` `/tree`/`/fork` peek overlay (Shift+P) and branches opened in a Rex split/tab (Shift+S/Shift+W, `pi-durable follow` over the inbox); `/fork` lists answers too
 - [x] `pi-durable` `/btw` acts through Rex (`rex`, `spawn_session`, `read` tools in a bounded loop) and forks into a new session in a Rex split/tab (Shift+S/Shift+W, `pi-durable --draft`; spawn_session uses `--prompt-file`)
 - [ ] Try `/btw` tools with a real model inside Rex: open a tab running a command, read another pane, `spawn_session` with `reference: true`, and a Shift+W fork whose `@session:` reference expands on send
-- [ ] Rex 0.1 dropped `REX_SESSION`: detection now uses `REX_BLOCK`; recheck the rex-workflows skill against `rex __internal skill` after the next Rex upgrade
+- [ ] Rex 0.1 dropped `REX_SESSION`: detection now uses `REX_BLOCK`; recheck the `rex` skill against `rex skill show` after the next Rex upgrade
+- [x] One `rex` skill (rex-workflows merged in, replacing Rex's stub), trigger-based "when to use Rex" in the prompt (subagents too), `watch` `pane: true` runs jobs in a Rex tab (`docs/rex.md`)
+- [ ] After the next switch: check that agents use Rex more (open tabs for jobs, read panes, `watch` `pane`) over a week of sessions, and that `rex skill status` shows the stub replaced
 - [ ] Herdr is no longer used (Rex replaced it): decide whether to drop `features/herdr`, its twig patch, the herdr-state/herdr-fork Pi extensions and the orchestrator's Herdr placement, or keep them for Mellon
 - [ ] Rex: open a pi-durable subagent or the orchestrator's workers in Rex panes (`rex split`), as Herdr placement did
 - [x] `pi-durable` `/swarm` (agy-style coordinator, workers, mention-woken board, stall monitor, `/swarm board`)

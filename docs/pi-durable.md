@@ -1343,7 +1343,27 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   pattern, and its exit with the last 40 lines; its process group is killed when stopped), a
   file or directory (reports changes), or a timer (a durable sleep that fires across restarts).
   A command cut off by pi-durable closing is reported as stopped on the next open, or run again
-  with `restartOnResume`. The timer is a one-off reminder that wakes the agent with a report; a prompt at a
+  with `restartOnResume`. Inside Rex, `pane: true` runs the command in a Rex tab of its own named
+  after the watcher, its block labelled `watch:<name>` (`rex window new --keep-open --focus=false`),
+  so the user watches it live and reads it afterwards. While the scrub is on it starts as
+  `--shell=none -- /usr/bin/env -i <the scrubbed env> bash -c <command>`, the environment of a
+  hidden watcher with nothing secret on the command line (and so no REX_BLOCK of its own); with the
+  scrub off it gets Rex's login-shell environment like the user's panes. A finished pane of an
+  earlier watcher with the same name is closed first, so a rerun replaces its tab. `rex wait --json`
+  gives the exit (its `exit_code`, or `error` such as a signal; `rex wait`'s own exit code is not
+  the job's), retried a few times while the pane is still there and Rex fails to answer. The
+  report carries the pane's last 40 lines (`format`) and its block ID. A pattern is matched by
+  reading the pane every 2 s (`rex block stream` is not implemented yet), resuming after the last
+  settled lines read, so the scrollback cap dropping lines at the front neither hides nor repeats
+  matches; the last line counts only once the command ended. The tab is Rex's, so it outlives
+  pi-durable: the block ID is a task memo (calls on it go without `-s`, since a session reopened
+  in another Rex session would scope them wrongly), and the next open waits on the same pane again
+  instead of reporting it stopped. Stopping the watcher closes the pane (the task's abort handler;
+  a pane opened just as the watcher stopped is closed too); the pane of a finished job stays open.
+  Outside Rex or in a sandbox the watcher runs hidden and its result says so. The prompt's watch
+  guideline suggests `pane` inside Rex and reusing the name for reruns. `tests/watch.test.ts`
+  covers it with a stand-in `rex`.
+  The timer is a one-off reminder that wakes the agent with a report; a prompt at a
   time or on a recurrence is `schedule`'s, as both descriptions tell the model.
 - **`schedule`** (`create`, `list`, `cancel`) sends a prompt to this conversation at a time (`at`) or on a
   recurrence (`every`, `cron`), as the user would, each fire a full agent run (see Schedules). Not offered to
@@ -1813,7 +1833,8 @@ unapproved removal refused, the session left blocked). What only exe.dev can sho
 
 Inside a Rex terminal, pi-durable reports its state to Rex (working, blocked on an approval, done,
 error; one child record per subagent at work) and its user-facing conversations get Rex's
-session-start context as a `rex` prompt section (`src/rex.ts`). See `docs/rex.md`.
+session-start context as a `rex` prompt section with when to use Rex (`src/rex.ts`), subagents a
+shorter one; `watch` can run a job in a Rex tab (`pane`). See `docs/rex.md`.
 
 ## How it is built
 

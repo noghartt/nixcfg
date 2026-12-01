@@ -8,7 +8,7 @@ import { writeToolSystemPromptContribution } from "#pi/core/tools/write.js";
 import { profileOf } from "./capabilities.ts";
 import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
-import { createRexContext } from "./rex.ts";
+import { createRexContext, inRex } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy } from "./shell-env.ts";
 
@@ -101,6 +101,10 @@ export const SANDBOX_SECTION = section("sandbox", (input) =>
 const SCRUBBED =
 	"Variables named like secrets (with KEY, SECRET, TOKEN, PASSWORD, PASSWD or CREDENTIAL in the name) are left out of your commands' environment on purpose. Do not look for them in files, keychains or shell configs; when a command needs one, say so and ask the user.";
 
+/** Inside Rex: the watch tool's `pane` (`src/watch.ts`), so jobs the user cares about run where they can see them. */
+const PANE =
+	"Inside Rex, give watch pane: true for a job the user may want to watch (a test suite, a build, a dev server): it runs in a tab of its own, so they see it live and it survives a restart. Give a rerun the same name, which replaces the finished tab instead of adding one.";
+
 /** pi's section order; `buildSystemPromptSections()` omits the ones without content. */
 const KEYS = ["preamble", "tools", "rules", "docs", "project_context", "skills", "cwd"] as const;
 
@@ -140,6 +144,7 @@ export function createPiPrompt(resources: PiResources) {
 			guidelines[name] = [...contribution.guidelines];
 		}
 		if (guidelines.bash !== undefined && envPolicy().enabled) guidelines.bash.push(SCRUBBED);
+		if (guidelines.watch !== undefined && inRex() && !(input.env instanceof SandboxExecutionEnv)) guidelines.watch.push(PANE);
 		return buildSystemPromptSections({
 			cwd,
 			selectedTools,
@@ -159,8 +164,11 @@ export function createPiPrompt(resources: PiResources) {
 			}),
 			// In a sandbox (`src/sandbox.ts`): that the tools run on another machine, its network, ports, and what comes back.
 			SANDBOX_SECTION,
-			// Inside a Rex terminal: which Rex session and pane this is, and how to drive Rex (`src/rex.ts`).
-			...(rex === undefined ? [] : [section("rex", rex)]),
+			// Inside a Rex terminal: which Rex session and pane this is, and how to drive Rex (`src/rex.ts`). Not in a
+			// sandbox, whose commands cannot reach the Rex server.
+			...(rex === undefined
+				? []
+				: [section("rex", (input, context) => (input.env instanceof SandboxExecutionEnv ? undefined : rex(input, context)))]),
 		],
 	});
 }

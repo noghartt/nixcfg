@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { type FSWatcher, watch as watchPath } from "node:fs";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	defineExtension,
@@ -13,8 +14,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { oneLine } from "./host.ts";
-import { localEnvCwd } from "./sandbox-env.ts";
-import { helperEnv } from "./shell-env.ts";
+import { inRex, rexBinary, rexSessionScope } from "./rex.ts";
+import { localEnvCwd, SandboxExecutionEnv } from "./sandbox-env.ts";
+import { envPolicy, helperEnv } from "./shell-env.ts";
 import { Background, REPORT_KIND } from "./state.ts";
 
 export type WatchInput = {
@@ -31,6 +33,8 @@ export type WatchInput = {
 	once: boolean;
 	/** Command: run it again when the session reopens after pi-durable stopped it; otherwise report that it stopped. */
 	restartOnResume: boolean;
+	/** Command: run it in a Rex tab of its own (named `name`) instead of a hidden process; see {@link runPane}. */
+	pane?: boolean;
 };
 type WatchState = { phase: "start" } | { phase: "run" } | { phase: "fire" };
 type Runtime = TaskRuntime<WatchInput, WatchState, null, object>;
@@ -127,6 +131,246 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 	await finish(runtime, context);
 }
 
+/** How often a pane watcher with a pattern reads its pane for new lines. */
+const PANE_POLL_MS = 2000;
+/** Settled lines remembered to find where the last read ended, once the scrollback cap shifts the pane's lines. */
+const ANCHOR_LINES = 3;
+/** `rex wait` failures in a row (server gone, a timeout) before the watcher gives up on a pane that is still there. */
+const WAIT_ATTEMPTS = 5;
+/** The block label that marks a pane a watcher opened: `watch:<name>`. */
+const paneLabel = (name: string) => `watch:${name}`;
+
+/**
+ * `rex <command> <args> --autostart=false`, the flag before any `--` in args. `-s` with this pane's session only where
+ * asked: a full block ID resolves without it, and with another session's scope (a session reopened in another Rex
+ * session) it does not.
+ */
+function rexArgv(command: string[], args: string[], scoped = false): string[] {
+	const scope = scoped ? rexSessionScope() : undefined;
+	const cut = args.indexOf("--");
+	const [flags, program] = cut === -1 ? [args, []] : [args.slice(0, cut), args.slice(cut)];
+	return [...command, ...(scope ? ["-s", scope] : []), ...flags, "--autostart=false", ...program];
+}
+
+/** Run the Rex CLI; rejects with its stderr as the message. */
+async function rex(command: string[], args: string[], scoped = false): Promise<string> {
+	try {
+		const options = { timeout: 10_000, env: helperEnv(), maxBuffer: 256 * 1024 * 1024 };
+		return (await promisify(execFile)(rexBinary(), rexArgv(command, args, scoped), options)).stdout;
+	} catch (error) {
+		const stderr = (error as { stderr?: string }).stderr?.trim();
+		throw new Error(stderr || (error instanceof Error ? error.message : String(error)));
+	}
+}
+
+/** The pane's screen and scrollback as lines; undefined once the pane is gone (or Rex is unreachable). */
+async function paneLines(block: string): Promise<string[] | undefined> {
+	try {
+		const out = await rex(["block", "call"], ["-b", block, "format", JSON.stringify({ trim: true, unwrap: true })]);
+		const content = (JSON.parse(out) as { content?: unknown }).content;
+		return typeof content === "string" ? content.split("\n") : [];
+	} catch {
+		return undefined;
+	}
+}
+
+type PaneExit = { code?: number; error?: string };
+
+/** How the pane's program exited (`process`'s `last_exit`), null while it runs, undefined when Rex cannot say. */
+async function paneExit(block: string): Promise<PaneExit | null | undefined> {
+	try {
+		const process = JSON.parse(await rex(["block", "call"], ["-b", block, "process"])) as {
+			last_exit?: { exit_code?: unknown; error?: unknown } | null;
+			child?: unknown;
+		};
+		if (process.last_exit == null || process.child != null) return null;
+		return exitOf(process.last_exit);
+	} catch {
+		return undefined;
+	}
+}
+
+const exitOf = (value: { exit_code?: unknown; error?: unknown }): PaneExit => ({
+	...(typeof value.exit_code === "number" ? { code: value.exit_code } : {}),
+	...(typeof value.error === "string" ? { error: value.error } : {}),
+});
+
+/** Close the pane a watcher opened, which ends its command; a pane the user already closed is fine. */
+export async function closePane(block: string): Promise<void> {
+	await rex(["block", "close"], [block]).catch(() => undefined);
+}
+
+/**
+ * Where to resume scanning `lines` after the settled lines that ended the last read (`anchor`). The pane only grows at
+ * the end and loses lines at the front (the scrollback cap), so the anchor sits at or before where it was (`before`):
+ * searched backwards from there. Not found (a clear, or more output than the scrollback holds) means every line is new.
+ */
+export function resumeAt(lines: readonly string[], anchor: readonly string[], before: number): number {
+	if (anchor.length === 0) return 0;
+	for (let end = Math.min(before, lines.length); end >= anchor.length; end--) {
+		if (anchor.every((line, i) => lines[end - anchor.length + i] === line)) return end;
+	}
+	return 0;
+}
+
+/**
+ * Wait for the pane's program to exit: its status from `rex wait --json` (`exit_code`, or `error` such as
+ * "signal: terminated"), "gone" once the pane is closed, or "lost" after {@link WAIT_ATTEMPTS} failed waits on a pane
+ * that is still there. `rex wait`'s own exit code is not the job's: it is 1 or 3 when the wait itself fails.
+ */
+async function waitPane(block: string, signal: AbortSignal): Promise<PaneExit | "gone" | "lost" | undefined> {
+	for (let failures = 0; failures < WAIT_ATTEMPTS && !signal.aborted; ) {
+		// No timeout: a job runs as long as it runs.
+		const stdout = await promisify(execFile)(rexBinary(), rexArgv(["wait"], [block, "--json"]), { env: helperEnv(), signal }).then(
+			({ stdout }) => stdout,
+			(error: { stdout?: string }) => error.stdout ?? "",
+		);
+		if (signal.aborted) return undefined;
+		let result: { exit_code?: unknown; error?: unknown } = {};
+		try {
+			result = JSON.parse(stdout.trim().split("\n").pop() || "{}") as typeof result;
+		} catch {}
+		if (typeof result.exit_code === "number") return exitOf(result);
+		const exited = await paneExit(block);
+		if (exited) return exited;
+		if (exited === undefined && (await paneLines(block)) === undefined) return "gone";
+		failures++;
+		await new Promise((done) => setTimeout(done, 1000 * failures).unref());
+	}
+	return signal.aborted ? undefined : "lost";
+}
+
+/**
+ * Open the command's pane: a Rex tab named after the watcher (`rex window new --focus=false --keep-open`), its block
+ * labelled `watch:<name>`. A finished pane of an earlier watcher with that name is closed first, so a rerun replaces
+ * its tab instead of piling up another. While the scrub is on the command starts with `env -i` and the bash tool's
+ * scrubbed environment, so the pane's login shell adds nothing, and nothing secret goes on the command line; the pane
+ * then has no REX_BLOCK of its own. With the scrub off it runs in Rex's login-shell environment, as the user's panes do.
+ */
+async function openPane(name: string, cwd: string, command: string): Promise<string> {
+	try {
+		const listed = JSON.parse(await rex(["block", "ls"], ["--json"], true)) as { blocks?: Array<{ block_id?: string; label?: string }> };
+		for (const old of listed.blocks ?? []) {
+			if (old.label === paneLabel(name) && old.block_id && (await paneExit(old.block_id))) await closePane(old.block_id);
+		}
+	} catch {}
+	const program = envPolicy().enabled
+		? [
+				"/usr/bin/env",
+				"-i",
+				...Object.entries(helperEnv())
+					// This pane's identity would be wrong there.
+					.filter(([key, value]) => value !== undefined && key !== "REX_BLOCK" && key !== "REX_SESSION")
+					.map(([key, value]) => `${key}=${value}`),
+			]
+		: [];
+	const out = await rex(
+		["window", "new"],
+		[name, "-c", cwd, "--keep-open", "--focus=false", ...(program.length > 0 ? ["--shell=none"] : []), "--json", "--", ...program, "bash", "-c", command],
+		true,
+	);
+	const block = (JSON.parse(out) as { block_ids?: unknown[] }).block_ids?.[0];
+	if (typeof block !== "string") throw new Error(`no pane in ${oneLine(out, 200)}`);
+	await rex(["block", "rename"], [block, paneLabel(name)]).catch(() => undefined);
+	return block;
+}
+
+/**
+ * The command in a Rex tab of its own ({@link openPane}): the user watches it live and reads it after it exits. The tab
+ * belongs to Rex, so it outlives pi-durable: after a restart the watcher finds its pane again (a memo) and goes on
+ * waiting, with no rerun. {@link waitPane} gives the exit; matching lines come from reading the pane every
+ * {@link PANE_POLL_MS} (only with a pattern), the last line only once the command ended, since it may still be written
+ * to. Stopping the watcher closes the pane (the task's abort); pi-durable closing leaves it running.
+ */
+async function runPane(task: { input: WatchInput; id: TaskId }, runtime: Runtime, context: Context): Promise<void> {
+	const { name, command, cwd, pattern, once } = task.input;
+	let block = await runtime.memo<string>("block", context);
+	const resumed = block !== undefined;
+	if (block === undefined) {
+		let opened: string;
+		try {
+			opened = await openPane(name, cwd, command!);
+		} catch (error) {
+			if (runtime.signal.aborted) return;
+			const message = error instanceof Error ? error.message : String(error);
+			await report(runtime, name, `could not open a Rex tab for \`${command}\`: ${message}`, "open-failed", context);
+			return finish(runtime, context);
+		}
+		try {
+			block = await runtime.memo("block", opened, context);
+		} catch (error) {
+			// Stopped or closed while Rex opened it: nothing would track the pane, so it goes, and a reopen opens anew.
+			await closePane(opened);
+			if (runtime.signal.aborted) return;
+			throw error;
+		}
+	}
+	if (runtime.signal.aborted) return;
+
+	const regex = pattern === undefined ? undefined : new RegExp(pattern, "u");
+	// Report keys of this run: after a restart the scan starts again from the pane as it is then.
+	const run = runtime.now();
+	let matched = once ? (await runtime.memo<boolean>("matched", context)) === true : false;
+	let matches = 0;
+	let anchor: string[] = [];
+	let at = 0;
+	/** Report the lines after the last read that match the pattern; `settled` counts the last line too. */
+	const scan = async (lines: string[], settled: boolean) => {
+		const end = settled ? lines.length : lines.length - 1;
+		const start = resumeAt(lines, anchor, at);
+		if (end <= start) return;
+		for (const raw of lines.slice(start, end)) {
+			if (!regex!.test(raw) || (once && matched)) continue;
+			matches++;
+			if (once) matched = await runtime.memo("matched", true, context);
+			const line = raw.length > MAX_LINE ? `${raw.slice(0, MAX_LINE)}…` : raw;
+			await report(runtime, name, `output matched /${pattern}/: ${line}`, `pane-match-${run}-${matches}`, context).catch((error) =>
+				runtime.report(error),
+			);
+		}
+		anchor = lines.slice(Math.max(start, end - ANCHOR_LINES), end);
+		at = end;
+	};
+	if (resumed && regex !== undefined) {
+		// Lines before the restart were scanned then; start from the pane as it is now.
+		const lines = (await paneLines(block)) ?? [];
+		at = Math.max(0, lines.length - 1);
+		anchor = lines.slice(Math.max(0, at - ANCHOR_LINES), at);
+	}
+
+	const waiting = new AbortController();
+	const stopWaiting = () => waiting.abort();
+	runtime.signal.addEventListener("abort", stopWaiting, { once: true });
+	const exit = waitPane(block, waiting.signal);
+	let ended = false;
+	void exit.then(() => (ended = true));
+	while (regex !== undefined && !ended && !runtime.signal.aborted) {
+		await Promise.race([exit, new Promise((done) => setTimeout(done, PANE_POLL_MS).unref())]);
+		if (ended || runtime.signal.aborted) break;
+		const lines = await paneLines(block);
+		if (lines !== undefined) await scan(lines, false);
+	}
+	const result = await exit;
+	runtime.signal.removeEventListener("abort", stopWaiting);
+	// Stopped (conversations stop closes the pane in abort) or pi-durable closing: the pane runs on, found again on reopen.
+	if (runtime.signal.aborted || result === undefined) return;
+
+	const lines = result === "gone" ? undefined : await paneLines(block);
+	if (lines !== undefined && regex !== undefined) await scan(lines, true);
+	const status =
+		result === "gone"
+			? "ended: its Rex tab was closed"
+			: result === "lost"
+				? `could not be waited on any more (Rex unreachable?); it may still run in Rex pane ${block}`
+				: result.code !== undefined && result.code >= 0
+					? `exited with code ${result.code}`
+					: `ended (${result.error ?? "no exit status"})`;
+	const tail = (lines ?? []).slice(-TAIL_LINES).map((line) => (line.length > MAX_LINE ? `${line.slice(0, MAX_LINE)}…` : line));
+	const where = lines === undefined ? "" : ` in its Rex tab "${name}" (pane ${block}, still open; \`rex block close ${block}\` closes it)`;
+	await report(runtime, name, `\`${command}\` ${status}${where}. Last output:\n${tail.join("\n") || "(none)"}`, "exit", context);
+	await finish(runtime, context);
+}
+
 /** Watch a file or directory until the watcher stops (or after the first change, `once`). */
 async function runFile(task: { input: WatchInput; id: TaskId }, runtime: Runtime, context: Context): Promise<void> {
 	const { name, path, once } = task.input;
@@ -189,6 +433,7 @@ export const Watcher = defineTask<WatchInput, WatchState, null>({
 		},
 		run: async (task, runtime, context) => {
 			if (task.input.kind === "file") return runFile(task, runtime, context);
+			if (task.input.pane) return runPane(task, runtime, context);
 			const resumed = (await runtime.memo<boolean>("started", context)) === true;
 			if (resumed && !task.input.restartOnResume) {
 				await report(
@@ -213,8 +458,12 @@ export const Watcher = defineTask<WatchInput, WatchState, null>({
 			await finish(runtime, context);
 		},
 	},
-	abort: (_task, runtime, context) =>
-		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+	abort: async (task, runtime, context) => {
+		// Stopping a pane watcher ends its command, as stopping a hidden one does.
+		const block = task.input.pane ? await runtime.memo<string>("block", context) : undefined;
+		if (block !== undefined) await closePane(block);
+		await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+	},
 });
 
 const WatchParameters = obj({
@@ -231,6 +480,14 @@ const WatchParameters = obj({
 	),
 	restartOnResume: opt(
 		bool({ description: "command: run it again if pi-durable closed while it ran (default false: report it stopped)" }),
+	),
+	pane: opt(
+		bool({
+			description:
+				"command, inside Rex: run it in a Rex tab of its own, named after the watcher, that the user can watch and read " +
+				"afterwards; it keeps running if pi-durable closes and is found again on reopen. Reuse the name for a rerun: the " +
+				"finished tab of the same name is replaced (default false)",
+		}),
 	),
 	path: opt(str({ description: "file: the file or directory to watch" })),
 	seconds: opt(int({ description: "timer: seconds from now" })),
@@ -267,6 +524,9 @@ export function createWatchExtension(defaultCwd: string): Extension {
 						? path!
 						: `${args.seconds}s${args.note ? `: ${oneLine(args.note, 60)}` : ""}`;
 			const name = args.name?.trim() || `${args.kind}-${api.taskId}`;
+			// A pane needs a Rex server this process can reach and a command that runs on this machine.
+			const wantsPane = args.kind === "command" && args.pane === true;
+			const pane = wantsPane && inRex() && !(api.env instanceof SandboxExecutionEnv);
 			const input: WatchInput = {
 				name,
 				kind: args.kind,
@@ -278,6 +538,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 				...(args.note === undefined ? {} : { note: args.note }),
 				once: args.once ?? true,
 				restartOnResume: args.restartOnResume ?? false,
+				...(pane ? { pane: true } : {}),
 			};
 			// A background task of the conversation: Esc and idle waits leave it running; conversations stop ends it.
 			const taskId = await api.createTask(
@@ -294,8 +555,13 @@ export function createWatchExtension(defaultCwd: string): Extension {
 					description,
 				};
 			}, context);
+			const where = pane
+				? ` in a Rex tab named ${name} (a later pane watcher with this name replaces it once it has finished)`
+				: wantsPane
+					? " in the background (pane: needs a Rex terminal and no sandbox)"
+					: "";
 			return {
-				output: [{ type: "text", text: `Watching ${description} as ${name} (task #${taskId}).` }],
+				output: [{ type: "text", text: `Watching ${description} as ${name}${where} (task #${taskId}).` }],
 				details: { watcher: taskId, name },
 			};
 		},

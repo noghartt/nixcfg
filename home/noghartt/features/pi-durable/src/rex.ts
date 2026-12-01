@@ -154,12 +154,43 @@ export function nameTab(text: string, window: string | undefined): string {
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
 		"same work. This overrides the rex skill's \"Name the session\" section.",
 		"",
-		"Use Rex proactively, not only when asked: background tabs for servers and long jobs, a tab for large diffs or",
-		"output instead of pasting them, reading the user's panes (with scrollback) instead of asking for a paste, other",
-		"agents' status, remote hosts. The rex-workflows skill says when and how; read it with the rex skill.",
+		USE_REX,
 	].join("\n");
 	return SESSION_NAMING.test(text) ? text.replace(SESSION_NAMING, paragraph) : `${text}\n\n${paragraph}`;
 }
+
+/**
+ * When to reach for Rex, as triggers the model can match against what it is about to do: a general "use Rex
+ * proactively" with a pointer to a skill left agents renaming their tab and nothing else. Mirrored in pi-next's rex
+ * extension, which has no `watch` tool.
+ */
+export const USE_REX = [
+	"Use Rex unprompted where it lets the user see and check your work; the rex skill has the commands (read it before",
+	"your first Rex step beyond naming the tab):",
+	"- Test suites, builds and dev servers the user may want to watch run in a visible tab, not hidden in your shell:",
+	"  `watch` with `pane: true` (a tab of its own that wakes you on exit), or `rex window new ... --focus=false`.",
+	"- Diffs, logs or reports for the user longer than about 40 lines go in a tab they can scroll instead of your answer,",
+	"  which summarises them.",
+	"- When the user mentions a failure, a server or another pane, read that pane with its scrollback",
+	"  (`rex block call ... format`) instead of asking for a paste.",
+	"- Before editing a checkout another agent may be working in, check its pane's `program_status`.",
+	"- Report a verified result with where it is shown (\"tests pass, exit 0, in the `Tests` tab\").",
+	"Quick, quiet commands stay in plain bash. Open panes with --focus=false and close the ones you no longer need.",
+].join("\n");
+
+/**
+ * What a subagent hears about Rex: none of Rex's session-start text, which tells the agent to name the tab, and that tab
+ * belongs to the conversation the user talks to. It may still read panes and run jobs where the user can see them.
+ */
+export const SUBAGENT_REX = [
+	"You run inside Rex, as a subagent of the session in the user's pane (`$REX_BLOCK`; scope Rex commands with",
+	'`-s "${REX_SESSION:-$REX_BLOCK}"`). Never rename, focus or type into that pane or its tab. You may read other',
+	"panes (`rex block call -s ... -b BLOCK format '{\"trim\":true,\"unwrap\":true}'`), check other agents'",
+	"`program_status`, and run a long job the user may want to watch in a tab of its own (`watch` with `pane: true` and",
+	"a name that says it is yours, reused for reruns); only for jobs worth watching live, never for each quick check.",
+	"Close it when you are done unless it shows a failure. Open nothing else unless your task asks. The rex skill has",
+	"the commands.",
+].join("\n");
 
 const rex = (args: string[]): Promise<string | undefined> =>
 	promisify(execFile)(rexBinary(), [...args, "--autostart=false"], { timeout: 3000 })
@@ -183,9 +214,9 @@ export async function readRexContext(): Promise<string | undefined> {
 
 /**
  * Rex's session-start context, as its hook gives Claude Code and Codex: the session and pane IDs and how to use the
- * `rex` CLI. Read once per process from the installed `rex`, so a Rex upgrade updates it. Subagents go without: it
- * tells the agent to name its Rex tab, which belongs to the conversation the user talks to, and they still have
- * the rex skill and the REX_* variables.
+ * `rex` CLI. Read once per process from the installed `rex`, so a Rex upgrade updates it. Subagents get
+ * {@link SUBAGENT_REX} instead: Rex's text tells the agent to name its Rex tab, which belongs to the conversation the
+ * user talks to.
  */
 export function createRexContext(): ((input: PromptInput, context: Context) => Promise<string | undefined>) | undefined {
 	if (!inRex()) return undefined;
@@ -193,7 +224,7 @@ export function createRexContext(): ((input: PromptInput, context: Context) => P
 	let text: Promise<string | undefined> | undefined;
 	return async (input, context) => {
 		const identity = await input.read.snapshot(Identity, input.conversationId, context);
-		if (identity?.parent !== undefined) return undefined;
+		if (identity?.parent !== undefined) return SUBAGENT_REX;
 		return (text ??= readRexContext());
 	};
 }
