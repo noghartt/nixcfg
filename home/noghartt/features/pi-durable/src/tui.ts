@@ -1519,6 +1519,11 @@ export async function runDurableTui(
 		{ name: "status", description: "Subscription limits, today's usage across sessions, session counts" },
 		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
 		{
+			name: "artifacts",
+			description: "Artifacts linked to this session on the artifacts server; a slug opens one in the browser",
+			argumentHint: "[slug]",
+		},
+		{
 			name: "accounts",
 			description: "Logins by provider; add or remove Claude fallback accounts, sign in to a provider",
 			argumentHint: "[add <name> | login <provider> | remove <name>]",
@@ -1665,6 +1670,8 @@ export async function runDurableTui(
 						controller.notify("info", `${openBrowser(url) ? "Trace opened in the browser" : "Trace"}: ${url} (live until the session closes)`),
 					)
 					.catch((error: unknown) => controller.notify("error", `Trace failed: ${error instanceof Error ? error.message : String(error)}`));
+			case "artifacts":
+				return void controller.artifacts(args);
 			case "accounts":
 				return accountsCommand(args);
 			case "mcp":

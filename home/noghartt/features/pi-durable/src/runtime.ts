@@ -76,6 +76,7 @@ import { Hooks, stripPromptContext } from "./hooks.ts";
 import { readCodemodeSetting, SessionCodemode } from "./codemode.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
+import { type Artifacts, createArtifacts, readArtifactsConfig } from "./artifacts.ts";
 import { createResearch } from "./research.ts";
 import { agentProfile, Agents, switchedProfile } from "./agents.ts";
 import {
@@ -335,6 +336,8 @@ export interface DurableController {
 	sandboxKinds(): readonly string[];
 	/** The URL of this session's trace viewer (/trace), started on first use. */
 	trace(): Promise<string>;
+	/** `/artifacts`: "" lists this session's linked artifacts, a slug or ID opens one in the browser; a notice when off. */
+	artifacts(argument: string): Promise<void>;
 	/** /goal: "" shows it, a clear word (`CLEAR_WORDS`) clears it, anything else sets it and starts work on it. */
 	goal(argument: string): Promise<void>;
 	/** /queue: "" lists it, `clear`, `drop <n>`, `run`, anything else queues a prompt. */
@@ -577,6 +580,12 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		registry.install(swarm.extension);
 		registry.install(createWatchExtension(location.cwd));
 		registry.install(createMessaging(host));
+		// Artifacts (`src/artifacts.ts`): only with an agent token this process can read; the bridge starts once the session
+		// is open, like the inbox.
+		const artifactsSetup = await readArtifactsConfig();
+		for (const problem of artifactsSetup.problems) pendingNotices.push(["warning", problem]);
+		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config);
+		if (artifacts !== undefined) registry.install(artifacts.extension);
 		registry.install(createResearch(location.cwd));
 		registry.install(createSandboxTools(host, approvals));
 		// Code mode for every conversation, with `models.*`, unless pi's `defaultTools` or PI_DURABLE_CODEMODE turns it off
@@ -974,6 +983,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			const swarmLine = await swarmActivity(opened);
 			if (swarmLine !== undefined) items.unshift({ key: "swarm", kind: "swarm", ...swarmLine });
 			if (JSON.stringify(items) !== JSON.stringify(state.activity)) update({ activity: items });
+			// The artifacts panel shows whether the agent works: a claim waiting with the old activity is renewed.
+			artifacts?.activity(running > 0);
 			// Profile documents are not in the view; the footer and command list follow the shown one from here.
 			const profile = await shownProfile(current.id);
 			if (JSON.stringify(profile) !== JSON.stringify(state.profile)) update({ profile });
@@ -1560,6 +1571,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				command(async () => {
 					await writeMeta(location.directory, { name });
 					update({ session: { ...state.session, name } });
+					artifacts?.renamed();
 				}).then(() => {}),
 			setLabel: (nodeId, label) =>
 				command(async () => {
@@ -1783,6 +1795,22 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					}
 					await prompt(current, `/skill:research ${args}`, "steer", undefined, true);
 				}).then(() => {}),
+			artifacts: async (argument) => {
+				if (artifacts === undefined) {
+					notice(
+						"info",
+						"Artifacts are off: no agent token (ARTIFACTS_TOKEN_FILE, ~/.config/artifacts/client.json, or the token a local server wrote); see docs/artifacts.md",
+					);
+					return;
+				}
+				try {
+					const result = await artifacts.command(argument);
+					const inBrowser = result.open !== undefined && openBrowser(result.open);
+					notice("info", inBrowser ? `Opened in the browser: ${result.message}` : result.message);
+				} catch (error) {
+					fail(error);
+				}
+			},
 			trace: async () => {
 				if (closing !== undefined) throw new Error("The session is closing");
 				traceServer ??= startTraceServer({ directory: location.directory, backend: liveBackend(opened) });
@@ -1973,6 +2001,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 				void (async () => (await opened.conversation(id, context))?.abort(context))().catch(fail);
 			},
 		});
+		// Comments and chat from the artifacts server, also those queued while the session was closed.
+		artifacts?.start(notice);
 		requestActivity();
 
 		return {
@@ -1992,6 +2022,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			close(reason = "other") {
 				closing ??= (async () => {
 					stopInbox();
+					// Before the Harness closes: a delivery being submitted finishes, and the server marks the session offline.
+					await artifacts?.stop();
 					// A `!` command still running is aborted and recorded as cancelled, as pi does on exit.
 					await shells.close();
 					approvals.onAsk = undefined;

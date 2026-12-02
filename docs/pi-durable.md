@@ -46,7 +46,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/rewind`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
-`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/artifacts`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -1459,8 +1459,8 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   process checks). Session commands are never filtered: `/model`, `/thinking`, `/profiles`,
   `/agents`, `/switch`, `/tree`, `/fork`, `/clone`, `/stop`, `/reload`, `/trust`, `/quit`, `/new`,
   `/resume`, `/name`, `/session`, `/copy`, `/compact`, `/label`, `/notices`, `/tasks`, `/status`,
-  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/sandbox`, `/goal`, `/queue`, `/todo`, `/schedule`, `/hooks`, `/rewind`
-  (a prompt `/queue` holds is checked like a typed one, when it is queued; a schedule's when it is made and at each
+  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/artifacts`, `/sandbox`, `/goal`, `/queue`, `/todo`, `/schedule`, `/hooks`,
+  `/rewind` (a prompt `/queue` holds is checked like a typed one, when it is queued; a schedule's when it is made and at each
   fire). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
   offered it; MCP tools follow `mcp` (by the server's own tool names and hints), never `tools`; the
@@ -1552,7 +1552,64 @@ subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conve
 `pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), `pi-durable.hook-loop` per conversation (how many answers in a row its Stop hooks blocked, see Hooks),
 `pi-durable.files` (rewindable) and `pi-durable.file-captures` per conversation (Checkpoints and rewind, defined in
 `src/checkpoints.ts`), and the session-wide `pi-durable.restore` (the same), `pi-durable.labels`, `pi-durable.swarm` and
-`pi-durable.sandbox` (the session's sandbox).
+`pi-durable.sandbox` (the session's sandbox), and `pi-durable.artifacts` (artifacts this session published, defined in
+`src/artifacts.ts`, see Artifacts).
+
+## Artifacts
+
+`src/artifacts.ts` is the session's side of the self-hosted artifacts server (`docs/artifacts.md`; its Protocol v0
+is the contract, and the server's code is never imported). A human comments on or chats about an artifact in the
+browser, and it reaches the session that published it as a message; the agent answers with the `artifact` tool.
+
+- **Config.** `ARTIFACTS_URL` (default `http://127.0.0.1:7420`) and `ARTIFACTS_TOKEN_FILE` over
+  `~/.config/artifacts/client.json` (`{url, tokenFile}`) over the token a local server writes to
+  `${ARTIFACTS_STATE_DIR:-$XDG_STATE_HOME/artifacts}/agent-token`. The token is read by the holding process only, so
+  no command the model runs sees it (the variable's name is scrubbed anyway). No readable token: the extension is not
+  installed (no tool, no prompt section, no bridge); a token file named explicitly that cannot be read, or a malformed
+  client.json, is a startup warning. Read once per open.
+- **Bridge.** Started by `openDurable` after the inbox, so only the process holding the session runs it, never a
+  read-only open. It registers `{host (short hostname), sessionId, sessionName, cwd, harness: "pi-durable"}` (again on
+  `/name`, and whenever a claim answers 404), then long-polls `POST /api/agents/:id/claims?wait=25` with the
+  session's `activity` (`working` while any conversation has a run). The runtime reports activity as it changes, and a
+  claim still waiting with the old value is aborted and renewed: a delivery the server leased meanwhile comes back on
+  the next claim. An unreachable server (or a refused token) is retried with backoff from 1 s up to 60 s and reported
+  once per outage, with one more notice when it answers again. Close aborts the claim and sends `DELETE` (2 s at most).
+- **Deliveries.** Each becomes an input to its `conversation` (null or unknown: main) with `requestId:
+  "artifact:<deliveryId>"`, `whenBusy` from `steer`, `onAbort: "keep"` and an entry of kind
+  `pi-durable.artifact-message` (data: the cleaned delivery), never a typed prompt (no skill or template expansion, no
+  UserPromptSubmit hooks). Durable dedups the request ID within the conversation, so the same delivery claimed again
+  (the server returns it while its lease holds, or after a crash between submit and ack) is not submitted twice; it is
+  acked `delivered` again, or `failed` with the reason when the submit throws. An ack that could not be sent is retried
+  before the next claim. The text is kind-agnostic (`where`, `quote`, `body`, `author`, `note` from the server): a header
+  `[artifact "q3-plan" (doc, v3) · 2 comments from owner] <url>`, numbered items with the quote behind `   > ` and the
+  body indented with its thread ID, and how to answer. Every untrusted field loses bidirectional, zero-width,
+  tag-block and control characters and is capped (quote 300, body 4000, note 2000, 30 items); every untrusted line
+  is prefixed, so none starts with `/` or passes for a header. An artifact a subagent published names it in main.
+  The TUI shows the entry as a collapsed card, like inbox messages.
+- **Tool `artifact`** (everywhere; profiles' `tools` rule decides, it is not always offered): `publish` (a file or
+  directory, read through the conversation's `ExecutionEnv`, so a worktree or sandbox works; `.md` → doc as
+  `index.md`, `.mmd`/`.mermaid` → diagram as `diagram.mmd`, `.vl.json` → chart as `chart.vl.json`, `kind` overrides,
+  default doc; a directory sends its text files, skipping hidden entries and binaries, at most 200 files, 1 MiB each,
+  5 MiB in all; `artifact` publishes a new version with `baseVersion` = the current head, a 409 says read and retry),
+  `read` (the kind's projection and open comment threads), `list`, `reply`, `resolve` (one or several threads, an
+  optional last reply) and `chat`. Writes send `X-Artifacts-Agent`; a publish links to this session: main, the
+  calling `/tree` branch, or main for a subagent (recorded in `pi-durable.artifacts` with its origin). Results lead
+  with the review URL. Writes are replay-safe through memos: a rerun returns the first result, and one cut off before
+  the server confirmed says so instead of writing twice. A prompt section (only where the tool is offered) says that
+  artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first.
+- **`/artifacts`** lists the artifacts linked to this session; `/artifacts <slug>` opens one in the browser
+  (`openBrowser`, not over SSH). A session command, never filtered.
+
+Tests (`tests/artifacts.test.ts`, a fake Protocol v0 server on loopback and the faux model): config sources and
+problems, the tools rule, message formatting and sanitizing (bidi and zero-width characters, a leading `/`, a fake
+header, caps), registration and claim bodies, one input for a delivery claimed twice and both acks, steer versus
+followUp in the inbox, activity in claims and a renewed claim, routing to a branch and an unknown conversation to
+main with a subagent's origin, one report for an unreachable server and a re-registration after a 404, `publish` of
+every kind, a directory and a new version, `reply`/`resolve`/`chat`/`read`/`list`, the server's error text (bodies are
+`{_tag, error}`) and a 409 naming the head, and through `openDurable` no request without a token, registration with
+one and `DELETE` on close. The fake follows the protocol; the bridge was also run once by hand against the real server
+(publish, a comment and a chat delivered and acked, replies and a resolve, a held lease resumed by a new bridge as one
+input).
 
 ## Code mode
 

@@ -38,6 +38,7 @@ let
     "subagent"
     "watch"
     "messaging"
+    "artifacts"
     "approvals"
     "prompt"
     "harness-setup"

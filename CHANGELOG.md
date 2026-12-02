@@ -18,6 +18,15 @@ whenever it feels like a checkpoint.
   (Pele) and `chart` (Vega-Lite) artifacts with text-quote or point comments, highlights and pins, a live session link,
   and chat with an interrupt toggle. `artifacts publish|token|open` for the CLI. Vitest suites (including a bridge contract
   test) and type checks run in the Nix build (`docs/artifacts.md` Implementation).
+- **home/noghartt/pi-durable**: artifacts bridge and `artifact` tool (`src/artifacts.ts`, Phase 0 of
+  `docs/artifacts.md`). With an agent token (`ARTIFACTS_TOKEN_FILE`, `~/.config/artifacts/client.json`, or the one a
+  local server wrote), the session registers with the artifacts server, long-polls for comments and chat from the
+  browser, and gets each as a message input (`pi-durable.artifact-message`, a collapsed card) exactly once through its
+  `artifact:<deliveryId>` request ID, routed to main or the branch it was published from, steering when asked, with
+  every untrusted field sanitized. The `artifact` tool publishes a doc, Mermaid diagram, Vega-Lite chart or directory
+  (or a new version), reads, lists, replies in and resolves threads, and chats, leading with the review URL;
+  `/artifacts` lists and opens the session's artifacts. Off without a token; an unreachable server is retried
+  quietly and reported once (`docs/pi-durable.md` Artifacts, `tests/artifacts.test.ts`).
 - **home/noghartt/pi-durable**: `watch` with `pane: true` runs a command in a Rex tab of its own (named after the
   watcher, unfocused, kept open), so the user watches a test suite, build or server live while the agent is woken by
   its exit (with the pane's last lines) or a matching line. The tab outlives pi-durable: a reopen waits on the same

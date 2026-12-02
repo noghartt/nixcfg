@@ -16,6 +16,7 @@ import {
 import { createAllToolRenderers } from "#pi/core/tools/renderers/index.js";
 import { createMcpToolRenderers } from "#pi/extensions/mcp/tools.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
+import { ARTIFACT_MESSAGE_KIND, artifactCard } from "./artifacts.ts";
 import { PROMPT_CONTEXT, STOP_CONTINUATION } from "./hooks.ts";
 import { REWIND_KIND, type RewindNoteData } from "./checkpoints.ts";
 import { isInput, userText } from "./runtime.ts";
@@ -243,6 +244,13 @@ export class Transcript {
 		if ((entry.kind === REPORT_KIND || entry.kind === MESSAGE_KIND) && entry.data !== undefined) {
 			const data = entry.data as NoteData;
 			const note = new NoteComponent(`${entry.kind === REPORT_KIND ? "report" : "message"} from ${data.from}`, data.text, this.#expanded);
+			this.#summaries.push(note);
+			this.chat.addChild(new Spacer(1));
+			this.chat.addChild(note);
+		} else if (entry.kind === ARTIFACT_MESSAGE_KIND && artifactCard(entry.data) !== undefined) {
+			// Comments or chat from the artifacts server's browser UI, collapsed like a message from another agent.
+			const card = artifactCard(entry.data)!;
+			const note = new NoteComponent(card.title, card.text, this.#expanded);
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);
