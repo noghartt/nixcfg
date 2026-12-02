@@ -1,0 +1,22 @@
+{
+  "name": "@artifacts/web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@9a74c8278e18ceea2ef0aa153d1b78fb69a8694a",
+    "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@9a74c8278e18ceea2ef0aa153d1b78fb69a8694a",
+    "dompurify": "3.5.0",
+    "effect": "4.1.7",
+    "marked": "18.4.0",
+    "pele": "1.13.0",
+    "vega": "6.4.0",
+    "vega-embed": "7.4.0",
+    "vega-interpreter": "2.3.2",
+    "vega-lite": "6.5.0",
+    "vite": "8.4.0"
+  }
+}

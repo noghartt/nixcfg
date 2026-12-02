@@ -475,3 +475,110 @@ session; the bridge does.
 - Sanitize every untrusted field: strip bidirectional and zero-width characters, never let the
   text start with `/`, fence quotes.
 - `activity` in the claim body follows the session's run state.
+
+## Implementation (Phase 0)
+
+The server, the `doc`, `diagram` and `chart` kinds and the web UI live in
+`home/noghartt/features/artifacts/`, one npm workspace:
+
+- `shared/`: Protocol v0 as one Effect `HttpApi` (`Api.ts`), its Schemas (`Domain.ts`) and the
+  anchor Schema of each kind (`Anchors.ts`).
+- `server/`: Effect 4.1 on Node 24, run from source. `Store.ts` wraps `node:sqlite` (WAL) and the
+  blob directory; `Claims.ts` is the long-poll, woken through a `PubSub` (`Events.ts`), with a
+  `Deferred` per waiting claim; `Http.ts` holds the handlers, the auth middleware, the Host guard
+  and the web routes; `kinds/` has one module per kind; `cli.ts` is the `artifacts` command.
+- `web/`: the Effect UI app (Vite). Each kind's view is a mount island: `doc` renders Markdown with
+  marked + DOMPurify, `diagram` with Pele, `chart` with vega-embed (expressions run by
+  vega-interpreter, so the page needs no `eval`).
+- `tests/` (vitest + `@effect/vitest`): the server over real HTTP, including
+  `bridge-contract.test.ts`, which plays the bridge's side of this protocol. The web side has
+  Story and Scene tests next to its components, on happy-dom. The Nix build runs all of them, the
+  type checks and an install check of the packaged CLI.
+
+### Running it
+
+- `artifacts serve [--host 127.0.0.1] [--port 7420] [--origin URL]`. The state directory is
+  `$ARTIFACTS_STATE_DIR`, else `$XDG_STATE_HOME/artifacts` (`~/.local/state/artifacts`): it holds
+  `artifacts.sqlite`, `blobs/<aa>/<sha256 rest>` and `agent-token` (mode 0600, written on first
+  start). `ARTIFACTS_ORIGIN` sets the origin, and `ARTIFACTS_LEASE_MS` the lease length (for
+  tests). The wrapper sets `ARTIFACTS_WEB_DIR` to the built UI.
+- `artifacts publish <file|dir> [--kind doc|diagram|chart] [--title T] [--slug S] [--json]` prints
+  the URL first. The kind is inferred from the files when not given. With a `--slug` that exists, it
+  publishes a new version of that artifact.
+- `artifacts token` prints the token file's path; `artifacts open <slug>` opens the page.
+- Development: in the feature directory, `nix shell nixpkgs#nodejs_24 -c npm ci`, then `npm test`,
+  `npm run check` and `npm run build`. In `web/`, `npx vite` serves the UI and proxies `/api` to
+  `ARTIFACTS_URL`.
+
+### Effect UI pin
+
+`@effect/ui` and `@effect/ui-kit` come from pkg.pr.new at commit
+`9a74c8278e18ceea2ef0aa153d1b78fb69a8694a` of Effect-TS/ui (main, 2026-11-30; the repository is
+archived). To bump the pin:
+
+1. Put the new SHA in both URLs in `web/package.json`. Every Effect UI package must come from the
+   same SHA.
+2. Run `npm install`. `.npmrc` sets `legacy-peer-deps`.
+3. Set `npmDepsHash` in `package.nix` to `lib.fakeHash`, build, and paste the hash the build
+   reports.
+4. Read `node_modules/@effect/ui/AGENTS.md` for API changes, then run the tests.
+
+Workarounds Effect UI and Effect forced:
+
+- **Markdown.** `MarkdownParser` rejects the whole document on task lists, raw HTML, reference
+  links, footnotes or frontmatter, which agent-written Markdown is full of. Docs therefore render
+  with marked + DOMPurify in a mount. Raw HTML shows as text, frontmatter is dropped, and links
+  open in a new tab with `noopener`.
+- **File paths.** `HttpApiClient` does not fill in the `*` path wildcard of the raw-file endpoint,
+  so the UI fetches files with a plain `HttpClient` (`FileText` in `web/src/queries/Artifacts.ts`).
+- **Peers.** `@effect/platform-node`'s index loads `NodeRedis`, which needs the `redis` peer. The
+  server deep-imports `@effect/platform-node/NodeHttpServer`, and `legacy-peer-deps` stops npm
+  from installing redis or failing on Effect UI's unmet peers.
+- **Inline styles.** The UI's CSP allows inline styles (`style-src 'self' 'unsafe-inline'`), because
+  Pele's SVG and Effect UI's route announcer use style attributes. Scripts stay `'self'` only, with
+  no `unsafe-inline` and no `unsafe-eval`.
+
+### Wire details
+
+These are clarifications and additions to Protocol v0; nothing in the tables above changes.
+
+- **Errors.** Errors are JSON `{_tag, error}` with the status codes from the tables. A version
+  conflict (409) adds `head`. A request that fails to decode gets `400` with `_tag: "BadRequest"`.
+  A Host mismatch gets `403 {error}`, and an unknown `/api` path gets `404 {error}`. The body limit
+  is Effect's default of 10 MiB.
+- **Lenient bodies.** `POST /api/agents/:id/claims` and `POST /api/deliveries/:id/failed` accept an
+  empty body, or one sent without a JSON content type, and treat it as `{}`. Other bearer requests
+  with a body need JSON.
+- **SSE.**
+  - Every stream starts with `event: ready` (data `{}`) once it is subscribed. A client can treat
+    that event as "connected, reload".
+  - Effect's encoder writes no `event:` line for `message` events, because `message` is the SSE
+    default; `EventSource` listeners for `message` still receive them.
+  - The keep-alive is a `: keepalive` comment every 15 s.
+  - The data of each event:
+
+    | Event | Stream | Data |
+    | --- | --- | --- |
+    | `version` | artifact | `{artifactId, version: {number, author, message, createdAt}}` |
+    | `thread` | artifact | `{thread}` |
+    | `message` | artifact | `{threadId, message}` |
+    | `agent` | artifact | `{link}` |
+    | `delivery` | artifact | `{delivery: {id, state, reason?, threadIds, messageIds}}` |
+    | `artifact` | global | `{artifact}` |
+    | `agent` | global | `{agent}` |
+
+- **Additions.**
+  - Every artifact object carries `link`.
+  - Messages carry `context` (chat) and `delivery` (human messages only).
+  - `GET /api/artifacts/:id?version=n` shows the files of an older version.
+  - `PUT /link` with `agentId: null` unlinks. Relinking moves the artifact's queued (unleased)
+    deliveries to the new agent.
+- **Sending.**
+  - A comment item's `body` is the thread's human messages not delivered yet (or failed), joined
+    by blank lines, so a human reply makes the thread "unsent" again.
+  - `send: true` on an unlinked artifact creates the thread without a delivery (no 409). So does
+    human chat.
+  - A failed delivery is never claimed again; sending the thread again queues a new one.
+- **Raw files.** They are served with `Content-Security-Policy: default-src 'none'; sandbox` and
+  `nosniff`, so an agent's HTML never runs on the UI's origin before Phase 1 adds the content
+  origin.

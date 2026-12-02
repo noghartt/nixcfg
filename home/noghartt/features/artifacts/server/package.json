@@ -1,0 +1,9 @@
+{
+  "name": "@artifacts/server",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@effect/platform-node": "4.1.7",
+    "effect": "4.1.7"
+  }
+}

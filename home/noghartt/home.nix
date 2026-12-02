@@ -5,6 +5,7 @@
   imports = [
     ../../config/neovim
     ./features/agent-evals
+    ./features/artifacts
     ./features/cli
     ./features/git-twig
     ./features/hashcards

@@ -10,6 +10,13 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/artifacts**: Phase 0 of the self-hosted artifacts server (`artifacts serve`, every host): Protocol v0 as one
+  Effect `HttpApi` shared by server and UI, `node:sqlite` metadata with sha256 blobs and versions with compare-and-swap,
+  a claim/lease delivery queue whose long-polls wake as soon as work is queued, threads, chat and per-artifact SSE,
+  bearer auth for agents and Host/Origin guards for the browser. An Effect UI app renders `doc` (Markdown), `diagram`
+  (Pele) and `chart` (Vega-Lite) artifacts with text-quote or point comments, highlights and pins, a live session link,
+  and chat with an interrupt toggle. `artifacts publish|token|open` for the CLI. Vitest suites (including a bridge contract
+  test) and type checks run in the Nix build (`docs/artifacts.md` Implementation).
 - **home/noghartt/pi-durable**: `watch` with `pane: true` runs a command in a Rex tab of its own (named after the
   watcher, unfocused, kept open), so the user watches a test suite, build or server live while the agent is woken by
   its exit (with the pane's last lines) or a matching line. The tab outlives pi-durable: a reopen waits on the same

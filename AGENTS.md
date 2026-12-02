@@ -42,6 +42,7 @@ home/<user>/features/hashcards/ standalone hashcards (spaced repetition) CLI, bu
 home/<user>/features/git-twig/  standalone `git twig` (CoW linked worktrees), built from source; skill linked into every harness, every worktree creator goes through it (all hosts)
 home/<user>/features/sandbox/ standalone `sbx`: provider-agnostic sandboxes (provider interface + contract tests, VM kinds, git seed/pull), exe.dev provider on @exedev/sdk, hourly reaper; `src/testing.ts` exports the fake provider for consumers' tests (all hosts)
 home/<user>/features/agent-evals/ standalone eval pipeline: `aeval` ingest/label/classify/report/export/replay over session transcripts (both hosts)
+home/<user>/features/artifacts/ standalone `artifacts`: self-hosted artifacts server (Effect 4 `HttpApi` in shared/ = Protocol v0, node:sqlite, long-poll delivery queue, SSE), Effect UI web app (doc/diagram/chart kinds, comments, chat), `artifacts serve|publish|token|open`; one npm workspace built by buildNpmPackage (pinned npmDepsHash, Effect UI from a pkg.pr.new SHA), vitest + type checks in the build (all hosts)
 home/<user>/features/pi/extensions/agent-forum/  agent forum client tools (forum_*), loaded by Pi only
 hosts/mellon/agent-forum/    agent forum service (Bun + SQLite) and its VM test
 home/<user>/<host>.nix       optional per-host HM overrides
@@ -157,6 +158,7 @@ Feature-level design lives in `docs/`, which is not loaded automatically: read t
 before changing a feature, and update it in the same change.
 
 - `docs/sandbox.md`: `sbx` sandboxes: provider interface, kinds, exe.dev provider, auth, git flow, reaper, adding a provider, consumers.
+- `docs/artifacts.md`: self-hosted artifacts linked to sessions: design, Protocol v0 (the server/bridge contract), Phase 0 implementation, Effect UI pin and how to bump it.
 - `docs/herdr.md`: Herdr launch from Ghostty, saved machines, plugins and keybindings.
 - `docs/rex.md`: Rex (replaces Herdr): program status, session context and when-to-use-Rex prompt from `pi` and pi-durable, the `rex` skill, jobs in Rex tabs.
 - `docs/git-twig.md`: CoW worktrees, and every place (pi-durable, Pi extensions, Herdr patch, Claude hooks) that creates them.
