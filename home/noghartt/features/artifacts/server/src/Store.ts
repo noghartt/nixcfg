@@ -378,7 +378,11 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
     url: urlOf(row.slug),
-    link: linkJson(row)
+    link: linkJson(row),
+    openComments: one<{ count: number }>(
+      "SELECT count(*) AS count FROM threads WHERE artifact_id = ? AND kind = 'comment' AND state = 'open'",
+      row.id
+    )?.count ?? 0
   })
 
   const artifactRow = (idOrSlug: string): ArtifactRow | undefined =>
@@ -908,6 +912,8 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     flush(
       [
         { scope: "artifact", artifactId: row.id, event: "thread", data: { thread } },
+        // The list shows open comment counts.
+        { scope: "global", event: "artifact", data: { artifact: artifactJson(artifactRow(row.id)!) } },
         ...(delivery === undefined ? [] : [deliveryEvent(deliveryRow(delivery.id)!)])
       ],
       delivery === undefined ? [] : [delivery.agentId]
@@ -930,7 +936,10 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     if (thread.kind === "chat") return yield* new BadRequest({ error: "the chat thread cannot be resolved" })
     run("UPDATE threads SET state = ?, updated_at = ? WHERE id = ?", state, now(), thread.id)
     const updated = threadJson(threadRow(thread.id)!)
-    flush([{ scope: "artifact", artifactId: thread.artifact_id, event: "thread", data: { thread: updated } }])
+    flush([
+      { scope: "artifact", artifactId: thread.artifact_id, event: "thread", data: { thread: updated } },
+      { scope: "global", event: "artifact", data: { artifact: artifactJson(artifactRow(thread.artifact_id)!) } }
+    ])
     return updated
   })
 

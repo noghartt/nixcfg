@@ -341,7 +341,9 @@ const pageHeaders = {
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
-  "cache-control": "no-cache"
+  // no-store also keeps the page out of the back-forward cache, where it would hold its
+  // event streams open (and browsers allow six connections per server).
+  "cache-control": "no-store"
 }
 
 const assetTypes: Record<string, string> = {

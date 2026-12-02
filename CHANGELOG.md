@@ -259,6 +259,16 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/artifacts**: the web UI is redesigned after Claude's. A resizable conversation column sits beside the
+  artifact panel on wide screens; medium screens get a drawer with an unread badge, and phones one pane at a time
+  ("Chat | Artifact"). The stream is chronological: the owner's messages are bubbles, the agent's are serif prose, and
+  comment threads are cards. Filter chips narrow it, the composer is pinned, and Ask turns a selection into a quote chip.
+  Comments can anchor to text (a floating toolbar: Comment, Ask) or, in comment mode (`c`), to a whole element:
+  doc blocks, table cells and rows, diagram nodes, edges and clusters, chart marks. Markers are highlights, outlines and
+  numbered badges. One floating-position utility keeps the popovers inside the viewport (bottom sheets on phones).
+  Doc anchors gain `{type: "element"}`, and anchors stored without a `type` still decode as text. Diagram anchors gain
+  `element`; artifacts carry `openComments`. The home page is a grid of cards. Pages are `no-store`, and streams close
+  in the back-forward cache, so a page there cannot hold the browser's six connections (`docs/artifacts.md` Web UI).
 - **home/noghartt/cli**: one `rex` skill for when and how to use Rex (rex-workflows merged in, plus verifying results
   where the user can see them), linked where `rex skill setup` puts its stub (`~/.claude/skills`, `~/.agents/skills`),
   replacing that stub (activation removes it); the full command guide stays `rex skill show`.

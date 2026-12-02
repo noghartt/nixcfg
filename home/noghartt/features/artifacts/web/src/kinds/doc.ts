@@ -1,14 +1,18 @@
 // `doc`: Markdown rendered as an island (marked + DOMPurify, raw HTML shown as
-// text), text selections turned into TextQuote anchors, and comment threads
-// highlighted with the CSS Custom Highlight API where the browser has it.
+// text). A text selection becomes a TextQuote anchor; in comment mode the block
+// under the pointer is outlined and a click anchors to it. Commented text is
+// highlighted with the CSS Custom Highlight API, commented blocks get a tinted
+// outline, and every comment gets a numbered badge in the right margin.
 import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
 import { Effect, Queue, Schema, Stream } from "effect"
-import type { DocAnchor } from "../../../shared/src/Anchors.ts"
+import { type DocAnchor, type DocElementAnchor, isElementAnchor } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
-import { Mark, type ViewEvent } from "../domain/Selection.ts"
+import { toContent } from "../float/place.ts"
+import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
+import { BLOCK_SELECTOR, chipLabel, elementAnchor, findElement, normalize, withPaths } from "./docElements.ts"
 import { findQuote, type Heading, quoteAnchor, shortQuote } from "./textQuote.ts"
 
 const escapeHtml = (text: string): string =>
@@ -53,7 +57,7 @@ const offsetOf = (root: Node, container: Node, offset: number): number => {
 const headingsOf = (root: HTMLElement): Array<Heading> =>
   Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6")).map((heading) => ({
     level: Number(heading.tagName.slice(1)),
-    text: heading.textContent ?? "",
+    text: normalize(heading.textContent ?? ""),
     offset: offsetOf(root, heading, 0)
   }))
 
@@ -81,99 +85,217 @@ const rangeAt = (root: Node, start: number, end: number): Range | undefined => {
 const supportsHighlights = (): boolean =>
   typeof CSS !== "undefined" && "highlights" in CSS && typeof Highlight === "function"
 
-const caretOffset = (root: HTMLElement, x: number, y: number): number | undefined => {
-  const doc = document as Document & {
-    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
-    caretRangeFromPoint?: (x: number, y: number) => Range | null
-  }
-  const position = doc.caretPositionFromPoint?.(x, y)
-  if (position && root.contains(position.offsetNode)) return offsetOf(root, position.offsetNode, position.offset)
-  const range = doc.caretRangeFromPoint?.(x, y)
-  if (range && root.contains(range.startContainer)) return offsetOf(root, range.startContainer, range.startOffset)
-  return undefined
+const lastHeading = (path: ReadonlyArray<string> | undefined): string =>
+  path === undefined || path.length === 0 ? "" : `› ${path[path.length - 1]} · `
+
+/** What a thread card and a quote chip call a doc anchor: `› Intro · 'Revenue grows 40%'`. */
+export const docAnchorLabel = (anchor: DocAnchor): string =>
+  isElementAnchor(anchor)
+    ? `${lastHeading(anchor.headingPath)}${chipLabel(anchor)}${anchor.text === "" ? "" : ` '${shortQuote(anchor.text, 48)}'`}`
+    : `${lastHeading(anchor.headingPath)}'${shortQuote(anchor.exact, 60)}'`
+
+/** A table cell's or row's row number (1-based, header row included) and its column header. */
+const tablePlace = (element: HTMLElement): { row?: number; column?: string } => {
+  const row = element.closest("tr")
+  const table = element.closest("table")
+  if (row === null || table === null) return {}
+  const number = Array.from(table.rows).indexOf(row) + 1
+  if (element.tagName !== "TD" && element.tagName !== "TH") return { row: number }
+  const header = table.rows[0]?.cells[(element as HTMLTableCellElement).cellIndex]
+  return { row: number, column: normalize(header?.textContent ?? "") }
 }
 
-const asDocAnchor = (anchor: Anchor): DocAnchor | undefined =>
-  typeof anchor.exact === "string" ? (anchor as unknown as DocAnchor) : undefined
+interface Resolved {
+  readonly id: string
+  readonly number: number
+  readonly range?: Range
+  readonly element?: HTMLElement
+}
 
-/**
- * Renders the Markdown into its element, reports selections and clicks on
- * highlighted comments, and keeps the highlights on the current marks.
- */
 export const RenderDoc = Mount.makeStream(
   "RenderDoc",
   {
     args: {
       markdown: Schema.String,
       marks: Schema.Array(Mark),
-      active: Schema.NullOr(Schema.String)
+      active: Schema.NullOr(Schema.String),
+      commentMode: Schema.Boolean
     }
   },
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
       const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
+      const body = document.createElement("div")
+      body.className = "doc-body"
+      const margin = document.createElement("div")
+      margin.className = "doc-marks"
+      margin.setAttribute("aria-label", "Comments on this document")
+      node.replaceChildren(body, margin)
+      const scroller = (): Element => node.closest(".artifact-scroll") ?? node
       let rendered: string | undefined
       let marks: ReadonlyArray<Mark> = []
       let active: string | null = null
-      let spans: Array<{ id: string; start: number; end: number }> = []
+      let commentMode = false
+      let resolved: Array<Resolved> = []
+      let hovered: HTMLElement | undefined
 
-      const highlight = () => {
-        const text = node.textContent ?? ""
-        spans = []
-        for (const mark of marks) {
-          const anchor = asDocAnchor(mark.anchor)
-          const found = anchor === undefined ? undefined : findQuote(text, anchor)
-          if (found !== undefined) spans.push({ id: mark.id, start: found[0], end: found[1] })
-        }
-        if (!supportsHighlights()) return
-        const ranges = (filter: (id: string) => boolean) =>
-          spans.filter((span) => filter(span.id)).flatMap((span) => rangeAt(node, span.start, span.end) ?? [])
-        CSS.highlights.set("artifact-comment", new Highlight(...ranges((id) => id !== active)))
-        CSS.highlights.set("artifact-comment-active", new Highlight(...ranges((id) => id === active)))
+      const blocks = () => Array.from(body.querySelectorAll<HTMLElement>(BLOCK_SELECTOR))
+      const infos = (elements: ReadonlyArray<HTMLElement>) =>
+        withPaths(elements.map((element) => ({
+          tag: element.tagName.toLowerCase(),
+          text: element.tagName === "IMG" ? element.getAttribute("alt") ?? "" : element.textContent ?? ""
+        })))
+
+      const targetOf = (element: HTMLElement): Target => {
+        const elements = blocks()
+        const anchor = elementAnchor(infos(elements), elements.indexOf(element), tablePlace(element))
+        const label = `${chipLabel(anchor)}`
+        return { anchor: anchor as unknown as Anchor, label, rect: toContent(element.getBoundingClientRect(), scroller()) }
       }
 
-      const selected = (): boolean => {
-        const selection = document.getSelection()
-        if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return false
-        const range = selection.getRangeAt(0)
-        if (!node.contains(range.commonAncestorContainer)) return false
-        const text = node.textContent ?? ""
-        const start = offsetOf(node, range.startContainer, range.startOffset)
-        const end = offsetOf(node, range.endContainer, range.endOffset)
-        const anchor = quoteAnchor(text, start, end, headingsOf(node))
-        if (anchor === undefined) return false
-        const box = range.getBoundingClientRect()
-        send({
-          _tag: "Selected",
-          selection: {
-            anchor: anchor as unknown as Anchor,
-            label: `the text '${shortQuote(anchor.exact)}'`,
-            spot: { x: box.left + window.scrollX, y: box.bottom + window.scrollY }
+      /** Where each mark is now, its highlight or outline, and its badge in the margin. */
+      const paint = () => {
+        const text = body.textContent ?? ""
+        const elements = blocks()
+        const blockInfos = infos(elements)
+        for (const element of body.querySelectorAll("[data-mark-el]")) {
+          element.removeAttribute("data-mark-el")
+          element.classList.remove("mark-el", "mark-el-active")
+        }
+        resolved = []
+        for (const mark of marks) {
+          const anchor = mark.anchor as unknown as DocAnchor
+          if (isElementAnchor(anchor)) {
+            const at = findElement(blockInfos, anchor as DocElementAnchor)
+            const element = at === undefined ? undefined : elements[at]
+            if (element === undefined) continue
+            element.setAttribute("data-mark-el", mark.id)
+            element.classList.add("mark-el")
+            if (mark.id === active) element.classList.add("mark-el-active")
+            resolved.push({ id: mark.id, number: mark.number, element })
+          } else if (typeof anchor.exact === "string") {
+            const found = findQuote(text, anchor)
+            const range = found === undefined ? undefined : rangeAt(body, found[0], found[1])
+            if (range !== undefined) resolved.push({ id: mark.id, number: mark.number, range })
           }
-        })
-        return true
+        }
+        if (supportsHighlights()) {
+          const ranges = (keep: (id: string) => boolean) =>
+            resolved.filter((entry) => entry.range !== undefined && keep(entry.id)).map((entry) => entry.range!)
+          CSS.highlights.set("artifact-comment", new Highlight(...ranges((id) => id !== active)))
+          CSS.highlights.set("artifact-comment-active", new Highlight(...ranges((id) => id === active)))
+        }
+        // Badges in the right margin, at their anchor's height, nudged down when they would overlap.
+        const top = node.getBoundingClientRect().top
+        let floor = -Infinity
+        const badges = resolved
+          .map((entry) => {
+            const box = entry.range?.getBoundingClientRect() ?? entry.element!.getBoundingClientRect()
+            return { entry, y: box.top - top }
+          })
+          .sort((a, b) => a.y - b.y)
+          .map(({ entry, y }) => {
+            const placed = Math.max(y, floor + 28)
+            floor = placed
+            const badge = document.createElement("button")
+            badge.type = "button"
+            badge.className = entry.id === active ? "mark-badge mark-badge-active" : "mark-badge"
+            badge.textContent = String(entry.number)
+            badge.dataset.markBadge = entry.id
+            badge.setAttribute("aria-label", `Comment ${entry.number}`)
+            badge.style.top = `${placed}px`
+            return badge
+          })
+        margin.replaceChildren(...badges)
+      }
+
+      const textTarget = (): Target | undefined => {
+        const selection = document.getSelection()
+        if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return undefined
+        const range = selection.getRangeAt(0)
+        if (!body.contains(range.commonAncestorContainer)) return undefined
+        const text = body.textContent ?? ""
+        const start = offsetOf(body, range.startContainer, range.startOffset)
+        const end = offsetOf(body, range.endContainer, range.endOffset)
+        const anchor = quoteAnchor(text, start, end, headingsOf(body))
+        if (anchor === undefined) return undefined
+        return {
+          anchor: anchor as unknown as Anchor,
+          label: `'${shortQuote(anchor.exact)}'`,
+          rect: toContent(range.getBoundingClientRect(), scroller())
+        }
+      }
+
+      const blockAt = (target: EventTarget | null): HTMLElement | undefined => {
+        if (!(target instanceof Element) || !body.contains(target)) return undefined
+        const element = target.closest<HTMLElement>(BLOCK_SELECTOR)
+        return element !== null && body.contains(element) ? element : undefined
       }
 
       const onPointerUp = (event: PointerEvent) => {
-        if (!(event.target instanceof Node) || !node.contains(event.target)) return
-        if (selected()) return
-        const offset = caretOffset(node, event.clientX, event.clientY)
-        const hit = offset === undefined ? undefined : spans.find((span) => offset >= span.start && offset <= span.end)
-        send(hit === undefined ? { _tag: "Cleared" } : { _tag: "ClickedMark", threadId: hit.id })
+        if (commentMode || !(event.target instanceof Node) || !body.contains(event.target)) return
+        const target = textTarget()
+        send(target === undefined ? { _tag: "Cleared" } : { _tag: "Selected", target })
       }
-      const onKeyUp = (event: KeyboardEvent) => {
-        if (event.shiftKey) selected()
+      let settle: ReturnType<typeof setTimeout> | undefined
+      // Touch selections settle after the finger lifts (handles): report once they stop changing.
+      const onSelectionChange = () => {
+        if (commentMode) return
+        clearTimeout(settle)
+        settle = setTimeout(() => {
+          const target = textTarget()
+          if (target !== undefined) send({ _tag: "Selected", target })
+        }, 400)
       }
+      const onPointerMove = (event: PointerEvent) => {
+        if (!commentMode) return
+        const element = blockAt(event.target)
+        if (element === hovered) return
+        hovered = element
+        send(element === undefined ? { _tag: "Unhovered" } : { _tag: "Hovered", target: targetOf(element) })
+      }
+      const onPointerLeave = () => {
+        if (!commentMode || hovered === undefined) return
+        hovered = undefined
+        send({ _tag: "Unhovered" })
+      }
+      const onClick = (event: MouseEvent) => {
+        const badge = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mark-badge]") : null
+        if (badge !== null) {
+          send({
+            _tag: "ClickedMark",
+            threadId: badge.dataset.markBadge!,
+            rect: toContent(badge.getBoundingClientRect(), scroller())
+          })
+          return
+        }
+        if (!commentMode) return
+        // In comment mode a click picks the block; links and the rest stay inert.
+        event.preventDefault()
+        event.stopPropagation()
+        const element = blockAt(event.target)
+        if (element !== undefined) send({ _tag: "Picked", target: targetOf(element) })
+      }
+      const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => paint())
 
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           document.addEventListener("pointerup", onPointerUp)
-          document.addEventListener("keyup", onKeyUp)
+          document.addEventListener("selectionchange", onSelectionChange)
+          node.addEventListener("pointermove", onPointerMove)
+          node.addEventListener("pointerleave", onPointerLeave)
+          node.addEventListener("click", onClick, true)
+          observer?.observe(node)
         }),
         () =>
           Effect.sync(() => {
             document.removeEventListener("pointerup", onPointerUp)
-            document.removeEventListener("keyup", onKeyUp)
+            document.removeEventListener("selectionchange", onSelectionChange)
+            node.removeEventListener("pointermove", onPointerMove)
+            node.removeEventListener("pointerleave", onPointerLeave)
+            node.removeEventListener("click", onClick, true)
+            observer?.disconnect()
+            clearTimeout(settle)
             if (supportsHighlights()) {
               CSS.highlights.delete("artifact-comment")
               CSS.highlights.delete("artifact-comment-active")
@@ -184,23 +306,29 @@ export const RenderDoc = Mount.makeStream(
         Effect.sync(() => {
           if (args.markdown !== rendered) {
             rendered = args.markdown
-            node.innerHTML = renderMarkdown(args.markdown)
+            body.innerHTML = renderMarkdown(args.markdown)
           }
           marks = args.marks
           active = args.active
-          highlight()
+          if (commentMode !== args.commentMode) {
+            commentMode = args.commentMode
+            node.classList.toggle("comment-mode", commentMode)
+            hovered = undefined
+          }
+          paint()
         })).pipe(Effect.forkScoped)
     }))
 )
 
-export interface DocViewProps {
-  readonly markdown: string
-  readonly marks: ReadonlyArray<Mark>
-  readonly active: string | null
-}
-
-export const DocView = <M>(h: Html.H<M>, props: DocViewProps, toMessage: (event: ViewEvent) => M) =>
+export const DocView = <M>(h: Html.H<M>, props: KindViewProps, toMessage: (event: ViewEvent) => M) =>
   h.article
     .class("doc")
     .attr("aria-label", "Document")
-    .onMount(RenderDoc({ markdown: props.markdown, marks: props.marks, active: props.active }).pipe(Mount.map(toMessage)))
+    .onMount(
+      RenderDoc({
+        markdown: props.text,
+        marks: props.marks,
+        active: props.active,
+        commentMode: props.commentMode
+      }).pipe(Mount.map(toMessage))
+    )

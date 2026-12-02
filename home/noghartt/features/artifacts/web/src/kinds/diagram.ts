@@ -1,13 +1,15 @@
-// `diagram`: Mermaid source drawn by Pele (loaded on demand) as themeable SVG;
-// a click names the node under it, when there is one, and its point.
+// `diagram`: Mermaid source drawn by Pele (loaded on demand) as themeable SVG.
+// In comment mode the node, edge or cluster under the pointer is outlined and
+// a click anchors to it (or to the point when nothing is under it).
 import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import DOMPurify from "dompurify"
 import { Effect, Queue, Schema, Stream } from "effect"
 import type { DiagramAnchor } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
-import type { Mark, ViewEvent } from "../domain/Selection.ts"
-import { Figure, percent, pointIn } from "./figure.ts"
+import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
+import { figureFrame } from "./figure.ts"
+import { pointIn } from "./figure.ts"
 
 const loadPele = () => import("pele")
 
@@ -15,69 +17,128 @@ const loadPele = () => import("pele")
 const sanitizeSvg = (svg: string): DocumentFragment =>
   DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true }, RETURN_DOM_FRAGMENT: true })
 
+const ELEMENT = ".pele-node, .pele-edge, .pele-edge-label, .pele-cluster"
+
+const textOf = (element: Element | null | undefined, selector: string): string =>
+  element === null || element === undefined
+    ? ""
+    : Array.from(element.querySelectorAll(selector)).map((text) => text.textContent ?? "").join(" ").trim()
+
+/** An edge's ends from Pele's id (`L_<from>_<to>_<n>`), named by their nodes' labels. */
+export const edgeEnds = (id: string, labels: ReadonlyMap<string, string>): string | undefined => {
+  const rest = /^L_(.+)_\d+$/.exec(id)?.[1]
+  if (rest === undefined) return undefined
+  for (const [from, fromLabel] of labels) {
+    if (!rest.startsWith(`${from}_`)) continue
+    const to = labels.get(rest.slice(from.length + 1))
+    if (to !== undefined) return `${fromLabel} → ${to}`
+  }
+  return undefined
+}
+
 export const RenderDiagram = Mount.makeStream(
   "RenderDiagram",
-  { args: { source: Schema.String } },
+  { args: { source: Schema.String, marks: Schema.Array(Mark), active: Schema.NullOr(Schema.String), commentMode: Schema.Boolean } },
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
+      const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
       const pele = yield* Effect.promise(loadPele)
-      const onClick = (event: MouseEvent) => {
-        const svg = node.querySelector("svg")
-        if (svg === null) return
-        const point = pointIn(svg.getBoundingClientRect(), event.clientX, event.clientY)
-        const target = event.target instanceof Element ? event.target.closest(".pele-node") : null
-        const nodeId = target?.getAttribute("data-id") ?? undefined
-        const label = target === null || target === undefined
-          ? undefined
-          : Array.from(target.querySelectorAll(".pele-label")).map((text) => text.textContent ?? "").join(" ").trim()
-        const anchor: DiagramAnchor = {
-          point,
-          ...(nodeId === undefined ? {} : { nodeId }),
-          ...(label === undefined || label === "" ? {} : { label })
+      const frame = figureFrame(node)
+      let source: string | undefined
+      let commentMode = false
+      let hovered: Element | undefined
+
+      const targetOf = (element: Element, event: MouseEvent): Target => {
+        const svg = frame.canvas.querySelector("svg")
+        const point = pointIn((svg ?? frame.canvas).getBoundingClientRect(), event.clientX, event.clientY)
+        const id = element.getAttribute("data-id") ?? undefined
+        const labels = new Map(
+          Array.from(frame.canvas.querySelectorAll(".pele-node")).map((n) => [n.getAttribute("data-id") ?? "", textOf(n, ".pele-label")])
+        )
+        let anchor: DiagramAnchor
+        let label: string
+        if (element.matches(".pele-cluster")) {
+          const name = textOf(element, ".pele-cluster-label") || id || ""
+          anchor = { element: "cluster", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
+          label = `Group '${name}'`
+        } else if (element.matches(".pele-edge, .pele-edge-label")) {
+          const ends = id === undefined ? undefined : edgeEnds(id, labels)
+          const text = id === undefined ? "" : textOf(frame.canvas.querySelector(`.pele-edge-label[data-id="${CSS.escape(id)}"]`), "text")
+          const name = [ends, text === "" ? undefined : `(${text})`].filter((part) => part !== undefined).join(" ") || id || ""
+          anchor = { element: "edge", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
+          label = `Edge '${name}'`
+        } else {
+          const name = textOf(element, ".pele-label") || id || ""
+          anchor = { element: "node", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
+          label = `Node '${name}'`
         }
-        const name = anchor.label ?? anchor.nodeId
-        Queue.offerUnsafe(queue, {
-          _tag: "Selected",
-          selection: {
-            anchor: anchor as unknown as Anchor,
-            label: name === undefined ? `a point at ${percent(point.x)},${percent(point.y)}` : `the node '${name}'`,
-            spot: { x: event.pageX, y: event.pageY }
-          }
-        })
+        return { anchor: anchor as unknown as Anchor, label, rect: frame.rectOf(element.getBoundingClientRect()) }
+      }
+      const elementAt = (target: EventTarget | null): Element | undefined => {
+        if (!(target instanceof Element) || !frame.canvas.contains(target)) return undefined
+        return target.closest(ELEMENT) ?? undefined
+      }
+      const onPointerMove = (event: PointerEvent) => {
+        if (!commentMode) return
+        const element = elementAt(event.target)
+        if (element === hovered) return
+        hovered = element
+        send(element === undefined ? { _tag: "Unhovered" } : { _tag: "Hovered", target: targetOf(element, event) })
+      }
+      const onPointerLeave = () => {
+        if (!commentMode || hovered === undefined) return
+        hovered = undefined
+        send({ _tag: "Unhovered" })
+      }
+      const onClick = (event: MouseEvent) => {
+        const pin = frame.pinClick(event)
+        if (pin !== undefined) return send(pin)
+        if (!commentMode || !(event.target instanceof Node) || !frame.canvas.contains(event.target)) return
+        event.preventDefault()
+        const element = elementAt(event.target)
+        send({ _tag: "Picked", target: element === undefined ? frame.pointTarget(event, "diagram") : targetOf(element, event) })
       }
       yield* Effect.acquireRelease(
-        Effect.sync(() => node.addEventListener("click", onClick)),
-        () => Effect.sync(() => node.removeEventListener("click", onClick))
-      )
-      yield* Stream.runForEach(changes, ({ source }) =>
         Effect.sync(() => {
-          try {
-            node.replaceChildren(sanitizeSvg(pele.render(source, { responsive: true }).svg))
-          } catch (error) {
-            const message = document.createElement("p")
-            message.className = "figure-error"
-            message.textContent = `Pele cannot draw this diagram: ${error instanceof Error ? error.message : String(error)}`
-            node.replaceChildren(message)
+          node.addEventListener("pointermove", onPointerMove)
+          node.addEventListener("pointerleave", onPointerLeave)
+          node.addEventListener("click", onClick)
+        }),
+        () =>
+          Effect.sync(() => {
+            node.removeEventListener("pointermove", onPointerMove)
+            node.removeEventListener("pointerleave", onPointerLeave)
+            node.removeEventListener("click", onClick)
+          })
+      )
+      yield* Stream.runForEach(changes, (args) =>
+        Effect.sync(() => {
+          if (args.source !== source) {
+            source = args.source
+            try {
+              frame.canvas.replaceChildren(sanitizeSvg(pele.render(args.source, { responsive: true }).svg))
+            } catch (error) {
+              const message = document.createElement("p")
+              message.className = "figure-error"
+              message.textContent = `Pele cannot draw this diagram: ${error instanceof Error ? error.message : String(error)}`
+              frame.canvas.replaceChildren(message)
+            }
           }
+          if (commentMode !== args.commentMode) {
+            commentMode = args.commentMode
+            node.classList.toggle("comment-mode", commentMode)
+            hovered = undefined
+          }
+          frame.paintPins(args.marks, args.active)
         })).pipe(Effect.forkScoped)
     }))
 )
 
-export interface FigureProps {
-  readonly source: string
-  readonly marks: ReadonlyArray<Mark>
-  readonly active: string | null
-}
-
-export const DiagramView = <M>(h: Html.H<M>, props: FigureProps, toMessage: (event: ViewEvent) => M) =>
-  Figure(
-    h,
-    h.div
-      .class("figure-canvas", "diagram")
-      .attr("aria-label", "Diagram")
-      .onMount(RenderDiagram({ source: props.source }).pipe(Mount.map(toMessage))),
-    props.marks,
-    props.active,
-    (threadId) => toMessage({ _tag: "ClickedMark", threadId })
-  )
-
+export const DiagramView = <M>(h: Html.H<M>, props: KindViewProps, toMessage: (event: ViewEvent) => M) =>
+  h.div
+    .class("figure", "diagram")
+    .attr("aria-label", "Diagram")
+    .onMount(
+      RenderDiagram({ source: props.text, marks: props.marks, active: props.active, commentMode: props.commentMode })
+        .pipe(Mount.map(toMessage))
+    )

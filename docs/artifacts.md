@@ -120,11 +120,11 @@ Adding a kind never touches the bridge: the server describes anchors, the bridge
 
 | Kind | Canonical file (what the agent reads and writes) | Browser | Comment anchor | Agent operations |
 | --- | --- | --- | --- | --- |
-| `doc` | `index.md` (GFM + frontmatter) | Milkdown (MIT, ProseMirror, Markdown-native) or CodeMirror 6 + preview | W3C TextQuote `{exact, prefix, suffix}` + heading path; re-anchored by quote after edits | `replace(old,new)` (fails if `old` changed, like the `edit` tool), `write` |
+| `doc` | `index.md` (GFM + frontmatter) | Milkdown (MIT, ProseMirror, Markdown-native) or CodeMirror 6 + preview | A text selection: W3C TextQuote `{type: "text", exact, prefix, suffix, headingPath}`, re-anchored by quote after edits. Or, in comment mode, a whole block: `{type: "element", tag, role, text, headingPath, index, row?, column?}`, re-anchored by headings, tag and text, then index | `replace(old,new)` (fails if `old` changed, like the `edit` tool), `write` |
 | `sheet` | Univer workbook snapshot (JSON, sparse `cellData`) | Univer (Apache-2.0 core with formulas; real-time collaboration is their paid Server SDK, which we do not need) | `{sheet, range: "B2:D9"}` | `read(range)` → Markdown table/CSV, `set(cells)`, `append(rows)`, `add_sheet` |
 | `canvas` | `.excalidraw` JSON (MIT) | Excalidraw; import from JSON Canvas and Mermaid | `{elementIds[], point}` in scene coordinates | `upsert(elements)`, `delete(ids)`, `from_mermaid(src)`, `read` → element summary |
 | `chart` | Vega-Lite spec `chart.vl.json` (BSD-3); data inline, from a file, or bound to a sheet range (`{"artifact": "q3-budget", "range": "A1:D9"}`, re-rendered when the sheet changes) | vega-embed | `{point}` plus the datum under it (`{field: value}`) | `set(spec)`, `patch(jsonPatch)`, `bind(sheet, range)` |
-| `diagram` | Mermaid syntax `diagram.mmd` | [Pele](https://pele.run) (Obsidian, MIT): renders Mermaid to SVG themed with CSS variables, synchronous, no runtime dependencies, every Mermaid 12.1 diagram type | `{nodeId?, label?, point}` (the SVG node under the click when Pele exposes one, else a normalized point) | `write`, `replace(old,new)`; "open as canvas" converts to Excalidraw |
+| `diagram` | Mermaid syntax `diagram.mmd` | [Pele](https://pele.run) (Obsidian, MIT): renders Mermaid to SVG themed with CSS variables, synchronous, no runtime dependencies, every Mermaid 12.1 diagram type | `{element?: "node" \| "edge" \| "cluster", nodeId?, label?, point}` (the Pele node, edge or cluster under the click, `nodeId` being its Pele id, else a normalized point) | `write`, `replace(old,new)`; "open as canvas" converts to Excalidraw |
 | `slides` | Markdown deck `slides.md`, `---` between slides (Marp-style) | own renderer over the doc kind's Markdown pipeline | `{slide, quote}` | as `doc`, plus `read(slide)` |
 | `app` | static directory + `artifact.json` manifest | sandboxed iframe + artifact SDK | CSS selector + text quote + point (artifact-server's anchor) | publish a version, read/write app state, push messages to the app |
 | `html`, `media`, `pdf` | files | iframe, `<img>`, `<video>`, pdf.js | selector or point | publish |
@@ -431,7 +431,7 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
   | `message` | artifact | `{threadId, message}` (a reply or a chat message) |
   | `agent` | artifact | `{link}` (the linked session's status, or a new link) |
   | `delivery` | artifact | `{delivery: {id, state, reason?, threadIds, messageIds}}` |
-  | `artifact` | global | `{artifact}` (published, new version, relinked) |
+  | `artifact` | global | `{artifact}` (published, new version, relinked, a comment opened or resolved) |
   | `agent` | global | `{agent}` |
 
 ### Auth
@@ -489,8 +489,27 @@ A delivery:
 
 A comment item's `body` is the thread's human messages that were not delivered yet (or whose
 delivery failed), joined by blank lines; a human reply therefore makes a thread unsent again.
-Every artifact object also carries its `link`, and a message carries `context` (chat) and, for
-human messages, `delivery`.
+Every artifact object also carries its `link` and `openComments` (open comment threads), and a
+message carries `context` (chat) and, for human messages, `delivery`.
+
+**Doc anchors.** A doc comment anchors to a text selection or to a whole block:
+
+- `{type: "text", exact, prefix?, suffix?, headingPath?}`: a W3C TextQuote over the rendered text.
+  Anchors stored before blocks existed have no `type` and decode as text.
+- `{type: "element", tag, role, text, headingPath, index, row?, column?, selector?}`:
+  - `role` is one of `paragraph`, `heading`, `list item`, `code block`, `table`, `table row`,
+    `table cell`, `image` or `quote`.
+  - `text` is the block's text (an image's alt text), at most 300 characters.
+  - `index` is the block's position among blocks of that tag under the same headings.
+  - `row` (1-based, header row included) and `column` (the header text) locate table rows and
+    cells.
+
+The server describes either kind for `where`, for example `the list item under 'Q3 plan › Risks':
+'Effect UI is a preview release.'` or `the table cell (row 3, 'Revenue') under 'Q3 plan ›
+Numbers': '120'`, and uses the block's `text` as the `quote`. Diagram anchors may name an
+`element` (`node`, `edge` or `cluster`), described as `the edge 'Web → Auth service (login)'` or
+`the group 'Backend'`. The bridge only formats `where` and `quote`, so new anchor shapes need no
+bridge change.
 
 Versions are always numbers in responses (`artifact.head` is the head number). Every `:id` in an
 artifact path accepts the id or the slug. A thread's (and a chat message's) `delivery` is
@@ -556,13 +575,77 @@ The server, the `doc`, `diagram` and `chart` kinds and the web UI live in
   blob directory; `Claims.ts` is the long-poll, woken through a `PubSub` (`Events.ts`), with a
   `Deferred` per waiting claim; `Http.ts` holds the handlers, the auth middleware, the Host guard
   and the web routes; `kinds/` has one module per kind; `cli.ts` is the `artifacts` command.
-- `web/`: the Effect UI app (Vite). Each kind's view is a mount island: `doc` renders Markdown with
-  marked + DOMPurify, `diagram` with Pele, `chart` with vega-embed (expressions run by
-  vega-interpreter, so the page needs no `eval`).
+- `web/`: the Effect UI app (Vite), described in Web UI below.
+  - Each kind's view is a mount island: `doc` renders Markdown with marked + DOMPurify,
+    `diagram` with Pele, and `chart` with vega-embed. Chart expressions run in
+    vega-interpreter, so the page needs no `eval`.
+  - `float/place.ts` is the one floating-position utility.
+  - `components/Conversation.ts` is the stream.
 - `tests/` (vitest + `@effect/vitest`): the server over real HTTP, including
   `bridge-contract.test.ts`, which plays the bridge's side of this protocol. The web side has
   Story and Scene tests next to its components, on happy-dom. The Nix build runs all of them, the
   type checks and an install check of the packaged CLI.
+
+### Web UI
+
+The UI follows claude.ai with an artifact open. It uses warm neutrals and a terracotta accent,
+system sans for the interface and a system serif for prose, with no webfonts. Light and dark
+follow `prefers-color-scheme`.
+
+- **Layout.**
+
+  | Width | Layout |
+  | --- | --- |
+  | ≥ 1100 px | The conversation column on the left (320–640 px). Its drag handle, also moved with the arrow keys, sets the width, which is remembered in localStorage. The artifact panel is on the right, with its own scroll. |
+  | 700–1099 px | The artifact fills the width; the conversation is a drawer from the right, opened by a header button with an unread badge. |
+  | < 700 px | One pane at a time, with a "Chat \| Artifact" toggle at the top. Popovers become bottom sheets, and tap targets are at least 44 px. |
+
+  The page never scrolls sideways; wide code blocks and tables scroll inside their own box.
+- **Panel header.**
+  - The title and a kind badge.
+  - The version switcher (‹ v2 of 3 ›; the label jumps to the latest).
+  - The session pill: `session X on host · working | idle | online | offline`, or `not linked`.
+  - Copy link, Download, and the Comment mode toggle.
+- **Conversation.**
+  - One chronological stream. The owner's messages are bubbles. The agent's messages are serif
+    prose, rendered as Markdown through the same safe path as docs. Comment threads are cards:
+    their number, the anchor (`› Intro · 'Revenue grows 40%'`), the messages, the delivery
+    state, a reply box, and Resolve/Reopen.
+  - Filter chips: All · Comments · Open · Resolved.
+  - A bar sends the open comments not sent yet, with an optional note.
+  - The composer is pinned at the bottom. Enter sends and Shift+Enter breaks the line. The
+    Interrupt toggle delivers the message as a steer.
+- **Commenting on text.** A selection gets a small toolbar:
+  - **Comment** opens a composer anchored to the selection.
+  - **Ask** attaches the selection to the chat composer as a removable quote chip. There is one
+    at a time, since Protocol v0's chat context holds one anchor.
+- **Commenting on elements.** Comment mode is the header toggle, or `c`; Esc leaves. While it
+  is on:
+  - The element under the pointer is outlined with a label chip: `List item`,
+    `Cell (row 4, 'Accounts')`, `Node 'Auth service'`, `Edge 'Web → Auth service (login)'` or
+    `Bar month=Mar, revenue=120`.
+  - A click opens the composer there. A figure click with nothing under it anchors to the point.
+  - Links do not navigate.
+
+  Outside comment mode, clicks and selections behave normally.
+- **Markers.**
+  - Text anchors are highlighted with the CSS Custom Highlight API; browsers without it get
+    the badges only.
+  - Element anchors get a tinted outline.
+  - Every open thread has a numbered badge: in the doc's right margin, or as a pin at its point
+    on figures. A marker opens the thread in a popover (a bottom sheet on phones) and marks
+    its card.
+  - Hovering a card highlights its anchor. Clicking a card's anchor scrolls the artifact to the
+    anchor and flashes it.
+- **Positioning.**
+  - `place()` puts a floating element beside its anchor and flips it when that side has no room.
+  - It shifts the element along the edge to stay inside the artifact panel when it fits there,
+    and always clamps it fully inside the viewport.
+  - The `Float` mount applies it on scroll, resize and size changes. It keeps anchors in the
+    artifact panel's content coordinates.
+- **Connections.** HTTP/1.1 allows six connections per server, and each page holds one or two
+  event streams. Pages are therefore `no-store`, which keeps them out of the back-forward cache,
+  and a page hidden into that cache anyway closes its streams and reloads when restored.
 
 ### Running it
 

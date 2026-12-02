@@ -1,7 +1,7 @@
 // W3C TextQuote anchors over a rendered document's text content: built from
 // a selection's offsets, and found again (re-anchored) after edits by the
 // quote and its context.
-import type { DocAnchor } from "../../../shared/src/Anchors.ts"
+import type { DocTextAnchor } from "../../../shared/src/Anchors.ts"
 
 export const CONTEXT = 32
 
@@ -17,7 +17,7 @@ export const quoteAnchor = (
   start: number,
   end: number,
   headings: ReadonlyArray<Heading>
-): DocAnchor | undefined => {
+): DocTextAnchor | undefined => {
   const exact = text.slice(start, end)
   if (exact.trim() === "") return undefined
   const path: Array<Heading> = []
@@ -27,6 +27,7 @@ export const quoteAnchor = (
     path.push(heading)
   }
   return {
+    type: "text",
     exact,
     prefix: text.slice(Math.max(0, start - CONTEXT), start),
     suffix: text.slice(end, end + CONTEXT),
@@ -50,7 +51,7 @@ const commonPrefix = (a: string, b: string): number => {
  * Where the anchor's quote is in `text` now: the occurrence of `exact` whose
  * surroundings best match the recorded prefix and suffix.
  */
-export const findQuote = (text: string, anchor: DocAnchor): readonly [number, number] | undefined => {
+export const findQuote = (text: string, anchor: DocTextAnchor): readonly [number, number] | undefined => {
   if (anchor.exact === "") return undefined
   let best: readonly [number, number] | undefined
   let bestScore = -1

@@ -1,37 +1,81 @@
-// `/a/:slug`: one artifact, rendered by its kind, with its version, its
-// session link, the comment popover, and the comments and chat panels. All of
-// it follows the artifact's SSE stream through the ArtifactState query.
-import { Command, Component, Head, UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+// `/a/:slug`, Claude-style: a conversation column (resizable) beside the
+// artifact panel on wide screens, a slide-over drawer on medium ones, and one
+// pane at a time ("Chat | Artifact") on phones. The artifact panel shows the
+// kind's view with its comment markers; a text selection gets a floating
+// toolbar (Comment, Ask), comment mode lets a click pick a whole element, and
+// one floating-position utility keeps the toolbar, composer, hover label and
+// thread popover inside the viewport (bottom sheets on phones).
+import { Command, Component, Head, Mount, Subscription, UiSchema } from "@effect/ui"
+import { Html, HtmlCommand, HtmlSubscription } from "@effect/ui/html"
 import { Button } from "@effect/ui-kit"
-import { Cause, Effect, Layer, Option, Schema } from "effect"
+import { Cause, Effect, Layer, Option, Queue, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { canonicalFile, isKindName } from "../../../../shared/src/Anchors.ts"
 import { Anchor, type Thread } from "../../../../shared/src/Domain.ts"
 import { ApiClient, reasonOf } from "../../api/ApiClient.ts"
-import { ChatPanel } from "../../components/ChatPanel.ts"
-import { CommentsPanel } from "../../components/CommentsPanel.ts"
+import { Conversation, isAgent } from "../../components/Conversation.ts"
+import { Icon } from "../../components/Icons.ts"
 import { LinkPill } from "../../components/LinkPill.ts"
+import { Prose } from "../../components/Prose.ts"
 import { SignIn } from "../../components/SignIn.ts"
-import { Selection, type ViewEvent } from "../../domain/Selection.ts"
-import { isFigure, KindView } from "../../kinds/index.ts"
-import { ArtifactState, type ArtifactView, FileText } from "../../queries/Artifacts.ts"
+import { type Mark, Target, type ViewEvent } from "../../domain/Selection.ts"
+import { Float, Rect } from "../../float/Float.ts"
+import { anchorLabel, KindView } from "../../kinds/index.ts"
+import { ArtifactState, type ArtifactView, FileText, fileUrl } from "../../queries/Artifacts.ts"
+
+export const Layout = Schema.Literals(["wide", "medium", "narrow"])
+export type Layout = typeof Layout.Type
+
+export const Pane = Schema.Literals(["chat", "artifact"])
+
+/** A selection attached to the next chat message (Claude's quote-reply); one at a time, as Protocol v0's chat context holds one anchor. */
+export const Quote = Schema.Struct({ anchor: Anchor, label: Schema.String, version: Schema.Number })
+export type Quote = typeof Quote.Type
 
 export const ArtifactPageMessage = UiSchema.TaggedEnum({
-  SelectedVersion: { value: Schema.String },
-  SelectedAnchor: { selection: Selection },
+  MeasuredLayout: { layout: Layout },
+  ClickedPane: { pane: Pane },
+  ClickedDrawer: {},
+  ClickedCloseDrawer: {},
+  ClickedCommentMode: {},
+  PressedCommentKey: {},
+  PressedEscape: {},
+  SelectedText: { target: Target },
   ClearedSelection: {},
-  ClickedMark: { threadId: Schema.String },
-  ClickedComment: {},
+  HoveredElement: { target: Target },
+  UnhoveredElement: {},
+  PickedElement: { target: Target },
+  ClickedMarker: { threadId: Schema.String, rect: Rect },
+  ClickedCommentSelection: {},
+  ClickedAskSelection: {},
   UpdatedComment: { body: Schema.String },
   ToggledSendNow: { checked: Schema.Boolean },
   SubmittedComment: {},
   ClickedCancelComment: {},
   SucceededCreateThread: { threadId: Schema.String },
   FailedCreateThread: { reason: Schema.String },
-  FocusedThread: { threadId: Schema.String },
+  ClickedClosePopover: {},
+  ClickedReplyInConversation: { threadId: Schema.String },
+  RevealedThread: { threadId: Schema.String },
+  HoveredThread: { threadId: Schema.NullOr(Schema.String) },
+  UpdatedChat: { body: Schema.String },
+  PressedChatEnter: {},
+  ClickedInterrupt: {},
+  SubmittedChat: {},
+  ClickedRemoveQuote: {},
+  SucceededPostChat: {},
+  FailedPostChat: { reason: Schema.String },
+  ClickedPreviousVersion: {},
+  ClickedNextVersion: {},
+  ClickedLatestVersion: {},
+  ClickedCopyLink: {},
+  CompletedCopyLink: { copied: Schema.Boolean },
+  ExpiredToast: {},
+  CompletedFocus: {},
+  ChangedState: {},
   ClickedDismissNotice: {}
 })
+export type ArtifactPageMessage = typeof ArtifactPageMessage.Type
 
 export class CreateThread extends Command.Service<CreateThread>()("artifacts/CreateThread", {
   args: {
@@ -55,28 +99,231 @@ export class CreateThread extends Command.Service<CreateThread>()("artifacts/Cre
   }))
 }
 
-const Composer = Schema.Struct({ selection: Selection, body: Schema.String, sendNow: Schema.Boolean })
+export class PostChat extends Command.Service<PostChat>()("artifacts/PostChat", {
+  args: {
+    artifactId: Schema.String,
+    body: Schema.String,
+    steer: Schema.Boolean,
+    quote: Schema.NullOr(Quote)
+  },
+  success: ArtifactPageMessage
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* ApiClient
+    return ({ artifactId, body, quote, steer }) =>
+      api.chat.chat({
+        params: { id: artifactId },
+        payload: { body, steer, ...(quote === null ? {} : { context: { version: quote.version, anchor: quote.anchor } }) }
+      }).pipe(
+        Effect.match({
+          onSuccess: () => ArtifactPageMessage.SucceededPostChat(),
+          onFailure: (error) => ArtifactPageMessage.FailedPostChat({ reason: reasonOf(error) })
+        })
+      )
+  }))
+}
+
+const afterPaint = (work: () => void) =>
+  Effect.promise(() =>
+    new Promise<void>((resolve) =>
+      // Two frames: a pane switch or a drawer change from the same update is drawn first.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          work()
+          resolve()
+        })
+      )
+    )
+  )
+
+const flash = (node: Element | null) => {
+  if (node === null) return
+  node.classList.remove("flash")
+  void (node as HTMLElement).offsetWidth
+  node.classList.add("flash")
+}
+
+/** Scrolls the artifact to a thread's marker and flashes it, and its element for element anchors. */
+export const RevealAnchor = Command.make("RevealAnchor", { args: { threadId: Schema.String } }, ({ threadId }) =>
+  afterPaint(() => {
+    const id = CSS.escape(threadId)
+    const badge = document.querySelector(`[data-mark-badge="${id}"]`)
+    const element = document.querySelector(`[data-mark-el="${id}"]`)
+    ;(element ?? badge)?.scrollIntoView({ block: "center", behavior: "smooth" })
+    flash(badge)
+    flash(element)
+  }).pipe(Effect.as(Component.noop)))
+
+/** Scrolls the conversation to a thread's card and flashes it. */
+export const RevealCard = Command.make("RevealCard", { args: { threadId: Schema.String } }, ({ threadId }) =>
+  afterPaint(() => {
+    const card = document.querySelector(`[data-thread="${CSS.escape(threadId)}"]`)
+    card?.scrollIntoView({ block: "nearest", behavior: "smooth" })
+    flash(card)
+  }).pipe(Effect.as(Component.noop)))
+
+export const CopyLink = Command.make("CopyLink", { args: { url: Schema.String } }, ({ url }) =>
+  Effect.promise(() => navigator.clipboard.writeText(url).then(() => true, () => false)).pipe(
+    Effect.map((copied) => ArtifactPageMessage.CompletedCopyLink({ copied }))
+  ))
+
+export const ChatInput = Html.ref("ChatInput", "textarea")
+export const CommentInput = Html.ref("CommentInput", "textarea")
+
+/** Focus the comment composer, or the chat composer (after Ask). */
+export const FocusComment = HtmlCommand.focus(CommentInput, () => ArtifactPageMessage.CompletedFocus())
+export const FocusChat = HtmlCommand.focus(ChatInput, () => ArtifactPageMessage.CompletedFocus())
+
+/** Reports the window's breakpoint: wide (≥1100 px), medium (≥700 px) or narrow (phones). */
+export const WatchLayout = Mount.makeStream("WatchLayout", {}, (_node: HTMLElement) =>
+  Stream.callback<Layout>(Effect.fnUntraced(function*(queue) {
+    const wide = window.matchMedia("(min-width: 1100px)")
+    const medium = window.matchMedia("(min-width: 700px)")
+    const report = () => void Queue.offerUnsafe(queue, wide.matches ? "wide" : medium.matches ? "medium" : "narrow")
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        wide.addEventListener("change", report)
+        medium.addEventListener("change", report)
+        report()
+      }),
+      () =>
+        Effect.sync(() => {
+          wide.removeEventListener("change", report)
+          medium.removeEventListener("change", report)
+        })
+    )
+  })))
+
+const CHAT_WIDTH = "artifacts.chatWidth"
+
+/** The drag handle between the conversation and the artifact: sets `--chat-w`, remembered in localStorage. */
+export const ResizeColumn = Mount.make("ResizeColumn", {}, (handle: HTMLElement) =>
+  Effect.gen(function*() {
+    const root = handle.closest<HTMLElement>(".workspace")
+    let width = 420
+    const apply = (next: number) => {
+      width = Math.round(Math.min(Math.max(next, 320), Math.max(320, Math.min(640, window.innerWidth - 480))))
+      root?.style.setProperty("--chat-w", `${width}px`)
+      handle.setAttribute("aria-valuenow", String(width))
+    }
+    const save = () => {
+      try {
+        localStorage.setItem(CHAT_WIDTH, String(width))
+      } catch {
+        // private mode: the width just isn't remembered
+      }
+    }
+    const saved = Number(globalThis.localStorage?.getItem(CHAT_WIDTH))
+    if (Number.isFinite(saved) && saved > 0) apply(saved)
+    let dragging = false
+    const down = (event: PointerEvent) => {
+      dragging = true
+      handle.setPointerCapture?.(event.pointerId)
+      event.preventDefault()
+    }
+    const move = (event: PointerEvent) => {
+      if (dragging && root !== null) apply(event.clientX - root.getBoundingClientRect().left)
+    }
+    const up = () => {
+      if (!dragging) return
+      dragging = false
+      save()
+    }
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+      event.preventDefault()
+      apply(width + (event.key === "ArrowRight" ? 24 : -24))
+      save()
+    }
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        handle.addEventListener("pointerdown", down)
+        handle.addEventListener("pointermove", move)
+        handle.addEventListener("pointerup", up)
+        handle.addEventListener("pointercancel", up)
+        handle.addEventListener("keydown", key)
+      }),
+      () =>
+        Effect.sync(() => {
+          handle.removeEventListener("pointerdown", down)
+          handle.removeEventListener("pointermove", move)
+          handle.removeEventListener("pointerup", up)
+          handle.removeEventListener("pointercancel", up)
+          handle.removeEventListener("keydown", key)
+        })
+    )
+    return yield* Effect.as(Effect.never, Component.noop)
+  }))
+
+const Composer = Schema.Struct({ target: Target, body: Schema.String, sendNow: Schema.Boolean })
 
 const ArtifactPageModel = Schema.Struct({
   /** The version shown; null follows the head. */
   version: Schema.NullOr(Schema.Number),
-  selection: Schema.NullOr(Selection),
+  layout: Layout,
+  /** Phones show one pane at a time. */
+  pane: Pane,
+  /** Medium screens show the conversation as a drawer. */
+  drawer: Schema.Boolean,
+  commentMode: Schema.Boolean,
+  /** The text selection the toolbar floats over. */
+  selection: Schema.NullOr(Target),
+  /** The element under the pointer in comment mode. */
+  hover: Schema.NullOr(Target),
   composer: Schema.NullOr(Composer),
+  popover: Schema.NullOr(Schema.Struct({ threadId: Schema.String, rect: Rect })),
+  /** The thread picked (marker, card, new comment). */
   active: Schema.NullOr(Schema.String),
-  notice: Schema.NullOr(Schema.String)
+  /** The thread whose card the pointer is over. */
+  hot: Schema.NullOr(Schema.String),
+  quote: Schema.NullOr(Quote),
+  chat: Schema.String,
+  steer: Schema.Boolean,
+  /** How many agent messages the person has seen (the unread badge). */
+  seen: Schema.NullOr(Schema.Number),
+  notice: Schema.NullOr(Schema.String),
+  toast: Schema.NullOr(Schema.String)
 })
-type ArtifactPageModel = typeof ArtifactPageModel.Type
+export type ArtifactPageModel = typeof ArtifactPageModel.Type
 
 const shownVersion = (model: ArtifactPageModel, state: ArtifactView): number => model.version ?? state.artifact.head
 
-const fromView = (event: ViewEvent) => {
+/** Comment threads numbered by creation, as on the markers and the cards. */
+export const numbersOf = (threads: ReadonlyArray<Thread>): Record<string, number> =>
+  Object.fromEntries(
+    threads
+      .filter((thread) => thread.kind === "comment")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((thread, index) => [thread.id, index + 1])
+  )
+
+const marksOf = (threads: ReadonlyArray<Thread>, numbers: Record<string, number>): Array<Mark> =>
+  threads.flatMap((thread) =>
+    thread.kind === "comment" && thread.state === "open" && thread.anchor !== null
+      ? [{ id: thread.id, number: numbers[thread.id] ?? 0, anchor: thread.anchor }]
+      : []
+  )
+
+const agentCount = (threads: ReadonlyArray<Thread>): number =>
+  threads.reduce((count, thread) => count + thread.messages.filter((message) => isAgent(message.author)).length, 0)
+
+const chatVisible = (model: ArtifactPageModel): boolean =>
+  model.layout === "wide" || (model.layout === "medium" && model.drawer) || (model.layout === "narrow" && model.pane === "chat")
+
+const fromView = (event: ViewEvent): ArtifactPageMessage => {
   switch (event._tag) {
     case "Selected":
-      return ArtifactPageMessage.SelectedAnchor({ selection: event.selection })
+      return ArtifactPageMessage.SelectedText({ target: event.target })
     case "Cleared":
       return ArtifactPageMessage.ClearedSelection()
+    case "Hovered":
+      return ArtifactPageMessage.HoveredElement({ target: event.target })
+    case "Unhovered":
+      return ArtifactPageMessage.UnhoveredElement()
+    case "Picked":
+      return ArtifactPageMessage.PickedElement({ target: event.target })
     case "ClickedMark":
-      return ArtifactPageMessage.ClickedMark({ threadId: event.threadId })
+      return ArtifactPageMessage.ClickedMarker({ threadId: event.threadId, rect: event.rect })
   }
 }
 
@@ -86,7 +333,11 @@ const ArtifactPageDef = Html.component({
   model: ArtifactPageModel,
   message: ArtifactPageMessage,
   queries: {
-    state: { query: ArtifactState, args: ({ props }) => ({ slug: props.slug }) },
+    state: {
+      query: ArtifactState,
+      args: ({ props }) => ({ slug: props.slug }),
+      onChange: (result) => (AsyncResult.isSuccess(result) ? ArtifactPageMessage.ChangedState() : undefined)
+    },
     file: {
       query: FileText,
       args: ({ model, queries }) => {
@@ -99,20 +350,136 @@ const ArtifactPageDef = Html.component({
   }
 })
 
-const popover = ArtifactPageDef.fragment((h, model: ArtifactPageModel, linked: boolean) => {
+// ------------------------------------------------------------------ view
+
+const versionSwitcher = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView) => {
+  const shown = shownVersion(model, state)
+  const head = state.artifact.head
+  const version = state.versions.find((entry) => entry.number === shown)
+  return h.div.class("versions").attr("role", "group").attr("aria-label", "Version").children(
+    Button(h, { onPress: ArtifactPageMessage.ClickedPreviousVersion(), props: { disabled: shown <= 1 } })
+      .class("icon-button")
+      .attr("aria-label", "Previous version")
+      .children(Icon(h, "left")),
+    Button(h, { onPress: ArtifactPageMessage.ClickedLatestVersion(), props: { disabled: shown === head } })
+      .class("version-label")
+      .attr("title", version?.message ?? (shown === head ? "The latest version" : "Show the latest version"))
+      .children(`v${shown} of ${head}`),
+    Button(h, { onPress: ArtifactPageMessage.ClickedNextVersion(), props: { disabled: shown >= head } })
+      .class("icon-button")
+      .attr("aria-label", "Next version")
+      .children(Icon(h, "right"))
+  )
+})
+
+const unreadOf = (model: ArtifactPageModel, state: ArtifactView): number =>
+  model.seen === null ? 0 : Math.max(0, agentCount(state.threads) - model.seen)
+
+const panelHead = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView) => {
+  const { artifact } = state
+  const shown = shownVersion(model, state)
+  const unread = unreadOf(model, state)
+  const file = isKindName(artifact.kind) ? canonicalFile[artifact.kind] : undefined
+  return h.header.class("panel-head").children(
+    h.div.class("panel-title").children(
+      h.h1(artifact.title),
+      h.span.class("kind-badge").children(artifact.kind)
+    ),
+    h.div.class("panel-tools").children(
+      versionSwitcher(h, model, state),
+      LinkPill(h, state.link),
+      h.div.class("panel-actions").children(
+        Button(h, { onPress: ArtifactPageMessage.ClickedCopyLink() })
+          .class("icon-button")
+          .attr("aria-label", "Copy link")
+          .attr("title", "Copy link")
+          .children(Icon(h, "link")),
+        file !== undefined &&
+          h.a
+            .class("icon-button")
+            .attr("href", fileUrl(artifact.id, shown, file))
+            .attr("download", file)
+            .attr("aria-label", `Download ${file}`)
+            .attr("title", `Download ${file}`)
+            .children(Icon(h, "download")),
+        Button(h, { onPress: ArtifactPageMessage.ClickedCommentMode() })
+          .class("mode-button", model.commentMode && "on")
+          .attr("aria-pressed", model.commentMode ? "true" : "false")
+          .attr("title", model.commentMode ? "Leave comment mode (Esc)" : "Comment on an element (c)")
+          .children(Icon(h, "comment"), h.span.class("mode-label").children(model.commentMode ? "Commenting" : "Comment")),
+        Button(h, { onPress: ArtifactPageMessage.ClickedDrawer() })
+          .class("icon-button", "drawer-button")
+          .attr("aria-label", unread > 0 ? `Conversation, ${unread} unread` : "Conversation")
+          .attr("aria-expanded", model.drawer ? "true" : "false")
+          .children(Icon(h, "chat"), unread > 0 && h.span.class("unread").children(String(unread)))
+      )
+    )
+  )
+})
+
+const chatComposer = ArtifactPageDef.fragment((h, model: ArtifactPageModel) =>
+  h.form.class("composer").on("submit", ArtifactPageMessage.SubmittedChat()).children(
+    model.quote !== null &&
+      h.div.class("quote-chips").children(
+        h.span.class("quote-chip").children(
+          Icon(h, "quote"),
+          h.span.class("quote-text").children(model.quote.label),
+          Button(h, { onPress: ArtifactPageMessage.ClickedRemoveQuote() })
+            .class("chip-remove")
+            .attr("aria-label", "Remove the quote")
+            .children(Icon(h, "close"))
+        )
+      ),
+    h.textarea
+      .ref(ChatInput)
+      .attr("aria-label", "Message")
+      .attr("rows", "2")
+      .attr("placeholder", "Message the session…")
+      .value(model.chat)
+      .on("input", ({ value }) => ArtifactPageMessage.UpdatedChat({ body: value }))
+      .on("keydown", ({ key, shift }) => (key === "Enter" && !shift ? ArtifactPageMessage.PressedChatEnter() : undefined), {
+        preventDefault: true
+      }),
+    h.div.class("composer-row").children(
+      Button(h, { onPress: ArtifactPageMessage.ClickedInterrupt() })
+        .class("icon-button", "interrupt", model.steer && "on")
+        .attr("aria-pressed", model.steer ? "true" : "false")
+        .attr("aria-label", "Interrupt")
+        .attr("title", "Interrupt: deliver at once, even while the session is working")
+        .children(Icon(h, "bolt")),
+      h.span.class("composer-hint").children("Enter to send · Shift+Enter for a new line"),
+      h.button
+        .attr("type", "submit")
+        .class("send")
+        .attr("aria-label", "Send")
+        .disabled(model.chat.trim() === "" || h.isRunning(PostChat))
+        .children(Icon(h, "send"))
+    )
+  ))
+
+const floating = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView, numbers: Record<string, number>) => {
+  const linked = state.link !== null
   if (model.composer !== null) {
-    const { body, selection, sendNow } = model.composer
+    const { body, sendNow, target } = model.composer
     return h.form
-      .class("popover", "composer")
+      .key("composer")
+      .class("float", "composer-pop")
       .attr("aria-label", "New comment")
-      .style({ left: `${selection.spot.x}px`, top: `${selection.spot.y + 6}px` })
+      .onMount(Float({ anchor: target.rect, side: "bottom", sheet: true }))
       .on("submit", ArtifactPageMessage.SubmittedComment())
       .children(
-        h.p.class("muted").children(`On ${selection.label}`),
+        h.div.class("pop-head").children(
+          h.span.class("pop-title").children("Comment on ", h.strong(target.label)),
+          Button(h, { onPress: ArtifactPageMessage.ClickedCancelComment() })
+            .class("icon-button")
+            .attr("aria-label", "Cancel")
+            .children(Icon(h, "close"))
+        ),
         h.textarea
+          .ref(CommentInput)
           .attr("aria-label", "Comment")
           .attr("rows", "3")
-          .attr("placeholder", "Comment…")
+          .attr("placeholder", "Add a comment…")
           .value(body)
           .on("input", ({ value }) => ArtifactPageMessage.UpdatedComment({ body: value })),
         h.div.class("row").children(
@@ -122,149 +489,317 @@ const popover = ArtifactPageDef.fragment((h, model: ArtifactPageModel, linked: b
               .checked(sendNow && linked)
               .disabled(!linked)
               .on("change", ({ checked }) => ArtifactPageMessage.ToggledSendNow({ checked })),
-            "send to agent now"
+            linked ? "send to agent now" : "not linked: kept here"
           ),
-          Button(h, { onPress: ArtifactPageMessage.ClickedCancelComment() }).children("Cancel"),
-          h.button.attr("type", "submit").disabled(body.trim() === "" || h.isRunning(CreateThread)).children("Comment")
+          h.button.attr("type", "submit").class("primary").disabled(body.trim() === "" || h.isRunning(CreateThread)).children(
+            "Comment"
+          )
         )
       )
   }
-  if (model.selection === null) return null
-  const { spot } = model.selection
-  return h.div
-    .class("popover", "comment-button")
-    .style({ left: `${spot.x}px`, top: `${spot.y + 6}px` })
-    .children(Button(h, { onPress: ArtifactPageMessage.ClickedComment() }).children("Comment"))
-})
-
-const header = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView) => {
-  const shown = shownVersion(model, state)
-  return h.header.class("artifact-head").children(
-    h.div.class("title-row").children(
-      h.h1(state.artifact.title),
-      LinkPill(h, state.link)
-    ),
-    h.div.class("meta").children(
-      h.span.class("kind").children(state.artifact.kind),
-      h.label.class("version").children(
-        "version ",
-        h.select
-          .attr("aria-label", "Version")
-          .on("change", ({ value }) => ArtifactPageMessage.SelectedVersion({ value }))
-          .children(
-            state.versions.map((version) =>
-              h.option
-                .key(String(version.number))
-                .attr("value", version.number === state.artifact.head ? "head" : String(version.number))
-                .selected(version.number === shown && (model.version !== null || version.number === state.artifact.head))
-                .children(
-                  `v${version.number}${version.number === state.artifact.head ? " (latest)" : ""}${
-                    version.message === null ? "" : ` · ${version.message}`
-                  }`
-                )
+  if (model.popover !== null) {
+    const thread = state.threads.find((entry) => entry.id === model.popover!.threadId)
+    if (thread !== undefined) {
+      return h.div
+        .key("popover")
+        .class("float", "thread-pop")
+        .attr("role", "dialog")
+        .attr("aria-label", "Comment thread")
+        .onMount(Float({ anchor: model.popover.rect, side: "bottom", sheet: true }))
+        .children(
+          h.div.class("pop-head").children(
+            h.span.class("pop-title").children(
+              h.span.class("card-number").children(String(numbers[thread.id] ?? "")),
+              anchorLabel(state.artifact.kind, thread.anchor, thread.where)
+            ),
+            Button(h, { onPress: ArtifactPageMessage.ClickedClosePopover() })
+              .class("icon-button")
+              .attr("aria-label", "Close")
+              .children(Icon(h, "close"))
+          ),
+          h.ol.class("card-messages").children(
+            thread.messages.map((message) =>
+              h.li.key(message.id).class("card-message", isAgent(message.author) ? "from-agent" : "from-owner").children(
+                h.div.class("msg-meta").children(message.author.replace(/^agent:/, "")),
+                isAgent(message.author) ? Prose(h, message.body) : h.p.class("card-body").children(message.body)
+              )
             )
+          ),
+          h.div.class("row").children(
+            Button(h, { onPress: ArtifactPageMessage.ClickedReplyInConversation({ threadId: thread.id }) })
+              .class("primary")
+              .children("Reply in the conversation")
           )
+        )
+    }
+  }
+  if (model.commentMode && model.hover !== null) {
+    return [
+      h.div.key("outline").class("float", "hover-outline").attr("aria-hidden", "true").onMount(
+        Float({ anchor: model.hover.rect, side: "cover", sheet: false })
       ),
-      h.span.class("muted").children(`by ${state.artifact.createdBy}`),
-      model.version !== null && model.version !== state.artifact.head &&
-        h.span.class("badge", "badge-old").children(`showing v${model.version}; latest is v${state.artifact.head}`)
-    )
-  )
+      h.div.key("label").class("float", "hover-label").attr("role", "status").onMount(
+        Float({ anchor: model.hover.rect, side: "top", sheet: false })
+      ).children(model.hover.label)
+    ]
+  }
+  if (!model.commentMode && model.selection !== null) {
+    return h.div
+      .key("toolbar")
+      .class("float", "toolbar")
+      .attr("role", "toolbar")
+      .attr("aria-label", "Selection")
+      .onMount(Float({ anchor: model.selection.rect, side: "top", sheet: true }))
+      .children(
+        Button(h, { onPress: ArtifactPageMessage.ClickedCommentSelection() }).children(Icon(h, "comment"), "Comment"),
+        Button(h, { onPress: ArtifactPageMessage.ClickedAskSelection() }).children(Icon(h, "quote"), "Ask")
+      )
+  }
+  return null
 })
 
-const body = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView) => {
-  const comments = state.threads.filter((thread) => thread.kind === "comment")
-  const marks = comments
-    .filter((thread): thread is Thread & { anchor: NonNullable<Thread["anchor"]> } =>
-      thread.state === "open" && thread.anchor !== null
-    )
-    .map((thread) => ({ id: thread.id, anchor: thread.anchor }))
+const workspace = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: ArtifactView) => {
+  const numbers = numbersOf(state.threads)
+  const marks = marksOf(state.threads, numbers)
   const linked = state.link !== null
-  const chat = state.threads.find((thread) => thread.kind === "chat") ?? null
-  return h.div.class("artifact").children(
-    header(h, model, state),
-    model.notice !== null &&
-      h.div.class("alert", "notice").attr("role", "alert").children(
-        model.notice,
-        Button(h, { onPress: ArtifactPageMessage.ClickedDismissNotice() }).children("Dismiss")
+  const unread = unreadOf(model, state)
+  return h.div
+    .class(
+      "workspace",
+      `layout-${model.layout}`,
+      `pane-${model.pane}`,
+      model.drawer && "drawer-open",
+      model.commentMode && "commenting"
+    )
+    .onMount(WatchLayout().pipe(Mount.map((layout) => ArtifactPageMessage.MeasuredLayout({ layout }))))
+    .children(
+      h.div.class("pane-toggle").attr("role", "tablist").attr("aria-label", "Show").children(
+        Button(h, { onPress: ArtifactPageMessage.ClickedPane({ pane: "chat" }) })
+          .attr("role", "tab")
+          .attr("aria-selected", model.pane === "chat" ? "true" : "false")
+          .children("Chat", unread > 0 && h.span.class("unread").children(String(unread))),
+        Button(h, { onPress: ArtifactPageMessage.ClickedPane({ pane: "artifact" }) })
+          .attr("role", "tab")
+          .attr("aria-selected", model.pane === "artifact" ? "true" : "false")
+          .children("Artifact")
       ),
-    h.div.class("artifact-body").children(
-      h.section.class("artifact-main").children(
-        isFigure(state.artifact.kind) && h.p.class("hint", "muted").children("Click the figure to comment on a spot."),
-        AsyncResult.match(h.queries.file, {
-          onInitial: () => h.p.class("muted").children("Loading…"),
-          onFailure: (failure) =>
-            h.p.class("alert").children(`Cannot load this version: ${
-              Option.getOrElse(Cause.findErrorOption(failure.cause), () => "unknown error")
-            }`),
-          onSuccess: ({ value }) =>
-            KindView(h, state.artifact.kind, { text: value, marks, active: model.active }, fromView)
-        })
-      ),
-      h.aside.class("artifact-side").children(
-        CommentsPanel(h, {
-          props: { artifactId: state.artifact.id, threads: comments, linked, active: model.active },
-          onEmit: { Focused: ({ threadId }) => ArtifactPageMessage.FocusedThread({ threadId }) }
-        }),
-        ChatPanel(h, {
+      h.aside.class("chat-column").attr("aria-label", "Conversation").children(
+        h.div.class("chat-head").children(
+          h.h2("Conversation"),
+          Button(h, { onPress: ArtifactPageMessage.ClickedCloseDrawer() })
+            .class("icon-button", "drawer-close")
+            .attr("aria-label", "Close the conversation")
+            .children(Icon(h, "close"))
+        ),
+        Conversation(h, {
           props: {
             artifactId: state.artifact.id,
-            thread: chat,
-            selection: model.selection,
-            version: shownVersion(model, state),
-            linked
+            kind: state.artifact.kind,
+            threads: state.threads,
+            numbers,
+            linked,
+            active: model.active
+          },
+          onEmit: {
+            Revealed: ({ threadId }) => ArtifactPageMessage.RevealedThread({ threadId }),
+            Hovered: ({ threadId }) => ArtifactPageMessage.HoveredThread({ threadId })
           }
-        })
-      )
-    ),
-    popover(h, model, linked)
-  )
+        }),
+        chatComposer(h, model)
+      ),
+      h.div
+        .class("resize-handle")
+        .attr("role", "separator")
+        .attr("aria-orientation", "vertical")
+        .attr("aria-label", "Resize the conversation")
+        .attr("tabindex", "0")
+        .onMount(ResizeColumn()),
+      h.section.class("artifact-panel").attr("aria-label", state.artifact.title).children(
+        panelHead(h, model, state),
+        model.notice !== null &&
+          h.div.class("notice").attr("role", "alert").children(
+            h.span(model.notice),
+            Button(h, { onPress: ArtifactPageMessage.ClickedDismissNotice() }).class("quiet").children("Dismiss")
+          ),
+        model.commentMode &&
+          h.p.class("mode-hint").children("Comment mode: click an element to comment on it. Esc leaves."),
+        h.div.class("artifact-scroll").children(
+          h.div.class("artifact-content").children(
+            AsyncResult.match(h.queries.file, {
+              onInitial: () => h.p.class("muted").children("Loading…"),
+              onFailure: (failure) =>
+                h.p.class("alert").children(`Cannot load this version: ${
+                  Option.getOrElse(Cause.findErrorOption(failure.cause), () => "unknown error")
+                }`),
+              onSuccess: ({ value }) =>
+                KindView(h, state.artifact.kind, {
+                  text: value,
+                  marks,
+                  active: model.hot ?? model.active,
+                  commentMode: model.commentMode
+                }, fromView)
+            })
+          )
+        )
+      ),
+      floating(h, model, state, numbers),
+      model.toast !== null && h.div.class("toast").attr("role", "status").children(model.toast)
+    )
 })
 
+// ---------------------------------------------------------------- update
+
+const closeFloats = { selection: null, hover: null, composer: null, popover: null } as const
+
+const withState = (
+  $: { readonly queries: { readonly state: AsyncResult.AsyncResult<ArtifactView, unknown> } }
+): ArtifactView | undefined => (AsyncResult.isSuccess($.queries.state) ? $.queries.state.value : undefined)
+
+const markSeen = (model: ArtifactPageModel, state: ArtifactView | undefined): number | null =>
+  state === undefined ? model.seen : agentCount(state.threads)
+
+const toVersion = (state: ArtifactView | undefined, version: number): number | null =>
+  state === undefined || version >= state.artifact.head ? null : Math.max(1, version)
+
 export const ArtifactPageNoDeps = ArtifactPageDef.make({
-  init: () => ({ version: null, selection: null, composer: null, active: null, notice: null }),
+  init: () => ({
+    version: null,
+    layout: "wide" as const,
+    pane: "artifact" as const,
+    drawer: false,
+    commentMode: false,
+    selection: null,
+    hover: null,
+    composer: null,
+    popover: null,
+    active: null,
+    hot: null,
+    quote: null,
+    chat: "",
+    steer: false,
+    seen: null,
+    notice: null,
+    toast: null
+  }),
   update: {
-    SelectedVersion: ($, { value }) => {
-      const version = value === "head" ? null : Number(value)
-      return $.evolve({ version: Number.isInteger(version) ? version : null, selection: null, composer: null })
-    },
-    SelectedAnchor: ($, { selection }) => $.evolve({ selection }),
-    ClearedSelection: ($) => ($.model.composer === null ? $.evolve({ selection: null }) : $.model),
-    ClickedMark: ($, { threadId }) => $.evolve({ active: threadId }),
-    ClickedComment: ($) =>
+    MeasuredLayout: ($, { layout }) => $.evolve({ layout, drawer: (drawer) => layout === "medium" && drawer }),
+    ClickedPane: ($, { pane }) =>
+      $.evolve({ pane, ...closeFloats, seen: pane === "chat" ? markSeen($.model, withState($)) : $.model.seen }),
+    ClickedDrawer: ($) =>
+      $.evolve({ drawer: !$.model.drawer, seen: !$.model.drawer ? markSeen($.model, withState($)) : $.model.seen }),
+    ClickedCloseDrawer: ($) => $.evolve({ drawer: false }),
+    ClickedCommentMode: ($) =>
+      $.evolve({ commentMode: !$.model.commentMode, ...closeFloats, pane: $.model.commentMode ? $.model.pane : "artifact" }),
+    PressedCommentKey: ($) =>
+      $.evolve({ commentMode: !$.model.commentMode, ...closeFloats, pane: $.model.commentMode ? $.model.pane : "artifact" }),
+    PressedEscape: ($) =>
+      $.model.composer !== null
+        ? $.evolve({ composer: null })
+        : $.model.popover !== null
+        ? $.evolve({ popover: null })
+        : $.model.commentMode
+        ? $.evolve({ commentMode: false, hover: null })
+        : $.evolve({ selection: null }),
+    SelectedText: ($, { target }) => $.evolve({ selection: target, popover: null }),
+    ClearedSelection: ($) => $.evolve({ selection: null }),
+    HoveredElement: ($, { target }) => $.evolve({ hover: target }),
+    UnhoveredElement: ($) => $.evolve({ hover: null }),
+    PickedElement: ($, { target }) =>
+      $.evolve({ composer: { target, body: "", sendNow: false }, hover: null, popover: null }).run(FocusComment),
+    ClickedMarker: ($, { rect, threadId }) =>
+      $.evolve({ popover: { threadId, rect }, active: threadId, selection: null, composer: null }),
+    ClickedCommentSelection: ($) =>
       $.model.selection === null
         ? $.model
-        : $.evolve({ composer: { selection: $.model.selection, body: "", sendNow: false } }),
+        : $.evolve({ composer: { target: $.model.selection, body: "", sendNow: false }, selection: null }).run(FocusComment),
+    ClickedAskSelection: ($) => {
+      const selection = $.model.selection
+      const state = withState($)
+      if (selection === null || state === undefined) return $.model
+      return $.evolve({
+        quote: { anchor: selection.anchor, label: selection.label, version: shownVersion($.model, state) },
+        selection: null,
+        pane: "chat",
+        drawer: $.model.layout === "medium" ? true : $.model.drawer
+      }).run(FocusChat)
+    },
     UpdatedComment: ($, { body }) =>
       $.evolve({ composer: (composer) => (composer === null ? null : { ...composer, body }) }),
     ToggledSendNow: ($, { checked }) =>
       $.evolve({ composer: (composer) => (composer === null ? null : { ...composer, sendNow: checked }) }),
     SubmittedComment: ($) => {
       const composer = $.model.composer
-      const state = $.queries.state
-      if (composer === null || composer.body.trim() === "" || !AsyncResult.isSuccess(state)) return $.model
+      const state = withState($)
+      if (composer === null || composer.body.trim() === "" || state === undefined) return $.model
       return $.evolve({ notice: null }).run(
         CreateThread.make({
-          artifactId: state.value.artifact.id,
-          version: shownVersion($.model, state.value),
-          anchor: composer.selection.anchor,
+          artifactId: state.artifact.id,
+          version: shownVersion($.model, state),
+          anchor: composer.target.anchor,
           body: composer.body.trim(),
-          send: composer.sendNow && state.value.link !== null
+          send: composer.sendNow && state.link !== null
         })
       )
     },
     ClickedCancelComment: ($) => $.evolve({ composer: null }),
     SucceededCreateThread: ($, { threadId }) => $.evolve({ composer: null, selection: null, active: threadId }),
     FailedCreateThread: ($, { reason }) => $.evolve({ notice: reason }),
-    FocusedThread: ($, { threadId }) => $.evolve({ active: threadId }),
+    ClickedClosePopover: ($) => $.evolve({ popover: null }),
+    ClickedReplyInConversation: ($, { threadId }) =>
+      $.evolve({
+        popover: null,
+        active: threadId,
+        pane: "chat",
+        drawer: $.model.layout === "medium" ? true : $.model.drawer
+      }).run(RevealCard.make({ threadId })),
+    RevealedThread: ($, { threadId }) =>
+      $.evolve({ active: threadId, pane: "artifact", drawer: false, ...closeFloats }).run(RevealAnchor.make({ threadId })),
+    HoveredThread: ($, { threadId }) => $.evolve({ hot: threadId }),
+    UpdatedChat: ($, { body }) => $.evolve({ chat: body }),
+    PressedChatEnter: ($) => $.evolve({}).run(...submitChat($)),
+    ClickedInterrupt: ($) => $.evolve({ steer: !$.model.steer }),
+    SubmittedChat: ($) => $.evolve({}).run(...submitChat($)),
+    ClickedRemoveQuote: ($) => $.evolve({ quote: null }),
+    SucceededPostChat: ($) => $.evolve({ chat: "", steer: false, quote: null }),
+    FailedPostChat: ($, { reason }) => $.evolve({ notice: reason }),
+    ClickedPreviousVersion: ($) => {
+      const state = withState($)
+      return state === undefined ? $.model : $.evolve({ version: toVersion(state, shownVersion($.model, state) - 1), ...closeFloats })
+    },
+    ClickedNextVersion: ($) => {
+      const state = withState($)
+      return state === undefined ? $.model : $.evolve({ version: toVersion(state, shownVersion($.model, state) + 1), ...closeFloats })
+    },
+    ClickedLatestVersion: ($) => $.evolve({ version: null, ...closeFloats }),
+    ClickedCopyLink: ($) => {
+      const state = withState($)
+      return state === undefined ? $.model : $.run(CopyLink.make({ url: state.artifact.url }))
+    },
+    CompletedCopyLink: ($, { copied }) => $.evolve({ toast: copied ? "Link copied" : "Could not copy the link" }),
+    ExpiredToast: ($) => $.evolve({ toast: null }),
+    CompletedFocus: ($) => $.model,
+    ChangedState: ($) =>
+      chatVisible($.model) || $.model.seen === null ? $.evolve({ seen: markSeen($.model, withState($)) }) : $.model,
     ClickedDismissNotice: ($) => $.evolve({ notice: null })
   },
+  subscriptions: ({ model }) => [
+    HtmlSubscription.shortcuts([
+      { key: "c", message: ArtifactPageMessage.PressedCommentKey() },
+      { key: "Escape", message: ArtifactPageMessage.PressedEscape(), whileTyping: true }
+    ]),
+    model.toast !== null &&
+    Subscription.make(
+      "toast",
+      model.toast,
+      () => Stream.fromEffect(Effect.as(Effect.sleep("2500 millis"), ArtifactPageMessage.ExpiredToast()))
+    )
+  ],
   head: ({ props, queries }) => [
     Head.title(AsyncResult.isSuccess(queries.state) ? queries.state.value.artifact.title : props.slug)
   ],
   view: (h, model) =>
     AsyncResult.match(h.queries.state, {
-      onInitial: () => h.p.class("muted").children("Loading…"),
+      onInitial: () => h.p.class("muted", "page-loading").children("Loading…"),
       onFailure: (failure) => {
         const error = Option.getOrUndefined(Cause.findErrorOption(failure.cause))
         if (error?.unauthorized === true) return SignIn(h, h.props.slug)
@@ -273,14 +808,28 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
           h.p.class("muted").children(error?.reason ?? "unknown error")
         )
       },
-      onSuccess: ({ value }) => body(h, model, value)
+      onSuccess: ({ value }) => workspace(h, model, value)
     })
 })
+
+/** The chat message to send: the draft, the interrupt toggle and the quote, or nothing. */
+function submitChat(
+  $: {
+    readonly model: ArtifactPageModel
+    readonly queries: { readonly state: AsyncResult.AsyncResult<ArtifactView, unknown> }
+  }
+) {
+  const body = $.model.chat.trim()
+  const state = withState($)
+  if (body === "" || state === undefined) return [] as const
+  return [PostChat.make({ artifactId: state.artifact.id, body, steer: $.model.steer, quote: $.model.quote })] as const
+}
 
 export const ArtifactPage = ArtifactPageNoDeps.pipe(
   Component.provide([
     ArtifactState.layer.pipe(Layer.provide(ApiClient.layer)),
     FileText.layer,
-    CreateThread.layer.pipe(Layer.provide(ApiClient.layer))
+    CreateThread.layer.pipe(Layer.provide(ApiClient.layer)),
+    PostChat.layer.pipe(Layer.provide(ApiClient.layer))
   ])
 )

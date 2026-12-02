@@ -1,10 +1,10 @@
-// Shared by the figure kinds (diagram, chart): a click on the figure becomes a
-// point anchor, and each comment is a numbered pin drawn over its point.
-import type { View } from "@effect/ui"
-import { Button } from "@effect/ui-kit"
-import type { Html } from "@effect/ui/html"
+// Shared by the figure kinds (diagram, chart): the figure's frame (the drawn
+// canvas under a layer of numbered pins, one per comment at its point), points
+// as fractions of the figure, and the pins' clicks.
 import type { Point } from "../../../shared/src/Anchors.ts"
-import type { Mark } from "../domain/Selection.ts"
+import type { Rect } from "../float/Float.ts"
+import { toContent } from "../float/place.ts"
+import type { Mark, Target, ViewEvent } from "../domain/Selection.ts"
 
 /** The click's position as fractions of `box`, clamped to the figure. */
 export const pointIn = (box: DOMRect, clientX: number, clientY: number): Point => {
@@ -24,26 +24,61 @@ const pointOf = (mark: Mark): Point | undefined => {
   return typeof x === "number" && typeof y === "number" ? { x, y } : undefined
 }
 
-/** The figure's frame: the kind's canvas (a mount) under the comment pins. */
-export const Figure = <M>(
-  h: Html.H<M>,
-  canvas: View.Content<M>,
-  marks: ReadonlyArray<Mark>,
-  active: string | null,
-  clickedPin: (threadId: string) => M
-) =>
-  h.div.class("figure").children(
+export interface FigureFrame {
+  readonly canvas: HTMLElement
+  readonly pins: HTMLElement
+  readonly scroller: () => Element
+  /** Content-coordinate rect of a DOM rect, for floating elements. */
+  readonly rectOf: (box: DOMRect) => Rect
+  readonly paintPins: (marks: ReadonlyArray<Mark>, active: string | null) => void
+  /** A pin click, or undefined. */
+  readonly pinClick: (event: MouseEvent) => ViewEvent | undefined
+  /** A point anchor at the click, when no element is under it. */
+  readonly pointTarget: (event: MouseEvent, noun: string) => Target
+}
+
+/** Builds the frame inside the mount's node: the canvas the kind draws into, and the pin layer. */
+export const figureFrame = (node: HTMLElement): FigureFrame => {
+  const canvas = document.createElement("div")
+  canvas.className = "figure-canvas"
+  const pins = document.createElement("div")
+  pins.className = "figure-pins"
+  node.replaceChildren(canvas, pins)
+  const scroller = () => node.closest(".artifact-scroll") ?? node
+  const rectOf = (box: DOMRect) => toContent(box, scroller())
+  return {
     canvas,
-    marks.flatMap((mark, index) => {
-      const point = pointOf(mark)
-      if (point === undefined) return []
-      return [
-        Button(h, { onPress: clickedPin(mark.id) })
-          .key(mark.id)
-          .class("pin", mark.id === active && "pin-active")
-          .attr("aria-label", `Comment ${index + 1}`)
-          .style({ left: `${point.x * 100}%`, top: `${point.y * 100}%` })
-          .children(String(index + 1))
-      ]
-    })
-  )
+    pins,
+    scroller,
+    rectOf,
+    paintPins: (marks, active) => {
+      pins.replaceChildren(...marks.flatMap((mark) => {
+        const point = pointOf(mark)
+        if (point === undefined) return []
+        const pin = document.createElement("button")
+        pin.type = "button"
+        pin.className = mark.id === active ? "pin pin-active" : "pin"
+        pin.textContent = String(mark.number)
+        pin.dataset.markBadge = mark.id
+        pin.setAttribute("aria-label", `Comment ${mark.number}`)
+        pin.style.left = `${point.x * 100}%`
+        pin.style.top = `${point.y * 100}%`
+        return [pin]
+      }))
+    },
+    pinClick: (event) => {
+      const pin = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mark-badge]") : null
+      return pin === null
+        ? undefined
+        : { _tag: "ClickedMark", threadId: pin.dataset.markBadge!, rect: rectOf(pin.getBoundingClientRect()) }
+    },
+    pointTarget: (event, noun) => {
+      const point = pointIn(canvas.getBoundingClientRect(), event.clientX, event.clientY)
+      return {
+        anchor: { point },
+        label: `Point ${percent(point.x)}, ${percent(point.y)} of the ${noun}`,
+        rect: rectOf(new DOMRect(event.clientX - 6, event.clientY - 6, 12, 12))
+      }
+    }
+  }
+}

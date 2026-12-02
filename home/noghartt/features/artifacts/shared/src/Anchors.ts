@@ -11,17 +11,67 @@ export const Point = Schema.Struct({
 })
 export type Point = typeof Point.Type
 
-/** `doc`: a W3C TextQuote selector over the rendered text, plus the headings above it. */
-export const DocAnchor = Schema.Struct({
+/**
+ * `doc`, a text selection: a W3C TextQuote selector over the rendered text, plus
+ * the headings above it. Anchors stored before `type` existed have none and
+ * decode as text.
+ */
+export const DocTextAnchor = Schema.Struct({
+  type: Schema.optionalKey(Schema.Literal("text")),
   exact: Schema.String.check(Schema.isNonEmpty()),
   prefix: Schema.optionalKey(Schema.String),
   suffix: Schema.optionalKey(Schema.String),
   headingPath: Schema.optionalKey(Schema.Array(Schema.String))
 })
+export type DocTextAnchor = typeof DocTextAnchor.Type
+
+/** What a commented block is, in words. */
+export const ElementRole = Schema.Literals([
+  "paragraph",
+  "heading",
+  "list item",
+  "code block",
+  "table",
+  "table row",
+  "table cell",
+  "image",
+  "quote"
+])
+export type ElementRole = typeof ElementRole.Type
+
+/**
+ * `doc`, a whole block (comment mode): found again by the headings above it,
+ * its tag and its text, then by `index`, the block's position among the
+ * blocks of that tag under those headings. Table cells and rows also carry
+ * their row (1-based, header row included) and, for cells, the column header.
+ */
+export const DocElementAnchor = Schema.Struct({
+  type: Schema.Literal("element"),
+  tag: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{0,9}$/)),
+  role: ElementRole,
+  text: Schema.String.check(Schema.isMaxLength(300)),
+  headingPath: Schema.Array(Schema.String),
+  index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  row: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  column: Schema.optionalKey(Schema.String),
+  selector: Schema.optionalKey(Schema.String)
+})
+export type DocElementAnchor = typeof DocElementAnchor.Type
+
+export const DocAnchor = Schema.Union([DocElementAnchor, DocTextAnchor])
 export type DocAnchor = typeof DocAnchor.Type
 
-/** `diagram`: the node under the click when Pele exposes one, and always the point. */
+export const isElementAnchor = (anchor: DocAnchor): anchor is DocElementAnchor => anchor.type === "element"
+
+/** What a diagram comment points at: a node (the default), an edge or a cluster (subgraph). */
+export const DiagramElement = Schema.Literals(["node", "edge", "cluster"])
+
+/**
+ * `diagram`: the Pele element under the click when there is one (`nodeId` is
+ * its Pele id, `element` its type, `label` its text), and always the point.
+ */
 export const DiagramAnchor = Schema.Struct({
+  element: Schema.optionalKey(DiagramElement),
   nodeId: Schema.optionalKey(Schema.String),
   label: Schema.optionalKey(Schema.String),
   point: Point

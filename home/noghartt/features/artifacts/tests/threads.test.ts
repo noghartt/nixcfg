@@ -175,6 +175,43 @@ describe("threads, send and chat", () => {
       assert.strictEqual(empty.status, 400)
     }))
 
+  it.live("doc element anchors (comment mode) reach the session described; legacy text anchors still work", () =>
+    Effect.gen(function*() {
+      const server = yield* startServer()
+      const { agentId, artifact } = yield* promise(() => linkedDoc(server))
+      const element = {
+        type: "element",
+        tag: "td",
+        role: "table cell",
+        text: "$120k",
+        headingPath: ["Q3 plan", "Numbers"],
+        index: 7,
+        row: 4,
+        column: "Revenue"
+      }
+      const created = yield* promise(() =>
+        server.human("POST", `/api/artifacts/${artifact.id}/threads`, { anchor: element, body: "Is March final?", send: true })
+      )
+      assert.strictEqual(created.status, 201)
+      assert.deepStrictEqual(created.json.thread.anchor, element)
+      assert.strictEqual(created.json.thread.where, "the table cell (row 4, 'Revenue') under 'Q3 plan › Numbers': '$120k'")
+      const claimed = yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))
+      assert.deepInclude(claimed.json.delivery.items[0], {
+        where: "the table cell (row 4, 'Revenue') under 'Q3 plan › Numbers': '$120k'",
+        quote: "$120k"
+      })
+      const legacy = yield* promise(() =>
+        server.human("POST", `/api/artifacts/${artifact.id}/threads`, { anchor: { exact: "Revenue grows 40%" }, body: "?" })
+      )
+      assert.strictEqual(legacy.json.thread.where, "the text 'Revenue grows 40%'")
+      const bad = yield* promise(() =>
+        server.human("POST", `/api/artifacts/${artifact.id}/threads`, { anchor: { ...element, role: "sidebar" }, body: "?" })
+      )
+      assert.strictEqual(bad.status, 400)
+      const list = yield* promise(() => server.human("GET", "/api/artifacts"))
+      assert.strictEqual(list.json.artifacts[0].openComments, 2)
+    }))
+
   it.live("diagram and chart anchors are described for the session", () =>
     Effect.gen(function*() {
       const server = yield* startServer()

@@ -14,7 +14,8 @@ export const LinkPill = <M>(h: Html.H<M>, link: Link | null) => {
   const status = linkStatus(link)
   if (link === null) {
     return h.span.class("pill", "pill-unlinked").attr("title", "Comments and chat wait until a session links this artifact").children(
-      "not linked"
+      h.span.class("dot").attr("aria-hidden", "true"),
+      h.span.class("pill-text").children("not linked")
     )
   }
   // An unnamed session shows as its short ID; the host follows either way.
@@ -26,5 +27,8 @@ export const LinkPill = <M>(h: Html.H<M>, link: Link | null) => {
   return h.span
     .class("pill", `pill-${status}`)
     .attr("title", `Linked to agent ${link.agentId}`)
-    .children(h.span.class("dot").attr("aria-hidden", "true"), `session ${name}${conversation}${where} · ${status}`)
+    .children(
+      h.span.class("dot").attr("aria-hidden", "true"),
+      h.span.class("pill-text").children(`session ${name}${conversation}${where} · ${status}`)
+    )
 }

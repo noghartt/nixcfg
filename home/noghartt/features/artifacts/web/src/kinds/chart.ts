@@ -1,15 +1,14 @@
 // `chart`: a Vega-Lite spec drawn by vega-embed (loaded on demand, expressions
-// run by vega-interpreter so the page needs no eval); a click anchors to its
-// point and to the datum of the mark under it.
+// run by vega-interpreter so the page needs no eval). In comment mode the mark
+// under the pointer is outlined and a click anchors to its point and datum.
 import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import { Effect, Queue, Schema, Stream } from "effect"
 import type { ChartAnchor } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
-import type { ViewEvent } from "../domain/Selection.ts"
+import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
 import { chartSpec, denyLoader } from "./chartSpec.ts"
-import { Figure, percent, pointIn } from "./figure.ts"
-import type { FigureProps } from "./diagram.ts"
+import { figureFrame, pointIn } from "./figure.ts"
 
 type Datum = Record<string, string | number | boolean | null>
 
@@ -33,28 +32,68 @@ export const datumOf = (value: unknown): Datum | undefined => {
   return Object.keys(datum).length === 0 ? undefined : datum
 }
 
-const describe = (anchor: ChartAnchor): string =>
-  anchor.datum === undefined
-    ? `a point at ${percent(anchor.point.x)},${percent(anchor.point.y)}`
-    : `the mark where ${Object.entries(anchor.datum).map(([field, value]) => `${field}=${String(value)}`).join(", ")}`
+const markNames: Record<string, string> = {
+  rect: "Bar",
+  symbol: "Point",
+  line: "Line",
+  area: "Area",
+  arc: "Slice",
+  rule: "Rule",
+  text: "Label",
+  trail: "Trail",
+  image: "Image"
+}
+
+const fieldsText = (datum: Datum): string =>
+  Object.entries(datum).map(([field, value]) => `${field}=${String(value)}`).join(", ")
+
+interface VegaItem {
+  readonly datum?: unknown
+  readonly mark?: { readonly marktype?: string }
+}
 
 export const RenderChart = Mount.makeStream(
   "RenderChart",
-  { args: { spec: Schema.String } },
+  { args: { spec: Schema.String, marks: Schema.Array(Mark), active: Schema.NullOr(Schema.String), commentMode: Schema.Boolean } },
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
+      const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
       const [{ default: embed }, { expressionInterpreter }] = yield* Effect.promise(() =>
         Promise.all([import("vega-embed"), import("vega-interpreter")])
       )
+      const frame = figureFrame(node)
+      let spec: string | undefined
+      let commentMode = false
       let finalize: (() => void) | undefined
-      yield* Effect.addFinalizer(() => Effect.sync(() => finalize?.()))
-      yield* Stream.runForEach(changes, ({ spec }) =>
+      let hovered: unknown
+
+      const targetOf = (item: VegaItem, element: Element | null, event: MouseEvent): Target | undefined => {
+        const datum = datumOf(item.datum)
+        if (datum === undefined) return undefined
+        const anchor: ChartAnchor = { point: pointIn(frame.canvas.getBoundingClientRect(), event.clientX, event.clientY), datum }
+        const noun = markNames[item.mark?.marktype ?? ""] ?? "Mark"
+        const box = element?.getBoundingClientRect() ?? new DOMRect(event.clientX - 6, event.clientY - 6, 12, 12)
+        return { anchor: anchor as unknown as Anchor, label: `${noun} ${fieldsText(datum)}`, rect: frame.rectOf(box) }
+      }
+      const onClick = (event: MouseEvent) => {
+        const pin = frame.pinClick(event)
+        if (pin !== undefined) send(pin)
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => node.addEventListener("click", onClick)),
+        () =>
+          Effect.sync(() => {
+            node.removeEventListener("click", onClick)
+            finalize?.()
+          })
+      )
+      const draw = (source: string) =>
         Effect.promise(async () => {
           finalize?.()
           finalize = undefined
           try {
             const dark = globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches === true
-            const result = await embed(node, chartSpec(spec), {
+            const result = await embed(frame.canvas, chartSpec(source), {
               // Forced, whatever the spec says: Vega-Lite only, no actions menu, no loading.
               mode: "vega-lite",
               loader: denyLoader,
@@ -68,41 +107,54 @@ export const RenderChart = Mount.makeStream(
               config: { background: "transparent" }
             })
             finalize = result.finalize
+            result.view.addEventListener("mouseover", (event, item) => {
+              if (!commentMode) return
+              const target = targetOf(item as VegaItem, (event as MouseEvent).target as Element | null, event as MouseEvent)
+              if (target === undefined || item === hovered) return
+              hovered = item
+              send({ _tag: "Hovered", target })
+            })
+            result.view.addEventListener("mouseout", () => {
+              if (!commentMode || hovered === undefined) return
+              hovered = undefined
+              send({ _tag: "Unhovered" })
+            })
             result.view.addEventListener("click", (event, item) => {
+              if (!commentMode) return
               const mouse = event as MouseEvent
-              const datum = datumOf((item as { datum?: unknown } | null | undefined)?.datum)
-              const anchor: ChartAnchor = {
-                point: pointIn(node.getBoundingClientRect(), mouse.clientX, mouse.clientY),
-                ...(datum === undefined ? {} : { datum })
-              }
-              Queue.offerUnsafe(queue, {
-                _tag: "Selected",
-                selection: {
-                  anchor: anchor as unknown as Anchor,
-                  label: describe(anchor),
-                  spot: { x: mouse.pageX, y: mouse.pageY }
-                }
-              })
+              const target = item === null || item === undefined
+                ? undefined
+                : targetOf(item as VegaItem, mouse.target as Element | null, mouse)
+              send({ _tag: "Picked", target: target ?? frame.pointTarget(mouse, "chart") })
             })
           } catch (error) {
             const message = document.createElement("p")
             message.className = "figure-error"
             message.textContent = `vega-embed cannot draw this chart: ${error instanceof Error ? error.message : String(error)}`
-            node.replaceChildren(message)
+            frame.canvas.replaceChildren(message)
           }
+        })
+      yield* Stream.runForEach(changes, (args) =>
+        Effect.gen(function*() {
+          if (args.spec !== spec) {
+            spec = args.spec
+            yield* draw(args.spec)
+          }
+          if (commentMode !== args.commentMode) {
+            commentMode = args.commentMode
+            node.classList.toggle("comment-mode", commentMode)
+            hovered = undefined
+          }
+          frame.paintPins(args.marks, args.active)
         })).pipe(Effect.forkScoped)
     }))
 )
 
-export const ChartView = <M>(h: Html.H<M>, props: FigureProps, toMessage: (event: ViewEvent) => M) =>
-  Figure(
-    h,
-    h.div
-      .class("figure-canvas", "chart")
-      .attr("aria-label", "Chart")
-      .onMount(RenderChart({ spec: props.source }).pipe(Mount.map(toMessage))),
-    props.marks,
-    props.active,
-    (threadId) => toMessage({ _tag: "ClickedMark", threadId })
-  )
-
+export const ChartView = <M>(h: Html.H<M>, props: KindViewProps, toMessage: (event: ViewEvent) => M) =>
+  h.div
+    .class("figure", "chart")
+    .attr("aria-label", "Chart")
+    .onMount(
+      RenderChart({ spec: props.text, marks: props.marks, active: props.active, commentMode: props.commentMode })
+        .pipe(Mount.map(toMessage))
+    )

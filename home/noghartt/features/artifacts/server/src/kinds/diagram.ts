@@ -1,15 +1,18 @@
 // `diagram`: Mermaid syntax in diagram.mmd, drawn by Pele in the browser;
-// comments anchor to the node under the click when there is one, else a point.
+// comments anchor to the node, edge or cluster under the click when there is
+// one, else a point.
 import { canonicalFile, DiagramAnchor } from "../../../shared/src/Anchors.ts"
 import { clip, type Kind, percent, renameLone } from "./types.ts"
 
 const canonical = canonicalFile.diagram
 
-/** `the node 'Auth service'`, or `a point at 40%,62% of the diagram`. */
+const words = { node: "node", edge: "edge", cluster: "group" } as const
+
+/** `the node 'Auth service'`, `the edge 'Web → Auth service'`, `the group 'Backend'`, or a point. */
 export const describeDiagramAnchor = (anchor: DiagramAnchor): string => {
   const name = anchor.label ?? anchor.nodeId
   return name !== undefined && name.trim() !== ""
-    ? `the node '${clip(name, 80)}'`
+    ? `the ${words[anchor.element ?? "node"]} '${clip(name, 80)}'`
     : `a point at ${percent(anchor.point.x)},${percent(anchor.point.y)} of the diagram`
 }
 

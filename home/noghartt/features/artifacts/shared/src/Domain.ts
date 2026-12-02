@@ -54,7 +54,9 @@ export const Artifact = Schema.Struct({
   createdAt: Schema.String,
   updatedAt: Schema.String,
   url: Schema.String,
-  link: Schema.NullOr(Link)
+  link: Schema.NullOr(Link),
+  /** Open comment threads, for lists. */
+  openComments: Schema.Number
 })
 export type Artifact = typeof Artifact.Type
 

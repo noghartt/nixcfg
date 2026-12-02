@@ -13,6 +13,7 @@ describe("TextQuote anchors", () => {
     const start = text.lastIndexOf("Revenue")
     const anchor = quoteAnchor(text, start, start + "Revenue grows 40%".length, headings)
     assert.deepStrictEqual(anchor, {
+      type: "text",
       exact: "Revenue grows 40%",
       prefix: text.slice(start - 32, start),
       suffix: " only if churn holds.",
