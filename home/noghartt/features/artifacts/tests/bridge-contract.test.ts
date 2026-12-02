@@ -188,7 +188,13 @@ describe("bridge contract", () => {
       const { agentId, artifact } = yield* promise(() => linkedDoc(server))
       assert.strictEqual((yield* promise(() => server.agent("DELETE", `/api/agents/${agentId}`))).status, 204)
       const got = yield* promise(() => server.human("GET", `/api/artifacts/${artifact.slug}`))
-      assert.deepStrictEqual(got.json.link.agent, { sessionName: "fix-login", host: "palantir", online: false, activity: null })
+      assert.deepStrictEqual(got.json.link.agent, {
+        sessionName: "fix-login",
+        sessionId: "session-1",
+        host: "palantir",
+        online: false,
+        activity: null
+      })
     }))
 
   it.live("claims report activity and keep the agent online", () =>
@@ -198,7 +204,13 @@ describe("bridge contract", () => {
       const { agentId, artifact } = yield* promise(() => linkedDoc(server))
       yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, { activity: "working" }))
       let got = yield* promise(() => server.human("GET", `/api/artifacts/${artifact.slug}`))
-      assert.deepStrictEqual(got.json.link.agent, { sessionName: "fix-login", host: "palantir", online: true, activity: "working" })
+      assert.deepStrictEqual(got.json.link.agent, {
+        sessionName: "fix-login",
+        sessionId: "session-1",
+        host: "palantir",
+        online: true,
+        activity: "working"
+      })
       clock.advance(61_000)
       got = yield* promise(() => server.human("GET", `/api/artifacts/${artifact.slug}`))
       assert.strictEqual(got.json.link.agent.online, false)
@@ -223,6 +235,31 @@ describe("bridge contract", () => {
       assert.strictEqual(created.json.artifact.createdBy, "agent:fix-login")
       // An agent's chat only posts: nothing is queued for the session.
       assert.strictEqual((yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))).status, 204)
+    }))
+
+  it.live("an unnamed session is named by its short id and host until it gets a name", () =>
+    Effect.gen(function*() {
+      const server = yield* startServer()
+      const sessionId = "1796171406415-e88ff038-2dbe-4d9e-96cd-1e78f4bb186c"
+      const register = (sessionName: string | null) =>
+        promise(() => server.agent("POST", "/api/agents", { host: "palantir", sessionId, sessionName, cwd: "/w" }))
+      const agentId = (yield* register(null)).json.agentId
+      assert.strictEqual((yield* register("")).json.agentId, agentId)
+      const published = yield* promise(() =>
+        server.agent("POST", "/api/artifacts", {
+          kind: "doc",
+          title: "Notes",
+          files: { "index.md": "# n\n" },
+          link: { agentId, conversation: null }
+        }, { "x-artifacts-agent": agentId })
+      )
+      assert.strictEqual(published.json.artifact.createdBy, "agent:e88ff038@palantir")
+      assert.deepInclude(published.json.artifact.link.agent, { sessionName: null, sessionId, host: "palantir" })
+      // /name re-registers with the name; an empty name later does not erase it.
+      yield* register("fix-login")
+      yield* register("")
+      const chat = yield* promise(() => server.agent("POST", "/api/artifacts/notes/chat", { body: "hi" }))
+      assert.strictEqual(chat.json.message.author, "agent:fix-login")
     }))
 
   it.live("queued deliveries survive a server restart", () =>

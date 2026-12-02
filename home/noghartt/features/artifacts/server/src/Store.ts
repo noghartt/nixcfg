@@ -29,6 +29,7 @@ import type {
   ThreadState,
   VersionInfo
 } from "../../shared/src/Domain.ts"
+import { sessionLabel, sessionName } from "../../shared/src/Labels.ts"
 import { ONLINE_MS, ServerConfig } from "./Config.ts"
 import { openDatabase, transaction } from "./core/db.ts"
 import { Events, type ServerEvent } from "./Events.ts"
@@ -236,11 +237,19 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
       conversation: artifact.link_conversation,
       agent: agent === undefined
         ? null
-        : { sessionName: agent.session_name, host: agent.host, online: isOnline(agent), activity: activityOf(agent) }
+        : {
+          sessionName: agent.session_name,
+          sessionId: agent.session_id,
+          host: agent.host,
+          online: isOnline(agent),
+          activity: activityOf(agent)
+        }
     }
   }
 
-  const agentName = (row: AgentRow): string => `agent:${row.session_name ?? row.session_id}`
+  /** `agent:<session name>`, or `agent:<short session id>@<host>` for an unnamed session. */
+  const agentName = (row: AgentRow): string =>
+    `agent:${sessionLabel({ sessionName: row.session_name, sessionId: row.session_id, host: row.host })}`
 
   /** `owner` (or the tailnet login) for humans; `agent:<session>` for agents. */
   const authorOf = (caller: Caller, artifact?: ArtifactRow): string => {
@@ -278,7 +287,7 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
           id,
           input.host,
           input.sessionId,
-          input.sessionName ?? null,
+          sessionName(input.sessionName),
           input.cwd ?? null,
           input.harness ?? null,
           at,
@@ -287,7 +296,7 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
       } else {
         run(
           `UPDATE agents SET session_name = ?, cwd = ?, harness = ?, last_seen = ?, offline = 0 WHERE id = ?`,
-          input.sessionName ?? existing.session_name,
+          sessionName(input.sessionName) ?? existing.session_name,
           input.cwd ?? existing.cwd,
           input.harness ?? existing.harness,
           at,

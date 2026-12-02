@@ -23,7 +23,7 @@ const artifact: Artifact = {
 
 const view: ArtifactView = {
   artifact,
-  link: { agentId: "ag_1", conversation: null, agent: { sessionName: "fix-login", host: "palantir", online: true, activity: "idle" } },
+  link: { agentId: "ag_1", conversation: null, agent: { sessionName: "fix-login", sessionId: "1796171406415-e88ff038-2dbe", host: "palantir", online: true, activity: "idle" } },
   versions: [
     { number: 2, author: "agent:fix-login", message: null, createdAt: "2026-01-01T00:00:00.000Z" },
     { number: 1, author: "agent:fix-login", message: null, createdAt: "2026-01-01T00:00:00.000Z" }

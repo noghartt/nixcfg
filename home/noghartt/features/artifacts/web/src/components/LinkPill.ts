@@ -2,6 +2,7 @@
 // there to take them.
 import type { Html } from "@effect/ui/html"
 import type { Link } from "../../../shared/src/Domain.ts"
+import { sessionName, shortSessionId } from "../../../shared/src/Labels.ts"
 
 export const linkStatus = (link: Link | null): "offline" | "working" | "idle" | "online" | "unlinked" => {
   if (link === null) return "unlinked"
@@ -16,7 +17,10 @@ export const LinkPill = <M>(h: Html.H<M>, link: Link | null) => {
       "not linked"
     )
   }
-  const name = link.agent?.sessionName ?? link.agentId
+  // An unnamed session shows as its short ID; the host follows either way.
+  const name = link.agent === null
+    ? link.agentId
+    : sessionName(link.agent.sessionName) ?? shortSessionId(link.agent.sessionId)
   const where = link.agent === null ? "" : ` on ${link.agent.host}`
   const conversation = link.conversation === null ? "" : ` (#${link.conversation})`
   return h.span

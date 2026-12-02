@@ -470,7 +470,11 @@ artifact path accepts the id or the slug. A thread's (and a chat message's) `del
 
 **Agent authorship.** The bearer token is per host, not per session, so bearer requests that
 write (publish, versions, chat, messages, thread state) send `X-Artifacts-Agent: <agentId>`.
-Without it the author falls back to the artifact's linked agent.
+Without it the author falls back to the artifact's linked agent. An agent author is
+`agent:<sessionName>`; a session registered without a name (null, empty or blank `sessionName`)
+is `agent:<short id>@<host>`, where the short id is the first 8 characters after the
+`<timestamp>-` of its session ID (`agent:e88ff038@palantir`). Registering again with a name renames
+it; an empty name keeps the one it has. The UI's link pill names an unnamed session the same way.
 
 `conversation` is `null` for main or a pi-durable conversation number. `where` comes from the
 kind's `describeAnchor`; `quote` is at most 300 characters. The server does not sanitize for the
@@ -482,7 +486,7 @@ session; the bridge does.
 | --- | --- | --- |
 | `GET /api/artifacts` | | `{artifacts: [...]}` |
 | `POST /api/artifacts` | `{kind, title, slug?, files: {path: text}, link?: {agentId, conversation}}` | `201 {artifact, version, url}`; a bearer publish without `link` stays unlinked |
-| `GET /api/artifacts/:idOrSlug?version=` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, host, online, activity}} \| null}` |
+| `GET /api/artifacts/:idOrSlug?version=` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, sessionId, host, online, activity}} \| null}` |
 | `POST /api/artifacts/:id/versions` | `{baseVersion, files, message?}` | `201 {version}` or `409 {head}` when `baseVersion` is not the head |
 | `GET /api/artifacts/:id/versions` | | `{versions: [{number, author, message, createdAt}]}` |
 | `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file, with its media type, `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox` |
@@ -491,7 +495,7 @@ session; the bridge does.
 | `GET /api/agents` | | `{agents: [...]}` with `online`, `activity`, `sessionName`, `host` |
 | `GET /api/artifacts/:id/threads` | | `{threads: [{id, kind: "comment" \| "chat", version, anchor, where, state, delivery, messages: [{id, author, body, at}]}]}`; one `chat` thread per artifact |
 | `POST /api/artifacts/:id/threads` | `{version, anchor, body, send?: boolean}` | `201 {thread}`; `send` queues a delivery at once (on an unlinked artifact the thread stays unsent, no 409) |
-| `POST /api/threads/:id/messages` | `{body}` | `201 {message}`; the author comes from auth (`owner` or `agent:<sessionName>`) |
+| `POST /api/threads/:id/messages` | `{body}` | `201 {message}`; the author comes from auth (`owner`, or `agent:<sessionName>` / `agent:<short id>@<host>`) |
 | `PATCH /api/threads/:id` | `{state: "open" \| "resolved"}` | `200 {thread}` |
 | `POST /api/artifacts/:id/send` | `{threadIds, note?, steer?}` | `201 {delivery}`; `409` when the artifact has no link |
 | `POST /api/artifacts/:id/chat` | `{body, steer?, context?: {version, anchor}}` | `201 {message, delivery?}`; from a human it also queues a delivery; from an agent it only posts |

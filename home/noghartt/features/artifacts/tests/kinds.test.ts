@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 import { describeChartAnchor } from "../server/src/kinds/chart.ts"
 import { describeDiagramAnchor } from "../server/src/kinds/diagram.ts"
 import { describeDocAnchor, doc } from "../server/src/kinds/doc.ts"
+import { sessionLabel, shortSessionId } from "../shared/src/Labels.ts"
 
 describe("describeAnchor", () => {
   it("doc: the heading path and the quoted text", () => {
@@ -34,5 +35,17 @@ describe("describeAnchor", () => {
       "the mark where month=Mar, revenue=120"
     )
     assert.strictEqual(describeChartAnchor({ point: { x: 0.25, y: 0.5 } }), "a point at 25%,50% of the chart")
+  })
+})
+
+describe("session labels", () => {
+  it("uses the name, else the short id after the timestamp and the host", () => {
+    assert.strictEqual(sessionLabel({ sessionName: "fix-login", sessionId: "1796-abc", host: "mellon" }), "fix-login")
+    assert.strictEqual(
+      sessionLabel({ sessionName: "  ", sessionId: "1796171406415-e88ff038-2dbe-4d9e", host: "palantir" }),
+      "e88ff038@palantir"
+    )
+    assert.strictEqual(shortSessionId("session-1"), "session-")
+    assert.strictEqual(shortSessionId("abcdef0123456"), "abcdef01")
   })
 })

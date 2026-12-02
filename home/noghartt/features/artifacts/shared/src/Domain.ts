@@ -23,6 +23,7 @@ export type Files = typeof Files.Type
 
 export const LinkAgent = Schema.Struct({
   sessionName: Schema.NullOr(Schema.String),
+  sessionId: Schema.String,
   host: Schema.String,
   online: Schema.Boolean,
   activity: Schema.NullOr(Activity)
