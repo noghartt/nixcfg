@@ -12,6 +12,7 @@ const paths = {
   left: ["M15 6l-6 6 6 6"],
   right: ["M9 6l6 6-6 6"],
   chat: ["M4 5h16v11H8l-4 4z"],
+  sidebar: ["M4 5h16v14H4z", "M10 5v14"],
   quote: ["M7 7h4v4H7c0 3 1 4 3 5", "M14 7h4v4h-4c0 3 1 4 3 5"]
 } as const
 

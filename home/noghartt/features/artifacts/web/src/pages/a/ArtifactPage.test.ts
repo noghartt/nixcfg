@@ -2,6 +2,7 @@
 import { HtmlLocator, HtmlScene } from "@effect/ui/html/testing"
 import { Locator, Story } from "@effect/ui/testing"
 import { assert, describe, it } from "@effect/vitest"
+import { Component } from "@effect/ui"
 import { Effect } from "effect"
 import type { Artifact, Thread } from "../../../../shared/src/Domain.ts"
 import type { Target } from "../../domain/Selection.ts"
@@ -16,6 +17,9 @@ import {
   FocusComment,
   PostChat,
   ResizeColumn,
+  RestoreSidebar,
+  RevealCard,
+  SaveSidebar,
   WatchLayout
 } from "./ArtifactPage.ts"
 
@@ -87,6 +91,7 @@ const loaded = Effect.gen(function*() {
   s.loaded("state", view)
     .loaded("file", markdown)
     .mounted(WatchLayout, "wide")
+    .mounted(RestoreSidebar, false)
     .expectMount(ResizeColumn())
     .expectMount(doc(false))
   return s
@@ -171,6 +176,61 @@ describe("ArtifactPage", () => {
       assert.isTrue(s.model.commentMode)
       s.send(ArtifactPageMessage.PressedEscape())
       assert.isFalse(s.model.commentMode)
+    }))
+
+  it.effect("story: the conversation column collapses and opens again, remembered; [ does the same", () =>
+    Effect.gen(function*() {
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      s.loaded("state", view).loaded("file", markdown)
+      assert.isFalse(s.model.collapsed)
+      s.send(ArtifactPageMessage.ClickedSidebar())
+        .expectExact(SaveSidebar.make({ collapsed: true }))
+        .resolve(SaveSidebar, Component.noop)
+      assert.isTrue(s.model.collapsed)
+      s.send(ArtifactPageMessage.PressedSidebarKey())
+        .expectExact(SaveSidebar.make({ collapsed: false }))
+        .resolve(SaveSidebar, Component.noop)
+      assert.isFalse(s.model.collapsed)
+      // A reload restores what was remembered, without saving it again.
+      s.send(ArtifactPageMessage.RestoredSidebar({ collapsed: true })).expectNone()
+      assert.isTrue(s.model.collapsed)
+      // On medium screens the same button drives the drawer, and nothing is saved.
+      s.send(ArtifactPageMessage.MeasuredLayout({ layout: "medium" }))
+        .send(ArtifactPageMessage.ClickedSidebar())
+        .expectNone()
+      assert.isTrue(s.model.drawer)
+      assert.isTrue(s.model.collapsed)
+    }))
+
+  it.effect("story: Ask and Reply in the conversation open a collapsed column; a new agent message does not", () =>
+    Effect.gen(function*() {
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      s.loaded("state", view)
+        .loaded("file", markdown)
+        .send(ArtifactPageMessage.RestoredSidebar({ collapsed: true }))
+      // The agent answers while the column is collapsed: it stays collapsed, the toggle counts it.
+      const answered: ArtifactView = {
+        ...view,
+        threads: [{ ...chat, messages: [{ id: "ms_9", author: "agent:q3", body: "done", at }] }]
+      }
+      s.loaded("state", answered)
+      assert.isTrue(s.model.collapsed)
+      assert.strictEqual(s.model.seen, 0)
+      s.send(ArtifactPageMessage.SelectedText({ target: selection }))
+        .send(ArtifactPageMessage.ClickedAskSelection())
+        .expectExact(SaveSidebar.make({ collapsed: false }), FocusChat)
+        .resolve(SaveSidebar, Component.noop)
+        .resolve(FocusChat, { found: true })
+      assert.isFalse(s.model.collapsed)
+      assert.strictEqual(s.model.seen, 1)
+      s.send(ArtifactPageMessage.ClickedSidebar()).resolve(SaveSidebar, Component.noop)
+      assert.isTrue(s.model.collapsed)
+      s.send(ArtifactPageMessage.ClickedMarker({ threadId: "th_1", rect: selection.rect }))
+        .send(ArtifactPageMessage.ClickedReplyInConversation({ threadId: "th_1" }))
+        .expectExact(SaveSidebar.make({ collapsed: false }), RevealCard.make({ threadId: "th_1" }))
+        .resolve(SaveSidebar, Component.noop)
+        .resolve(RevealCard, Component.noop)
+      assert.isFalse(s.model.collapsed)
     }))
 
   it.effect("story: versions step back and forward, and the latest follows the head", () =>

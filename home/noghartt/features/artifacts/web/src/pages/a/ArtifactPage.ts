@@ -1,5 +1,5 @@
-// `/a/:slug`, Claude-style: a conversation column (resizable) beside the
-// artifact panel on wide screens, a slide-over drawer on medium ones, and one
+// `/a/:slug`, Claude-style: a conversation column (resizable, collapsible)
+// beside the artifact panel on wide screens, a slide-over drawer on medium ones, and one
 // pane at a time ("Chat | Artifact") on phones. The artifact panel shows the
 // kind's view with its comment markers; a text selection gets a floating
 // toolbar (Comment, Ask), comment mode lets a click pick a whole element, and
@@ -35,7 +35,9 @@ export type Quote = typeof Quote.Type
 export const ArtifactPageMessage = UiSchema.TaggedEnum({
   MeasuredLayout: { layout: Layout },
   ClickedPane: { pane: Pane },
-  ClickedDrawer: {},
+  ClickedSidebar: {},
+  PressedSidebarKey: {},
+  RestoredSidebar: { collapsed: Schema.Boolean },
   ClickedCloseDrawer: {},
   ClickedCommentMode: {},
   PressedCommentKey: {},
@@ -195,6 +197,27 @@ export const WatchLayout = Mount.makeStream("WatchLayout", {}, (_node: HTMLEleme
   })))
 
 const CHAT_WIDTH = "artifacts.chatWidth"
+const CHAT_COLLAPSED = "artifacts.chatCollapsed"
+
+/** Remembers whether the conversation column is collapsed (wide screens), next to its width. */
+export const SaveSidebar = Command.make("SaveSidebar", { args: { collapsed: Schema.Boolean } }, ({ collapsed }) =>
+  Effect.sync(() => {
+    try {
+      localStorage.setItem(CHAT_COLLAPSED, collapsed ? "1" : "0")
+    } catch {
+      // private mode: the choice just isn't remembered
+    }
+  }).pipe(Effect.as(Component.noop)))
+
+/** Reads the remembered collapsed state once the page is drawn. */
+export const RestoreSidebar = Mount.make("RestoreSidebar", {}, (_node: HTMLElement) =>
+  Effect.sync(() => {
+    try {
+      return globalThis.localStorage?.getItem(CHAT_COLLAPSED) === "1"
+    } catch {
+      return false
+    }
+  }))
 
 /** The drag handle between the conversation and the artifact: sets `--chat-w`, remembered in localStorage. */
 export const ResizeColumn = Mount.make("ResizeColumn", {}, (handle: HTMLElement) =>
@@ -265,6 +288,8 @@ const ArtifactPageModel = Schema.Struct({
   pane: Pane,
   /** Medium screens show the conversation as a drawer. */
   drawer: Schema.Boolean,
+  /** Wide screens can collapse the conversation column (remembered in localStorage). */
+  collapsed: Schema.Boolean,
   commentMode: Schema.Boolean,
   /** The text selection the toolbar floats over. */
   selection: Schema.NullOr(Target),
@@ -308,7 +333,7 @@ const agentCount = (threads: ReadonlyArray<Thread>): number =>
   threads.reduce((count, thread) => count + thread.messages.filter((message) => isAgent(message.author)).length, 0)
 
 const chatVisible = (model: ArtifactPageModel): boolean =>
-  model.layout === "wide" || (model.layout === "medium" && model.drawer) || (model.layout === "narrow" && model.pane === "chat")
+  (model.layout === "wide" && !model.collapsed) || (model.layout === "medium" && model.drawer) || (model.layout === "narrow" && model.pane === "chat")
 
 const fromView = (event: ViewEvent): ArtifactPageMessage => {
   switch (event._tag) {
@@ -382,6 +407,7 @@ const panelHead = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: 
   const file = isKindName(artifact.kind) ? canonicalFile[artifact.kind] : undefined
   return h.header.class("panel-head").children(
     h.div.class("panel-title").children(
+      sidebarToggle(h, model, unread),
       h.h1(artifact.title),
       h.span.class("kind-badge").children(artifact.kind)
     ),
@@ -407,14 +433,26 @@ const panelHead = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: 
           .attr("aria-pressed", model.commentMode ? "true" : "false")
           .attr("title", model.commentMode ? "Leave comment mode (Esc)" : "Comment on an element (c)")
           .children(Icon(h, "comment"), h.span.class("mode-label").children(model.commentMode ? "Commenting" : "Comment")),
-        Button(h, { onPress: ArtifactPageMessage.ClickedDrawer() })
-          .class("icon-button", "drawer-button")
-          .attr("aria-label", unread > 0 ? `Conversation, ${unread} unread` : "Conversation")
-          .attr("aria-expanded", model.drawer ? "true" : "false")
-          .children(Icon(h, "chat"), unread > 0 && h.span.class("unread").children(String(unread)))
       )
     )
   )
+})
+
+/** Whether the conversation is out of sight: collapsed (wide) or a closed drawer (medium). */
+const conversationHidden = (model: ArtifactPageModel): boolean =>
+  model.layout === "medium" ? !model.drawer : model.layout === "wide" ? model.collapsed : model.pane !== "chat"
+
+/** Shows or hides the conversation: the column on wide screens, the drawer on medium ones. */
+const sidebarToggle = ArtifactPageDef.fragment((h, model: ArtifactPageModel, unread: number) => {
+  const hidden = conversationHidden(model)
+  const verb = hidden ? "Show" : "Hide"
+  return Button(h, { onPress: ArtifactPageMessage.ClickedSidebar() })
+    .class("icon-button", "sidebar-button")
+    .attr("aria-expanded", hidden ? "false" : "true")
+    .attr("aria-controls", "conversation")
+    .attr("aria-label", `${verb} conversation${unread > 0 ? `, ${unread} unread` : ""}`)
+    .attr("title", `${verb} conversation ([)`)
+    .children(Icon(h, "sidebar"), unread > 0 && h.span.class("unread").children(String(unread)))
 })
 
 const chatComposer = ArtifactPageDef.fragment((h, model: ArtifactPageModel) =>
@@ -569,6 +607,7 @@ const workspace = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: 
       `layout-${model.layout}`,
       `pane-${model.pane}`,
       model.drawer && "drawer-open",
+      model.collapsed && "sidebar-collapsed",
       model.commentMode && "commenting"
     )
     .onMount(WatchLayout().pipe(Mount.map((layout) => ArtifactPageMessage.MeasuredLayout({ layout }))))
@@ -583,7 +622,12 @@ const workspace = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: 
           .attr("aria-selected", model.pane === "artifact" ? "true" : "false")
           .children("Artifact")
       ),
-      h.aside.class("chat-column").attr("aria-label", "Conversation").children(
+      h.aside
+        .class("chat-column")
+        .attr("id", "conversation")
+        .attr("aria-label", "Conversation")
+        .onMount(RestoreSidebar().pipe(Mount.map((collapsed) => ArtifactPageMessage.RestoredSidebar({ collapsed }))))
+        .children(
         h.div.class("chat-head").children(
           h.h2("Conversation"),
           Button(h, { onPress: ArtifactPageMessage.ClickedCloseDrawer() })
@@ -661,12 +705,33 @@ const markSeen = (model: ArtifactPageModel, state: ArtifactView | undefined): nu
 const toVersion = (state: ArtifactView | undefined, version: number): number | null =>
   state === undefined || version >= state.artifact.head ? null : Math.max(1, version)
 
+/**
+ * Shows or hides the conversation for the layout: the column (wide, remembered),
+ * the drawer (medium), or the Chat pane (narrow).
+ */
+const toggleSidebar = ArtifactPageDef.update(($) => {
+  const seenNow = markSeen($.model, withState($))
+  switch ($.model.layout) {
+    case "wide": {
+      const collapsed = !$.model.collapsed
+      return $.evolve({ collapsed, seen: collapsed ? $.model.seen : seenNow }).run(SaveSidebar.make({ collapsed }))
+    }
+    case "medium":
+      return $.evolve({ drawer: !$.model.drawer, seen: $.model.drawer ? $.model.seen : seenNow })
+    case "narrow": {
+      const pane = $.model.pane === "chat" ? "artifact" as const : "chat" as const
+      return $.evolve({ pane, ...closeFloats, seen: pane === "chat" ? seenNow : $.model.seen })
+    }
+  }
+})
+
 export const ArtifactPageNoDeps = ArtifactPageDef.make({
   init: () => ({
     version: null,
     layout: "wide" as const,
     pane: "artifact" as const,
     drawer: false,
+    collapsed: false,
     commentMode: false,
     selection: null,
     hover: null,
@@ -685,8 +750,9 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
     MeasuredLayout: ($, { layout }) => $.evolve({ layout, drawer: (drawer) => layout === "medium" && drawer }),
     ClickedPane: ($, { pane }) =>
       $.evolve({ pane, ...closeFloats, seen: pane === "chat" ? markSeen($.model, withState($)) : $.model.seen }),
-    ClickedDrawer: ($) =>
-      $.evolve({ drawer: !$.model.drawer, seen: !$.model.drawer ? markSeen($.model, withState($)) : $.model.seen }),
+    ClickedSidebar: toggleSidebar,
+    PressedSidebarKey: toggleSidebar,
+    RestoredSidebar: ($, { collapsed }) => $.evolve({ collapsed }),
     ClickedCloseDrawer: ($) => $.evolve({ drawer: false }),
     ClickedCommentMode: ($) =>
       $.evolve({ commentMode: !$.model.commentMode, ...closeFloats, pane: $.model.commentMode ? $.model.pane : "artifact" }),
@@ -720,8 +786,9 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
         quote: { anchor: selection.anchor, label: selection.label, version: shownVersion($.model, state) },
         selection: null,
         pane: "chat",
-        drawer: $.model.layout === "medium" ? true : $.model.drawer
-      }).run(FocusChat)
+        drawer: $.model.layout === "medium" ? true : $.model.drawer,
+        ...reopened($)
+      }).run(...saveReopened($), FocusChat)
     },
     UpdatedComment: ($, { body }) =>
       $.evolve({ composer: (composer) => (composer === null ? null : { ...composer, body }) }),
@@ -750,8 +817,9 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
         popover: null,
         active: threadId,
         pane: "chat",
-        drawer: $.model.layout === "medium" ? true : $.model.drawer
-      }).run(RevealCard.make({ threadId })),
+        drawer: $.model.layout === "medium" ? true : $.model.drawer,
+        ...reopened($)
+      }).run(...saveReopened($), RevealCard.make({ threadId })),
     RevealedThread: ($, { threadId }) =>
       $.evolve({ active: threadId, pane: "artifact", drawer: false, ...closeFloats }).run(RevealAnchor.make({ threadId })),
     HoveredThread: ($, { threadId }) => $.evolve({ hot: threadId }),
@@ -785,6 +853,7 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
   subscriptions: ({ model }) => [
     HtmlSubscription.shortcuts([
       { key: "c", message: ArtifactPageMessage.PressedCommentKey() },
+      { key: "[", message: ArtifactPageMessage.PressedSidebarKey() },
       { key: "Escape", message: ArtifactPageMessage.PressedEscape(), whileTyping: true }
     ]),
     model.toast !== null &&
@@ -811,6 +880,17 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
       onSuccess: ({ value }) => workspace(h, model, value)
     })
 })
+
+/** An action that needs the conversation opens a collapsed column (and remembers that). */
+function reopened($: { readonly model: ArtifactPageModel; readonly queries: { readonly state: AsyncResult.AsyncResult<ArtifactView, unknown> } }) {
+  return $.model.layout === "wide" && $.model.collapsed
+    ? { collapsed: false, seen: markSeen($.model, withState($)) }
+    : {}
+}
+
+function saveReopened($: { readonly model: ArtifactPageModel }) {
+  return $.model.layout === "wide" && $.model.collapsed ? [SaveSidebar.make({ collapsed: false })] as const : [] as const
+}
 
 /** The chat message to send: the draft, the interrupt toggle and the quote, or nothing. */
 function submitChat(

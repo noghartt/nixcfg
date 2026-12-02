@@ -596,12 +596,13 @@ follow `prefers-color-scheme`.
 
   | Width | Layout |
   | --- | --- |
-  | ≥ 1100 px | The conversation column on the left (320–640 px). Its drag handle, also moved with the arrow keys, sets the width, which is remembered in localStorage. The artifact panel is on the right, with its own scroll. |
-  | 700–1099 px | The artifact fills the width; the conversation is a drawer from the right, opened by a header button with an unread badge. |
+  | ≥ 1100 px | The conversation column on the left (320–640 px). Its drag handle, also moved with the arrow keys, sets the width, which is remembered in localStorage. The artifact panel is on the right, with its own scroll. The column collapses, so the artifact takes the full width, with the header's sidebar button or `[` (ignored while typing). The collapse is remembered next to the width, and the transition is skipped under `prefers-reduced-motion`. |
+  | 700–1099 px | The artifact fills the width; the conversation is a drawer from the right, opened by the same sidebar button. |
   | < 700 px | One pane at a time, with a "Chat \| Artifact" toggle at the top. Popovers become bottom sheets, and tap targets are at least 44 px. |
 
   The page never scrolls sideways; wide code blocks and tables scroll inside their own box.
 - **Panel header.**
+  - The sidebar button: it shows or hides the conversation, has `aria-expanded`, and carries the unread badge while the conversation is hidden.
   - The title and a kind badge.
   - The version switcher (‹ v2 of 3 ›; the label jumps to the latest).
   - The session pill: `session X on host · working | idle | online | offline`, or `not linked`.
@@ -615,6 +616,7 @@ follow `prefers-color-scheme`.
   - A bar sends the open comments not sent yet, with an optional note.
   - The composer is pinned at the bottom. Enter sends and Shift+Enter breaks the line. The
     Interrupt toggle delivers the message as a steer.
+- **Re-opening.** Ask and "Reply in the conversation" re-open a collapsed column; a new agent message only raises the badge.
 - **Commenting on text.** A selection gets a small toolbar:
   - **Comment** opens a composer anchored to the selection.
   - **Ask** attaches the selection to the chat composer as a removable quote chip. There is one

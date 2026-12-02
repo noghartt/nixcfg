@@ -259,6 +259,11 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/artifacts**: on wide screens the conversation column collapses, so the artifact takes the full width.
+  The header's sidebar button (`aria-expanded`, an unread badge while hidden) or `[` toggles it, and the collapse is
+  remembered in localStorage next to the column width. Ask and "Reply in the conversation" re-open it; a new agent
+  message only raises the badge. The width transition is skipped under `prefers-reduced-motion`. The same button
+  drives the drawer on medium screens. The `✳` mark before the "Artifacts" wordmark is gone.
 - **home/noghartt/artifacts**: the web UI is redesigned after Claude's. A resizable conversation column sits beside the
   artifact panel on wide screens; medium screens get a drawer with an unread badge, and phones one pane at a time
   ("Chat | Artifact"). The stream is chronological: the owner's messages are bubbles, the agent's are serif prose, and
