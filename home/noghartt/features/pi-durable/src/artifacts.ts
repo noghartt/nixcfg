@@ -471,6 +471,8 @@ export interface ArtifactsOptions {
 	/** Asks the user before a file outside the working directory is published; without it such files are refused. */
 	readonly approvals?: Approvals;
 	readonly limits?: Partial<PublishLimits>;
+	/** Opens a URL in the user's browser (`openBrowser`), false when there is none (over SSH); without it nothing opens. */
+	readonly openUrl?: (url: string) => boolean;
 }
 
 export interface Artifacts {
@@ -486,8 +488,11 @@ export interface Artifacts {
 	activity(working: boolean): void;
 	/** This session's agent ID, registering first when needed; `signal` gives up waiting, not the registration. */
 	agentId(signal?: AbortSignal): Promise<string>;
-	/** `/artifacts`: "" lists this session's linked artifacts, a slug or ID opens one. */
-	command(argument: string): Promise<{ message: string; open?: string }>;
+	/**
+	 * `/artifacts`: "" lists this session's linked artifacts, a slug or ID opens one in the browser, signed in through a
+	 * one-time login URL. The message names only the plain URL: the login URL is a credential and goes to the browser alone.
+	 */
+	command(argument: string): Promise<{ message: string }>;
 }
 
 type Activity = "working" | "idle";
@@ -722,6 +727,16 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 		}
 	};
 
+	/**
+	 * A one-time URL that signs the browser in and goes on to `artifactUrl`'s path (valid two minutes); undefined when the
+	 * server has no login codes or refuses. A credential: it is opened, never shown.
+	 */
+	const loginUrl = async (artifactUrl: string): Promise<string | undefined> => {
+		const reply = await client.request("POST", "/api/login-codes", { body: { next: new URL(artifactUrl).pathname }, agentId: await agentId() });
+		const url = reply.data?.url;
+		return isOk(reply.status) && typeof url === "string" && /^https?:\/\//u.test(url) ? url : undefined;
+	};
+
 	const linked = async (): Promise<Array<Record<string, unknown>>> => {
 		const id = await agentId();
 		const reply = await client.ok("GET", "/api/artifacts");
@@ -758,7 +773,13 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 			const wanted = argument.trim();
 			if (wanted) {
 				const found = await fetchArtifact(client, wanted, undefined);
-				return { message: `${found.url}\n"${found.title}" (${found.kind}, v${found.head})`, open: found.url };
+				const shown = `${found.url}\n"${found.title}" (${found.kind}, v${found.head})`;
+				const open = options.openUrl;
+				if (open === undefined) return { message: shown };
+				const login = await loginUrl(found.url).catch(() => undefined);
+				if (login !== undefined) return { message: open(login) ? `Opened in the browser, signed in: ${shown}` : `${shown}\n(No browser could be opened here.)` };
+				// An older server (no login codes) or one that refused: the plain URL, where the browser may already be signed in.
+				return { message: open(found.url) ? `Opened in the browser: ${shown}` : `${shown}\n(No browser could be opened here.)` };
 			}
 			const artifacts = await linked();
 			if (artifacts.length === 0) return { message: "No artifact is linked to this session; the artifact tool publishes one." };

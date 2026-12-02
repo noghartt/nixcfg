@@ -26,9 +26,9 @@ whenever it feels like a checkpoint.
   every untrusted field sanitized, acks retried or dropped by status. The `artifact` tool publishes a doc, Mermaid
   diagram, Vega-Lite chart or directory (or a new version) from inside the working directory (outside only with the
   user's approval; never hidden paths or the token file), reads, lists, replies in and resolves threads, and chats,
-  leading with the review URL;
-  `/artifacts` lists and opens the session's artifacts. Off without a token; an unreachable server is retried
-  quietly and reported once (`docs/pi-durable.md` Artifacts, `tests/artifacts.test.ts`).
+  leading with the review URL; `/artifacts` lists the session's artifacts and opens one signed in (a one-time login
+  URL, never shown). Off without a token; an unreachable server is retried quietly and reported once
+  (`docs/pi-durable.md` Artifacts, `tests/artifacts.test.ts`).
 - **home/noghartt/pi-durable**: `watch` with `pane: true` runs a command in a Rex tab of its own (named after the
   watcher, unfocused, kept open), so the user watches a test suite, build or server live while the agent is woken by
   its exit (with the pane's last lines) or a matching line. The tab outlives pi-durable: a reopen waits on the same

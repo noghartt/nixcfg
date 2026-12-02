@@ -1566,7 +1566,9 @@ browser, and it reaches the session that published it as a message; the agent an
   `${ARTIFACTS_STATE_DIR:-$XDG_STATE_HOME/artifacts}/agent-token`. The holding process reads the token and sends it
   only in request headers: it never enters the model's environment (the variable's name is scrubbed anyway) or a
   tool result or notice. The file itself belongs to the user's uid, so the model's `bash` could still read it; its
-  `read`, `write` and `edit` refuse it (a `beforeTool` hook), and `publish` never sends it. A 401 reads the token file
+  `read`, `write` and `edit` refuse it (a `beforeTool` hook, also for code mode's nested calls), and `publish` never
+  sends it. The one-time login URLs `/artifacts` opens (below) are credentials too: they go to the browser and
+  nowhere else (no tool result, notice or transcript entry). A 401 reads the token file
   once more (a server set up again writes a new token) before it counts as refused. No readable token: the
   extension is not installed (no tool, no prompt section, no bridge); a token file named explicitly that cannot be
   read, or a malformed client.json, is a startup warning. Read once per open.
@@ -1619,7 +1621,10 @@ browser, and it reaches the session that published it as a message; the agent an
     confirmed it says so instead of writing twice. A prompt section (only where the tool is offered) says that
     artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first.
 - **`/artifacts`** lists the artifacts linked to this session; `/artifacts <slug>` opens one in the browser
-  (`openBrowser`, not over SSH). A session command, never filtered.
+  (`openBrowser`, not over SSH), signed in: it mints a one-time login URL for the artifact's path (`POST
+  /api/login-codes` with `{next}`, valid two minutes, it sets the browser's sign-in cookie and redirects there) and
+  opens that, or the plain URL when the server has no login codes or refuses. The notice names only the plain URL;
+  the `artifact` tool returns plain review URLs only. A session command, never filtered.
 - **Known follow-up.** An artifact message is an input like a `pi-durable.message` (`isInput()`), so `/tree` offers
   to edit and resend it and the trace and `conversations read` show it as `user:`; the same treatment as messages from
   other agents, to be revisited for both.
@@ -1638,7 +1643,8 @@ re-registration after a 404, a 401 re-reading the token file, the token absent f
 list), new versions (a diagram's, a kind mismatch, a 409 naming the head, a link elsewhere), paths outside the working
 directory, `~`, hidden and the token file refused and an approved one sent, directory limits; `reply`, `resolve`
 (also partial), `chat`, `read` (also with threads failing), `list`, the server's error text; a write's memoized
-rerun and a cut-off one; and through `openDurable` no request without a token, registration with one and `DELETE` on
+rerun and a cut-off one; `/artifacts <slug>` opening a login URL (through an injected opener) that no result, entry,
+notice or message contains, no browser, and an older server's plain URL; and through `openDurable` no request without a token, registration with one and `DELETE` on
 close. The fake follows the protocol; the bridge was also run once by hand against the real server (publish, a comment
 and a chat delivered and acked, replies and a resolve, a held lease resumed by a new bridge as one input).
 

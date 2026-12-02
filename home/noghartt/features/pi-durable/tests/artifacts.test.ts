@@ -92,6 +92,8 @@ async function fakeServer() {
 		/** The next ack is held until its client goes away. */
 		holdAck: false,
 		threadsFail: false,
+		/** Off: an older server without `POST /api/login-codes`. */
+		loginCodes: true,
 	};
 	let attempts = 0;
 	let base = "";
@@ -150,6 +152,10 @@ async function fakeServer() {
 			return status === 204 ? send(204) : error(status, status >= 500 ? "Unavailable" : "Conflict", `ack refused with ${status}`);
 		}
 		if (req.method === "DELETE" && /^\/api\/agents\/[^/]+$/u.test(path)) return send(204);
+		if (req.method === "POST" && path === "/api/login-codes" && state.loginCodes) {
+			if (req.headers["x-artifacts-agent"] === undefined) return error(400, "BadRequest", "which agent?");
+			return send(201, { code: "lc_1", url: `${base}/login/LOGIN-SECRET-1?next=${encodeURIComponent(body?.next ?? "/")}` });
+		}
 		if (req.method === "GET" && path === "/api/artifacts") return send(200, { artifacts: [...artifacts.values()] });
 		if (req.method === "POST" && path === "/api/artifacts") {
 			const id = `ar_${artifacts.size + 1}`;
@@ -1014,6 +1020,50 @@ test("a write runs once: a rerun returns the memoized result, and one cut off be
 		memos.delete("result");
 		await assert.rejects(run, /cut off by a restart before the server confirmed it/u);
 		assert.equal(server.requests("POST", /^\/api\/artifacts$/u).length, 1);
+	} finally {
+		await s.close();
+		await server.close();
+	}
+});
+
+test("/artifacts <slug> opens it signed in through a one-time login URL that nothing else shows; an older server gets the plain URL", async () => {
+	const server = await fakeServer();
+	const opened: string[] = [];
+	let browser = true;
+	const s = await session(
+		server,
+		[
+			call("artifact", { operation: "publish", path: "notes.md", slug: "q3-plan" }),
+			call("artifact", { operation: "read", artifact: "q3-plan" }),
+			fauxAssistantMessage("done"),
+		],
+		{ openUrl: (url) => (opened.push(url), browser) },
+	);
+	try {
+		writeFileSync(join(s.directory, "notes.md"), "# Q3 plan\n");
+		s.start();
+		await s.ask("publish");
+		const plain = `${server.url}/a/q3-plan`;
+		const signedIn = await s.artifacts.command("q3-plan");
+		const minted = server.requests("POST", /^\/api\/login-codes$/u);
+		assert.deepEqual(minted.map((request) => [request.body, request.headers["x-artifacts-agent"]]), [[{ next: "/a/q3-plan" }, "ag_1"]]);
+		assert.deepEqual(opened, [`${server.url}/login/LOGIN-SECRET-1?next=%2Fa%2Fq3-plan`], "the browser gets the login URL");
+		assert.equal(signedIn.message, `Opened in the browser, signed in: ${plain}\n"Q3 plan" (doc, v1)`);
+
+		browser = false;
+		const nowhere = await s.artifacts.command("q3-plan");
+		assert.equal(nowhere.message, `${plain}\n"Q3 plan" (doc, v1)\n(No browser could be opened here.)`);
+
+		browser = true;
+		server.state.loginCodes = false;
+		const older = await s.artifacts.command("q3-plan");
+		assert.equal(opened.at(-1), plain, "no login codes: the plain URL");
+		assert.equal(older.message, `Opened in the browser: ${plain}\n"Q3 plan" (doc, v1)`);
+
+		// What the model or the user's screen could see: tool results, the transcript, notices and the command's messages.
+		const visible = [JSON.stringify(await s.entries()), ...(await s.results()), ...s.notices, signedIn.message, nowhere.message, older.message].join("\n");
+		assert.match(visible, /\/a\/q3-plan/u);
+		assert.doesNotMatch(visible, /LOGIN-SECRET|\/login\//u, "the login URL is a credential");
 	} finally {
 		await s.close();
 		await server.close();

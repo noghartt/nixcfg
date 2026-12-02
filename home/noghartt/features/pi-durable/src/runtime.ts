@@ -584,7 +584,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// is open, like the inbox.
 		const artifactsSetup = await readArtifactsConfig();
 		for (const problem of artifactsSetup.problems) pendingNotices.push(["warning", problem]);
-		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config, { approvals });
+		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config, { approvals, openUrl: openBrowser });
 		if (artifacts !== undefined) registry.install(artifacts.extension);
 		registry.install(createResearch(location.cwd));
 		registry.install(createSandboxTools(host, approvals));
@@ -1804,9 +1804,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					return;
 				}
 				try {
-					const result = await artifacts.command(argument);
-					const inBrowser = result.open !== undefined && openBrowser(result.open);
-					notice("info", inBrowser ? `Opened in the browser: ${result.message}` : result.message);
+					// Opening signs the browser in with a one-time login URL, which the notice never shows.
+					notice("info", (await artifacts.command(argument)).message);
 				} catch (error) {
 					fail(error);
 				}
