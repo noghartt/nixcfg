@@ -1,27 +1,31 @@
 // Artifacts (docs/artifacts.md): the session's side of the self-hosted artifacts server. A bridge registers the session,
 // long-polls for deliveries (comments and chat from the browser) and submits each as a message input, exactly once
 // through its request ID; the `artifact` tool publishes files and talks in threads and chat. Off unless an agent token
-// can be read. The token stays in this process: no command the model runs ever sees it.
+// can be read. The token is read by this process only: it never enters the model's environment or a tool result.
 
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
 	AgentDoc,
+	type Conversation,
 	type ConversationId,
 	defineDoc,
 	defineExtension,
 	defineTool,
 	type Extension,
+	hook,
 	LiveDoc,
 	ROOT_CONVERSATION_ID,
 	section,
 	type ToolExecutionApi,
+	ToolTask,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import type { Approvals } from "./approvals.ts";
 import { type Host, oneLine, requireHarness } from "./host.ts";
 import { sessionConversations } from "./messaging.ts";
 import { readMeta } from "./sessions.ts";
@@ -38,8 +42,10 @@ export const DEFAULT_ARTIFACTS_URL = "http://127.0.0.1:7420";
 const CLAIM_WAIT_S = 25;
 /** Every other request. */
 const REQUEST_TIMEOUT_MS = 15_000;
-/** DELETE on close: best effort, never holding the close up. */
+/** Acks left over and the DELETE on close: best effort, never holding the close up for long. */
 const GOODBYE_TIMEOUT_MS = 2_000;
+/** Delivery and agent IDs, used unchanged in request IDs and URLs. */
+const SERVER_ID = /^[\w-]{1,128}$/u;
 
 type Level = "info" | "warning" | "error";
 export type Notify = (level: Level, message: string) => void;
@@ -118,6 +124,7 @@ function message(error: unknown): string {
 
 type Reply = { status: number; data: Record<string, unknown> | undefined; text: string };
 
+/** The server answered, but not with what was asked for. */
 export class ArtifactsHttpError extends Error {
 	readonly status: number;
 	constructor(status: number, text: string) {
@@ -126,7 +133,23 @@ export class ArtifactsHttpError extends Error {
 	}
 }
 
-/** Bearer requests to the server. A write names the session that makes it (`X-Artifacts-Agent`): the token is per host. */
+/** A delivery the bridge cannot take (no usable ID): reported once, never acked, backed off. */
+class DeliveryFault extends Error {
+	readonly key: string;
+	constructor(key: string, text: string) {
+		super(text);
+		this.key = key;
+	}
+}
+
+const isOk = (status: number): boolean => status >= 200 && status <= 299;
+/** Statuses an ack is retried on: the server or the token may be fine again later. Any other 4xx is final. */
+const retryable = (status: number): boolean => status >= 500 || status === 401 || status === 403 || status === 408 || status === 429;
+
+/**
+ * Bearer requests to the server. A write names the session that makes it (`X-Artifacts-Agent`): the token is per host. A
+ * 401 reads the token file once more (a server set up again writes a new one) before giving up.
+ */
 export class ArtifactsClient {
 	readonly url: string;
 	readonly #config: ArtifactsConfig;
@@ -141,7 +164,7 @@ export class ArtifactsClient {
 	async request(
 		method: string,
 		path: string,
-		options: { body?: unknown; agentId?: string; signal?: AbortSignal; timeoutMs?: number } = {},
+		options: { body?: unknown; agentId?: string; signal?: AbortSignal | undefined; timeoutMs?: number } = {},
 	): Promise<Reply> {
 		const timeout = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
 		const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
@@ -159,7 +182,6 @@ export class ArtifactsClient {
 			});
 		let response = await send();
 		if (response.status === 401) {
-			// A server set up again writes a new token: read the file once more before giving up.
 			const fresh = (await readFile(this.#config.tokenFile, "utf-8").catch(() => "")).trim();
 			if (fresh && fresh !== this.#token) {
 				this.#token = fresh;
@@ -179,11 +201,12 @@ export class ArtifactsClient {
 	/** The reply when it is a 2xx, else an error saying what the server answered. */
 	async ok(method: string, path: string, options: Parameters<ArtifactsClient["request"]>[2] = {}): Promise<Reply> {
 		const reply = await this.request(method, path, options);
-		if (reply.status < 200 || reply.status > 299) throw failure(reply, `${method} ${path}`);
+		if (!isOk(reply.status)) throw failure(reply, `${method} ${path}`);
 		return reply;
 	}
 }
 
+/** What the server answered, from its `{_tag, error}` body; never anything the request carried. */
 function failure(reply: Reply, what: string): ArtifactsHttpError {
 	const said = typeof reply.data?.error === "string" ? reply.data.error : typeof reply.data?.message === "string" ? reply.data.message : reply.text;
 	const detail = oneLine(clean(said, 300), 300);
@@ -192,6 +215,26 @@ function failure(reply: Reply, what: string): ArtifactsHttpError {
 }
 
 const segment = (value: string): string => encodeURIComponent(value);
+
+/** `promise`, or a rejection once `signal` aborts; the promise itself goes on for whoever else waits on it. */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+	return new Promise((resolvePromise, reject) => {
+		const onAbort = (): void => reject(signal.reason ?? new Error("aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolvePromise(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
 
 // ─── Deliveries as messages ──────────────────────────────────────────────────
 
@@ -214,10 +257,16 @@ export type Delivery = {
 	artifact: { id: string; slug?: string; kind?: string; title?: string; version?: number; url?: string };
 	note?: string;
 	items: DeliveryItem[];
+	/** Items left out by the caps; `artifact read` lists every thread. */
+	omitted?: number;
 };
 
-/** Bidirectional controls, zero-width and other invisible characters, and the Unicode tag block (hidden ASCII). */
-const INVISIBLE = /[\u00AD\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]/gu;
+/**
+ * Invisible characters: format controls (bidirectional overrides and isolates, zero-width, the tag block's hidden
+ * ASCII, soft hyphen, ...), variation selectors, the combining grapheme joiner, Khmer and Mongolian invisibles, and
+ * Hangul fillers.
+ */
+const INVISIBLE = /[\p{Cf}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFE00-\uFE0F\uFFA0\u{E0100}-\u{E01EF}]/gu;
 /** C0 and C1 controls but tab and newline (escape sequences lose their ESC, so they cannot move the terminal). */
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu;
 
@@ -234,52 +283,76 @@ export function clean(value: unknown, max: number): string {
 }
 
 const label = (value: unknown, max: number): string => oneLine(clean(value, max * 2), max);
+/** A name or author inside the bracketed header: no quote or bracket can end it early. */
+const headerSafe = (text: string): string => text.replace(/["[\]]/gu, (char) => (char === '"' ? "'" : char === "[" ? "(" : ")"));
 const optional = <K extends string, V>(key: K, value: V | undefined | ""): { [P in K]?: V } =>
 	(value === undefined || value === "" ? {} : { [key]: value }) as { [P in K]?: V };
 const number = (value: unknown): number | undefined => (typeof value === "number" && Number.isInteger(value) ? value : undefined);
 
-/** Caps for untrusted fields; `quote` is at most 300 by the protocol, enforced here too. */
-const MAX = { id: 80, where: 200, quote: 300, body: 4_000, note: 2_000, author: 60, title: 120, url: 500, items: 30 } as const;
+/** Caps for untrusted fields (`quote` is at most 300 by the protocol, enforced here too), and for the whole message. */
+const MAX = { where: 200, quote: 300, body: 4_000, note: 2_000, author: 60, title: 120, url: 500, items: 30, content: 20_000 } as const;
 
-/** A delivery as the server sent it, with every field checked, cleaned and capped; undefined without an ID. */
+/**
+ * A delivery as the server sent it, every field checked, cleaned and capped: at most 30 items within a 20 000 character
+ * budget (the rest counted in `omitted`), so the entry stored in the session is bounded too. Undefined without a usable
+ * ID; the ID is kept exactly as sent, since requests and acks use it.
+ */
 export function sanitizeDelivery(raw: unknown): Delivery | undefined {
 	if (typeof raw !== "object" || raw === null) return undefined;
 	const value = raw as Record<string, unknown>;
-	const id = label(value.id, MAX.id);
-	if (!id) return undefined;
+	if (typeof value.id !== "string" || !SERVER_ID.test(value.id)) return undefined;
 	const artifact = (typeof value.artifact === "object" && value.artifact !== null ? value.artifact : {}) as Record<string, unknown>;
 	const url = label(artifact.url, MAX.url);
-	const items = (Array.isArray(value.items) ? value.items : []).flatMap((item): DeliveryItem[] => {
-		if (typeof item !== "object" || item === null) return [];
+	const note = clean(value.note, MAX.note);
+	const all = Array.isArray(value.items) ? value.items : [];
+	const items: DeliveryItem[] = [];
+	let used = note.length;
+	// A stored delivery (the transcript card) keeps the count its first cleaning left out.
+	let omitted = Math.max(0, number(value.omitted) ?? 0);
+	/** Once an item does not fit the budget, the rest are left out too, so the kept ones stay in order. */
+	let full = false;
+	for (const item of all) {
+		if (typeof item !== "object" || item === null) continue;
+		if (full || items.length >= MAX.items) {
+			omitted++;
+			continue;
+		}
 		const entry = item as Record<string, unknown>;
-		return [
-			{
-				type: label(entry.type, 20) || "comment",
-				...optional("threadId", label(entry.threadId, MAX.id)),
-				...optional("messageId", label(entry.messageId, MAX.id)),
-				...optional("version", number(entry.version)),
-				...optional("where", label(entry.where, MAX.where)),
-				...optional("quote", clean(entry.quote, MAX.quote)),
-				...optional("body", clean(entry.body, MAX.body)),
-				...optional("author", label(entry.author, MAX.author)),
-			},
-		];
-	});
+		const cleaned: DeliveryItem = {
+			type: label(entry.type, 20) || "comment",
+			...optional("threadId", label(entry.threadId, 128)),
+			...optional("messageId", label(entry.messageId, 128)),
+			...optional("version", number(entry.version)),
+			...optional("where", label(entry.where, MAX.where)),
+			...optional("quote", clean(entry.quote, MAX.quote)),
+			...optional("body", clean(entry.body, MAX.body)),
+			...optional("author", label(entry.author, MAX.author)),
+		};
+		const size = 60 + (cleaned.where?.length ?? 0) + (cleaned.quote?.length ?? 0) + (cleaned.body?.length ?? 0);
+		if (items.length > 0 && used + size > MAX.content) {
+			full = true;
+			omitted++;
+			continue;
+		}
+		used += size;
+		items.push(cleaned);
+	}
 	return {
-		id,
+		id: value.id,
 		conversation: number(value.conversation) ?? null,
 		steer: value.steer === true,
 		...optional("createdAt", label(value.createdAt, 40)),
 		artifact: {
-			id: label(artifact.id, MAX.id),
-			...optional("slug", label(artifact.slug, MAX.id)),
+			id: label(artifact.id, 128),
+			...optional("slug", label(artifact.slug, 128)),
 			...optional("kind", label(artifact.kind, 30)),
 			...optional("title", label(artifact.title, MAX.title)),
 			...optional("version", number(artifact.version)),
 			...optional("url", /^https?:\/\//u.test(url) ? url : undefined),
 		},
-		...optional("note", clean(value.note, MAX.note)),
+		...optional("note", note),
 		items,
+		...(omitted > 0 ? { omitted } : {}),
 	};
 }
 
@@ -295,18 +368,19 @@ function summary(delivery: Delivery): string {
 	const counts = new Map<string, number>();
 	for (const item of delivery.items) counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
 	const parts = [...counts].map(([type, count]) =>
-		type === "comment" ? plural(count, "1 comment", "comments") : type === "chat" ? plural(count, "chat", "chat messages") : `${count} ${type}`,
+		type === "comment" ? plural(count, "1 comment", "comments") : type === "chat" ? plural(count, "chat", "chat messages") : `${count} ${headerSafe(type)}`,
 	);
-	const authors = [...new Set(delivery.items.flatMap((item) => (item.author ? [item.author] : [])))];
+	if (delivery.omitted) parts.push(`${delivery.omitted} more`);
+	const authors = [...new Set(delivery.items.flatMap((item) => (item.author ? [headerSafe(item.author)] : [])))];
 	const what = parts.join(" + ") || "nothing";
 	return authors.length > 0 ? `${what} from ${authors.join(", ")}` : what;
 }
 
-const nameOf = (delivery: Delivery): string => (delivery.artifact.slug ?? delivery.artifact.id ?? "?").replaceAll('"', "'");
+const nameOf = (delivery: Delivery): string => headerSafe(delivery.artifact.slug ?? delivery.artifact.id ?? "?");
 
 function header(delivery: Delivery): string {
 	const { kind, version } = delivery.artifact;
-	const traits = [kind, version === undefined ? undefined : `v${version}`].filter(Boolean).join(", ");
+	const traits = [kind === undefined ? undefined : headerSafe(kind), version === undefined ? undefined : `v${version}`].filter(Boolean).join(", ");
 	return `artifact "${nameOf(delivery)}"${traits ? ` (${traits})` : ""} · ${summary(delivery)}`;
 }
 
@@ -316,10 +390,10 @@ function bodyLines(delivery: Delivery, origin: string | undefined): string[] {
 	if (origin !== undefined) lines.push(`(published by ${origin}; it comes to this conversation)`);
 	if (delivery.note) {
 		const [first = "", ...rest] = delivery.note.split("\n");
-		lines.push(`Note: ${first}`.trimEnd(), ...indented(rest.join("\n"), "   ").slice(rest.length === 0 ? 1 : 0));
+		lines.push(`Note: ${first}`.trimEnd(), ...(rest.length === 0 ? [] : indented(rest.join("\n"), "   ")));
 	}
 	const authors = new Set(delivery.items.map((item) => item.author));
-	delivery.items.slice(0, MAX.items).forEach((item, index) => {
+	delivery.items.forEach((item, index) => {
 		const by = authors.size > 1 && item.author ? ` (from ${item.author})` : "";
 		const where = item.type === "chat" ? `chat${item.where ? `, ${item.where}` : ""}` : (item.where ?? item.type);
 		lines.push(`${index + 1}. ${where}${by}`);
@@ -327,9 +401,7 @@ function bodyLines(delivery: Delivery, origin: string | undefined): string[] {
 		const ref = item.threadId !== undefined && item.type !== "chat" ? ` (thread ${item.threadId})` : "";
 		lines.push(...indented(`${item.body || "(no text)"}${ref}`, "   "));
 	});
-	if (delivery.items.length > MAX.items) {
-		lines.push(`… and ${delivery.items.length - MAX.items} more (artifact read lists the threads)`);
-	}
+	if (delivery.omitted) lines.push(`… and ${delivery.omitted} more (artifact read lists the threads)`);
 	return lines;
 }
 
@@ -344,7 +416,7 @@ function footer(delivery: Delivery): string[] {
 	return lines;
 }
 
-/** The message the session gets: a header line no untrusted text can start, the items, and how to answer. */
+/** The message the session gets: a header line no untrusted text can start or end, the items, and how to answer. */
 export function formatDelivery(delivery: Delivery, origin?: string): string {
 	const url = delivery.artifact.url === undefined ? "" : ` ${delivery.artifact.url}`;
 	return [`[${header(delivery)}]${url}`, ...bodyLines(delivery, origin), ...footer(delivery)].join("\n");
@@ -384,6 +456,10 @@ export const ArtifactsDoc = defineDoc<{ artifacts: Record<string, PublishedArtif
 
 // ─── The bridge ──────────────────────────────────────────────────────────────
 
+/** Bounds of what `publish` sends from a directory: text files only, without hidden entries or dependency trees. */
+export type PublishLimits = { files: number; fileBytes: number; totalBytes: number; entries: number };
+const LIMITS: PublishLimits = { files: 200, fileBytes: 1024 * 1024, totalBytes: 5 * 1024 * 1024, entries: 5_000 };
+
 export interface ArtifactsOptions {
 	/** First retry delay after a failure, doubled up to `maxBackoffMs`. */
 	readonly backoffMs?: number;
@@ -392,6 +468,9 @@ export interface ArtifactsOptions {
 	readonly waitSeconds?: number;
 	/** Consecutive empty claims start at least this far apart, so a server answering at once is not spun on. */
 	readonly minClaimIntervalMs?: number;
+	/** Asks the user before a file outside the working directory is published; without it such files are refused. */
+	readonly approvals?: Approvals;
+	readonly limits?: Partial<PublishLimits>;
 }
 
 export interface Artifacts {
@@ -399,13 +478,13 @@ export interface Artifacts {
 	readonly client: ArtifactsClient;
 	/** Register and claim until stopped; `notify` says what the user should know (once per outage). */
 	start(notify: Notify): void;
-	/** Stop claiming and tell the server this session went offline. */
+	/** Stop claiming, send acks still owed, and tell the server this session went offline. */
 	stop(): Promise<void>;
 	/** The session was renamed: register again, so the server shows the new name. */
 	renamed(): void;
 	/** Whether any conversation works, as the holding process sees it: a waiting claim is renewed when it changes. */
 	activity(working: boolean): void;
-	/** This session's agent ID, registering first when needed. */
+	/** This session's agent ID, registering first when needed; `signal` gives up waiting, not the registration. */
 	agentId(signal?: AbortSignal): Promise<string>;
 	/** `/artifacts`: "" lists this session's linked artifacts, a slug or ID opens one. */
 	command(argument: string): Promise<{ message: string; open?: string }>;
@@ -415,13 +494,13 @@ type Activity = "working" | "idle";
 type Ack = { id: string; outcome: "delivered" } | { id: string; outcome: "failed"; reason: string };
 
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
-	new Promise((resolve) => {
-		if (signal.aborted) return resolve();
+	new Promise((resolvePromise) => {
+		if (signal.aborted) return resolvePromise();
 		const timer = setTimeout(done, ms);
 		function done(): void {
 			clearTimeout(timer);
 			signal.removeEventListener("abort", done);
-			resolve();
+			resolvePromise();
 		}
 		signal.addEventListener("abort", done, { once: true });
 	});
@@ -432,31 +511,64 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 	const maxBackoff = options.maxBackoffMs ?? 60_000;
 	const wait = Math.min(options.waitSeconds ?? CLAIM_WAIT_S, 30);
 	const minInterval = options.minClaimIntervalMs ?? 1_000;
+	/** The token file as the file system names it, which the tool never publishes and the model's file tools never open. */
+	const tokenPath = realpath(config.tokenFile).catch(() => resolve(config.tokenFile));
 	const stopping = new AbortController();
 	let notify: Notify = () => {};
 	let loop: Promise<void> | undefined;
 	let agent: Promise<string> | undefined;
-	/** The ID `agent` resolved to, so a 404 drops it at once. */
+	/** The ID the newest finished registration got: a 404 drops it at once, and close says goodbye with it. */
 	let registered: string | undefined;
-	let outage: string | undefined;
+	/** An outage already reported: a server not reachable, or one answering wrongly. */
+	let outage: "unreachable" | "failing" | undefined;
+	/** Claims answered 404 in a row: a second one right after registering is a server fault, backed off like one. */
+	let lost = 0;
 	/** The claim waiting on the server, aborted (and renewed) when the session's activity changes. */
 	let claim: { activity: Activity; abort: AbortController } | undefined;
 	const acks: Ack[] = [];
+	const faults = new Set<string>();
 
-	const register = async (signal?: AbortSignal): Promise<string> => {
+	const recovered = (): void => {
+		if (outage === undefined) return;
+		const was = outage;
+		outage = undefined;
+		notify("info", was === "unreachable" ? `Artifacts: ${client.url} is reachable again` : `Artifacts: ${client.url} answers normally again`);
+	};
+	const failing = (error: unknown): void => {
+		if (error instanceof DeliveryFault) {
+			if (!faults.has(error.key)) notify("warning", error.message);
+			faults.add(error.key);
+			return;
+		}
+		if (outage !== undefined) return;
+		const answered = error instanceof ArtifactsHttpError;
+		outage = answered ? "failing" : "unreachable";
+		notify(
+			answered ? "warning" : "info",
+			answered
+				? `${error.message}; retrying quietly in the background`
+				: `Artifacts: ${client.url} is not reachable (${message(error)}); retrying quietly in the background`,
+		);
+	};
+
+	// Registration runs under the bridge's own signal only: a tool call giving up on it (abortable) leaves it going.
+	const register = async (): Promise<string> => {
 		const meta = await readMeta(host.sessionDir);
-		const name = meta.name ?? (meta.firstMessage === undefined ? undefined : oneLine(meta.firstMessage, 80));
 		const reply = await client.ok("POST", "/api/agents", {
-			body: { host: hostname().split(".")[0], sessionId: host.sessionId, ...optional("sessionName", name), cwd: host.cwd, harness: "pi-durable" },
-			signal: signal === undefined ? stopping.signal : AbortSignal.any([signal, stopping.signal]),
+			// The /name only: an unnamed session's first message is not the server's to show.
+			body: { host: hostname().split(".")[0], sessionId: host.sessionId, sessionName: meta.name ?? null, cwd: host.cwd, harness: "pi-durable" },
+			signal: stopping.signal,
 		});
 		const id = reply.data?.agentId;
-		if (typeof id !== "string" || !id) throw new Error("Artifacts server answered the registration without an agentId");
-		reachable();
+		if (typeof id !== "string" || !SERVER_ID.test(id)) {
+			throw new ArtifactsHttpError(reply.status, "Artifacts server answered the registration without a usable agentId");
+		}
+		// Not while claims keep answering 404: that is the outage, whatever the registration says.
+		if (lost === 0) recovered();
 		return id;
 	};
-	const registerNow = (signal?: AbortSignal): Promise<string> => {
-		const registering = register(signal);
+	const registerNow = (): Promise<string> => {
+		const registering = register();
 		agent = registering;
 		registering.then(
 			(id) => {
@@ -468,7 +580,7 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 		);
 		return registering;
 	};
-	const agentId = (signal?: AbortSignal): Promise<string> => agent ?? registerNow(signal);
+	const agentId = (signal?: AbortSignal): Promise<string> => abortable(agent ?? registerNow(), signal);
 	/** A claim answered 404: the server forgot this agent (restarted on a fresh database); register again. */
 	const forget = (id: string): void => {
 		if (registered !== id) return;
@@ -485,46 +597,43 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 		return "idle";
 	};
 
-	const reachable = (): void => {
-		if (outage === undefined) return;
-		outage = undefined;
-		notify("info", `Artifacts: ${client.url} is reachable again`);
-	};
-	const unreachable = (error: unknown): void => {
-		if (outage !== undefined) return;
-		outage = message(error);
-		notify(
-			"info",
-			error instanceof ArtifactsHttpError
-				? `${error.message}; retrying quietly in the background`
-				: `Artifacts: ${client.url} is not reachable (${outage}); retrying quietly in the background`,
-		);
-	};
-
-	const flushAcks = async (): Promise<void> => {
+	/** Send the acks owed, oldest first. Network errors and 5xx (and auth) wait for the next try; other 4xx are final. */
+	const flushAcks = async (signal: AbortSignal): Promise<void> => {
 		while (acks.length > 0) {
 			const ack = acks[0]!;
 			const reply = await client.request("POST", `/api/deliveries/${segment(ack.id)}/${ack.outcome}`, {
 				body: ack.outcome === "failed" ? { reason: ack.reason } : {},
-				signal: stopping.signal,
+				signal,
 			});
 			// A delivery the server no longer knows needs no ack.
-			if (reply.status !== 404 && (reply.status < 200 || reply.status > 299)) throw failure(reply, `the ${ack.outcome} ack of ${ack.id}`);
+			if (isOk(reply.status) || reply.status === 404) {
+				acks.shift();
+				continue;
+			}
+			const error = failure(reply, `the ${ack.outcome} ack of ${ack.id}`);
+			if (retryable(reply.status)) throw error;
 			acks.shift();
+			notify("warning", `${error.message}; dropped`);
 		}
 	};
 
-	/** Submit a delivery as an input; its request ID makes a delivery claimed again (lease renewed, crash) a no-op. */
-	const deliver = async (raw: unknown): Promise<void> => {
+	/**
+	 * Submit a delivery as an input; its request ID makes the same delivery claimed again (a lease renewed, a crash between
+	 * submit and ack) a no-op. Returns the delivery's ID.
+	 */
+	const deliver = async (raw: unknown): Promise<string> => {
+		const id = (raw as { id?: unknown } | null | undefined)?.id;
 		const delivery = sanitizeDelivery(raw);
 		if (delivery === undefined) {
-			notify("warning", "Artifacts: the server sent a delivery without an ID; it was dropped");
-			return;
+			const shown = oneLine(clean(typeof id === "string" ? id : JSON.stringify(id ?? null), 60), 40);
+			throw new DeliveryFault(shown, `Artifacts: the server sent a delivery without a usable id (${shown}); it cannot be taken or acked`);
 		}
+		const requestId = `artifact:${delivery.id}`;
+		const harness = requireHarness(host);
+		let target: Conversation | undefined;
 		try {
-			const harness = requireHarness(host);
 			const wanted = delivery.conversation === null ? undefined : await harness.conversation(delivery.conversation as ConversationId, context);
-			const target = wanted ?? (await harness.root(context));
+			target = wanted ?? (await harness.root(context));
 			const published = (await harness.snapshot(ArtifactsDoc, context))?.artifacts[delivery.artifact.id];
 			const origin = target.id === ROOT_CONVERSATION_ID ? published?.origin : undefined;
 			await target.submit(
@@ -533,28 +642,36 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 					content: formatDelivery(delivery, origin),
 					whenBusy: delivery.steer ? "steer" : "followUp",
 					onAbort: "keep",
-					requestId: `artifact:${delivery.id}`,
+					requestId,
 					entry: { kind: ARTIFACT_MESSAGE_KIND, data: { delivery, ...optional("origin", origin) } },
 				},
 				context,
 			);
 			acks.push({ id: delivery.id, outcome: "delivered" });
 		} catch (error) {
-			const reason = message(error);
-			notify("warning", `Artifacts: a message on "${nameOf(delivery)}" could not be delivered: ${reason}`);
-			acks.push({ id: delivery.id, outcome: "failed", reason });
+			// A submit that threw after its commit was stored still admitted the input: that is a delivery.
+			const at = target;
+			const admitted = at === undefined ? undefined : await harness.commit((tx) => tx.submissionByRequest(at.id, requestId), context).catch(() => undefined);
+			if (admitted?.type === "input") acks.push({ id: delivery.id, outcome: "delivered" });
+			else {
+				const reason = message(error);
+				notify("warning", `Artifacts: a message on "${nameOf(delivery)}" could not be delivered: ${reason}`);
+				acks.push({ id: delivery.id, outcome: "failed", reason });
+			}
 		}
-		await flushAcks();
+		await flushAcks(stopping.signal);
+		return delivery.id;
 	};
 
 	const run = async (): Promise<void> => {
 		let delay = backoff;
 		let lastEmpty = 0;
-		/** Claims answered 404 in a row: a second one right after registering is a server fault, backed off like one. */
-		let lost = 0;
+		/** The delivery handled last, and how long to wait when a claim answers it again at once (its ack did not take). */
+		let lastHandled: string | undefined;
+		let repeat = backoff;
 		while (!stopping.signal.aborted) {
 			try {
-				await flushAcks();
+				await flushAcks(stopping.signal);
 				const id = await agentId();
 				const activity = await workingNow();
 				const current = { activity, abort: new AbortController() };
@@ -576,25 +693,29 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 				if (reply.status === 404) {
 					forget(id);
 					if (++lost > 1) throw failure(reply, "a claim right after registering");
-					reachable();
 					continue;
 				}
+				if (reply.status !== 200 && reply.status !== 204) throw failure(reply, "a claim");
 				lost = 0;
-				if (reply.status === 204 || (reply.status === 200 && reply.data?.delivery == null)) {
-					reachable();
-					delay = backoff;
+				recovered();
+				delay = backoff;
+				if (reply.status === 204 || reply.data?.delivery == null) {
 					const since = Date.now() - lastEmpty;
 					lastEmpty = Date.now();
 					if (since < minInterval) await sleep(minInterval - since, stopping.signal);
 					continue;
 				}
-				if (reply.status !== 200) throw failure(reply, "a claim");
-				reachable();
-				delay = backoff;
-				await deliver(reply.data?.delivery);
+				const handled = await deliver(reply.data.delivery);
+				if (handled === lastHandled) {
+					await sleep(repeat, stopping.signal);
+					repeat = Math.min(repeat * 2, maxBackoff);
+				} else {
+					lastHandled = handled;
+					repeat = backoff;
+				}
 			} catch (error) {
 				if (stopping.signal.aborted) break;
-				unreachable(error);
+				failing(error);
 				await sleep(delay, stopping.signal);
 				delay = Math.min(delay * 2, maxBackoff);
 			}
@@ -610,7 +731,7 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 
 	return {
 		client,
-		extension: createArtifactsExtension(host, client, agentId),
+		extension: createArtifactsExtension(host, client, agentId, tokenPath, options),
 		start(report) {
 			notify = report;
 			loop ??= run().catch((error: unknown) => notify("warning", `Artifacts bridge stopped: ${message(error)}`));
@@ -618,7 +739,10 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 		async stop() {
 			stopping.abort();
 			await loop;
-			const id = await agent?.catch(() => undefined);
+			// A delivery submitted as the close came still gets its ack; one left unsent comes back and dedups next time.
+			await flushAcks(AbortSignal.timeout(GOODBYE_TIMEOUT_MS)).catch(() => {});
+			// A registration in flight (a rename) was aborted: the ID before it is still this session's.
+			const id = (await agent?.catch(() => undefined)) ?? registered;
 			if (id === undefined) return;
 			await client.request("DELETE", `/api/agents/${segment(id)}`, { timeoutMs: GOODBYE_TIMEOUT_MS }).catch(() => {});
 		},
@@ -633,7 +757,7 @@ export function createArtifacts(host: Host, config: ArtifactsConfig, options: Ar
 		async command(argument) {
 			const wanted = argument.trim();
 			if (wanted) {
-				const found = await fetchArtifact(client, wanted);
+				const found = await fetchArtifact(client, wanted, undefined);
 				return { message: `${found.url}\n"${found.title}" (${found.kind}, v${found.head})`, open: found.url };
 			}
 			const artifacts = await linked();
@@ -662,77 +786,107 @@ function inferKind(file: string): string | undefined {
 }
 
 const stem = (file: string): string => basename(file).replace(/\.(vl\.json|markdown|mermaid|[^.]+)$/u, "");
-
-/** Bounds of a published directory: its text files only, without hidden entries or dependency trees. */
-const LIMITS = { files: 200, fileBytes: 1024 * 1024, totalBytes: 5 * 1024 * 1024 } as const;
 const SKIPPED_DIRS = new Set(["node_modules", "__pycache__", "target", "dist-newstyle"]);
+/** How much of a file is read to tell text from binary before the whole file is. */
+const SNIFF_BYTES = 8 * 1024;
+const SKIPPED_SHOWN = 20;
 
-function decodeText(bytes: Uint8Array): string | undefined {
+function decodeText(bytes: Uint8Array, partial = false): string | undefined {
 	try {
-		const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: partial });
 		return text.includes("\u0000") ? undefined : text;
 	} catch {
 		return undefined;
 	}
 }
 
+/** Whether a file starts as UTF-8 text, from its first bytes only. */
+async function looksLikeText(env: ExecutionEnv, path: string, signalled: Context): Promise<boolean> {
+	const reader = await env.openBinaryReader(path, { noFollow: true }, signalled);
+	if (!reader.ok) return false;
+	try {
+		const head = await reader.value.read(0, SNIFF_BYTES, signalled);
+		return head.ok && decodeText(head.value, true) !== undefined;
+	} finally {
+		await reader.value.close(signalled);
+	}
+}
+
+const hidden = (part: string): boolean => part.startsWith(".") && part !== "." && part !== "..";
+
 type Collected = { files: Record<string, string>; kind?: string; title: string; skipped: string[] };
 
-/** What `publish` sends: a file under its kind's canonical name, or a directory's text files by relative path. */
-async function collect(env: ExecutionEnv, path: string, kind: string | undefined, signalled: Context): Promise<Collected> {
-	const absolute = await env.absolutePath(path, signalled);
-	if (!absolute.ok) throw new Error(`${path}: ${absolute.error.message}`);
-	const info = await env.fileInfo(absolute.value, signalled);
+/**
+ * What `publish` sends from a resolved path: a file under its kind's canonical name, or a directory's text files by
+ * relative path, never hidden entries, symbolic links, dependency trees or the token file.
+ */
+async function collect(
+	env: ExecutionEnv,
+	path: string,
+	kind: string | undefined,
+	limits: PublishLimits,
+	tokenFile: string,
+	signalled: Context,
+): Promise<Collected> {
+	const info = await env.fileInfo(path, signalled);
 	if (!info.ok) throw new Error(`${path}: ${info.error.message}`);
 	if (info.value.kind === "file") {
-		if (info.value.size > LIMITS.fileBytes) throw new Error(`${path} is ${info.value.size} bytes; the limit is ${LIMITS.fileBytes}`);
-		const bytes = await env.readBinaryFile(absolute.value, signalled);
+		if (info.value.size > limits.fileBytes) throw new Error(`${path} is ${info.value.size} bytes; the limit is ${limits.fileBytes}`);
+		const bytes = await env.readBinaryFile(path, signalled);
 		if (!bytes.ok) throw new Error(`${path}: ${bytes.error.message}`);
 		const text = decodeText(bytes.value);
 		if (text === undefined) throw new Error(`${path} is not a UTF-8 text file`);
-		const inferred = inferKind(absolute.value);
-		const name = CANONICAL[kind ?? inferred ?? "doc"] ?? basename(absolute.value);
+		const inferred = inferKind(path);
+		const name = CANONICAL[kind ?? inferred ?? "doc"] ?? basename(path);
 		const heading = name.endsWith(".md") ? /^#\s+(.+)$/mu.exec(text)?.[1]?.trim() : undefined;
-		return { files: { [name]: text }, ...optional("kind", inferred), title: heading || stem(absolute.value), skipped: [] };
+		return { files: { [name]: text }, ...optional("kind", inferred), title: heading || stem(path), skipped: [] };
 	}
 	if (info.value.kind !== "directory") throw new Error(`${path} is neither a file nor a directory`);
 	const files: Record<string, string> = {};
 	const skipped: string[] = [];
 	let total = 0;
+	let visited = 0;
 	const walk = async (dir: string, prefix: string): Promise<void> => {
 		const listed = await env.listDir(dir, signalled);
 		if (!listed.ok) throw new Error(`${prefix || path}: ${listed.error.message}`);
+		visited += listed.value.length;
+		if (visited > limits.entries) throw new Error(`${path} holds more than ${limits.entries} entries; publish a smaller directory`);
 		for (const entry of [...listed.value].sort((a, b) => a.name.localeCompare(b.name))) {
 			const relative = `${prefix}${entry.name}`;
-			if (entry.name.startsWith(".") || entry.kind === "symlink") continue;
+			if (hidden(entry.name) || entry.kind === "symlink") continue;
 			if (entry.kind === "directory") {
 				if (!SKIPPED_DIRS.has(entry.name)) await walk(entry.path, `${relative}/`);
 				continue;
 			}
-			if (entry.size > LIMITS.fileBytes) {
-				skipped.push(`${relative} (over ${LIMITS.fileBytes} bytes)`);
+			if (entry.path === tokenFile) {
+				skipped.push(`${relative} (the artifacts token)`);
 				continue;
 			}
-			const bytes = await env.readBinaryFile(entry.path, signalled);
-			if (!bytes.ok) throw new Error(`${relative}: ${bytes.error.message}`);
-			const text = decodeText(bytes.value);
-			if (text === undefined) {
+			if (entry.size > limits.fileBytes) {
+				skipped.push(`${relative} (over ${limits.fileBytes} bytes)`);
+				continue;
+			}
+			const text = (await looksLikeText(env, entry.path, signalled)) ? await env.readBinaryFile(entry.path, signalled) : undefined;
+			if (text !== undefined && !text.ok) throw new Error(`${relative}: ${text.error.message}`);
+			const decoded = text === undefined ? undefined : decodeText(text.value);
+			if (text === undefined || decoded === undefined) {
 				skipped.push(`${relative} (not text)`);
 				continue;
 			}
-			total += bytes.value.byteLength;
-			if (Object.keys(files).length >= LIMITS.files || total > LIMITS.totalBytes) {
-				throw new Error(`${path} holds more than ${LIMITS.files} text files or ${LIMITS.totalBytes} bytes; publish a smaller directory`);
+			total += text.value.byteLength;
+			if (Object.keys(files).length >= limits.files || total > limits.totalBytes) {
+				throw new Error(`${path} holds more than ${limits.files} text files or ${limits.totalBytes} bytes; publish a smaller directory`);
 			}
-			files[relative] = text;
+			files[relative] = decoded;
 		}
 	};
-	await walk(absolute.value, "");
+	await walk(path, "");
 	if (Object.keys(files).length === 0) throw new Error(`${path} holds no text files`);
 	const index = files["index.md"];
 	const inferred = index !== undefined ? "doc" : files["diagram.mmd"] !== undefined ? "diagram" : files["chart.vl.json"] !== undefined ? "chart" : undefined;
 	const heading = index === undefined ? undefined : /^#\s+(.+)$/mu.exec(index)?.[1]?.trim();
-	return { files, ...optional("kind", inferred), title: heading || basename(absolute.value), skipped };
+	const shown = skipped.length > SKIPPED_SHOWN ? [...skipped.slice(0, SKIPPED_SHOWN), `and ${skipped.length - SKIPPED_SHOWN} more`] : skipped;
+	return { files, ...optional("kind", inferred), title: heading || basename(path), skipped: shown };
 }
 
 type Found = { id: string; slug?: string; title: string; kind: string; head: number; url: string; link: Record<string, unknown> | null };
@@ -744,8 +898,8 @@ const urlOf = (base: string, artifact: Record<string, unknown>, given?: unknown)
 			? artifact.url
 			: `${base}/a/${segment(String(artifact.slug ?? artifact.id))}`;
 
-async function fetchArtifact(client: ArtifactsClient, ref: string): Promise<Found> {
-	const reply = await client.request("GET", `/api/artifacts/${segment(ref)}`);
+async function fetchArtifact(client: ArtifactsClient, ref: string, signal: AbortSignal | undefined): Promise<Found> {
+	const reply = await client.request("GET", `/api/artifacts/${segment(ref)}`, { signal });
 	if (reply.status === 404) throw new Error(`No artifact "${ref}"; artifact list shows them`);
 	if (reply.status !== 200) throw failure(reply, `reading artifact ${ref}`);
 	const artifact = (reply.data?.artifact ?? {}) as Record<string, unknown>;
@@ -762,6 +916,14 @@ async function fetchArtifact(client: ArtifactsClient, ref: string): Promise<Foun
 	};
 }
 
+/** Who an artifact's link names, for the model: a session by name and host, else its agent ID. */
+function linkedTo(link: Record<string, unknown>): string {
+	const agent = (link.agent ?? {}) as Record<string, unknown>;
+	const name = label(agent.sessionName, 80);
+	const where = label(agent.host, 40);
+	return name ? `session "${name}"${where ? ` on ${where}` : ""}` : `another session (agent ${label(link.agentId, 128)})`;
+}
+
 function describeListed(artifact: Record<string, unknown>, base: string, self?: string): string {
 	const link = artifact.link as { agentId?: unknown; conversation?: unknown } | null | undefined;
 	const where =
@@ -773,7 +935,7 @@ function describeListed(artifact: Record<string, unknown>, base: string, self?: 
 					? undefined
 					: "linked to another session";
 	return [
-		`${label(artifact.slug ?? artifact.id, MAX.id)} (${label(artifact.kind, 30) || "?"}, v${number(artifact.head) ?? "?"})`,
+		`${label(artifact.slug ?? artifact.id, 128)} (${label(artifact.kind, 30) || "?"}, v${number(artifact.head) ?? "?"})`,
 		JSON.stringify(label(artifact.title, MAX.title)),
 		urlOf(base, artifact),
 		where,
@@ -792,8 +954,8 @@ const ArtifactParameters = obj({
 	path: opt(
 		str({
 			description:
-				"publish: a file or directory, relative to the working directory. The kind follows the file: .md is a doc (sent " +
-				"as index.md), .mmd or .mermaid a diagram (diagram.mmd), .vl.json a chart (chart.vl.json); a directory sends its text files",
+				"publish: a file or directory inside the working directory. The kind follows the file: .md is a doc (sent as " +
+				"index.md), .mmd or .mermaid a diagram (diagram.mmd), .vl.json a chart (chart.vl.json); a directory sends its text files",
 		}),
 	),
 	kind: opt(str({ description: "publish: the artifact kind (doc, diagram, chart), instead of the one the file implies; default doc" })),
@@ -815,7 +977,7 @@ async function linkTarget(host: Host, api: ToolExecutionApi, signalled: Context)
 	const identity = await api.snapshot(Identity, api.conversationId, signalled);
 	const record = (await sessionConversations(requireHarness(host))).find((candidate) => candidate.id === api.conversationId);
 	if (identity?.name !== undefined || identity?.parent !== undefined || record?.owner !== undefined) {
-		return { conversation: null, origin: `subagent ${identity?.name ?? ""} (#${api.conversationId})`.replace("  ", " ") };
+		return { conversation: null, origin: identity?.name === undefined ? `subagent #${api.conversationId}` : `subagent ${identity.name} (#${api.conversationId})` };
 	}
 	return { conversation: api.conversationId };
 }
@@ -827,93 +989,178 @@ async function filesOf(host: Host, api: ToolExecutionApi, signalled: Context): P
 	return new NodeExecutionEnv({ cwd });
 }
 
-function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: (signal?: AbortSignal) => Promise<string>): Extension {
-	const publish = async (args: ArtifactArgs, api: ToolExecutionApi, signalled: Context): Promise<string> => {
+type ArtifactArgs = {
+	operation: string;
+	path?: string;
+	kind?: string;
+	title?: string;
+	slug?: string;
+	artifact?: string;
+	version?: number;
+	message?: string;
+	threadId?: string;
+	threadIds?: string[];
+	body?: string;
+};
+
+function createArtifactsExtension(
+	host: Host,
+	client: ArtifactsClient,
+	agentId: (signal?: AbortSignal) => Promise<string>,
+	tokenPath: Promise<string>,
+	options: ArtifactsOptions,
+): Extension {
+	const limits: PublishLimits = { ...LIMITS, ...options.limits };
+
+	/**
+	 * The path `publish` may send, resolved where the conversation's tools run: inside its working directory (worktree,
+	 * sandbox checkout), or outside it with the user's approval. Never `~` or hidden paths, nor the token file.
+	 */
+	const publishable = async (env: ExecutionEnv, given: string, signalled: Context): Promise<string> => {
+		const path = given.trim();
+		if (!path) throw new Error("publish needs a path");
+		if (path.startsWith("~")) throw new Error(`${path}: publish takes a path inside the working directory (${env.cwd})`);
+		const dotted = path.split(/[\\/]+/u).find(hidden);
+		if (dotted !== undefined) throw new Error(`${path}: hidden files and directories (${dotted}) are never published`);
+		const absolute = await env.absolutePath(path, signalled);
+		if (!absolute.ok) throw new Error(`${path}: ${absolute.error.message}`);
+		const canonical = await env.canonicalPath(absolute.value, signalled);
+		if (!canonical.ok) throw new Error(`${path}: ${canonical.error.message}`);
+		const real = canonical.value;
+		if (real === (await tokenPath)) throw new Error(`${path} is the artifacts agent token; it is never published`);
+		const rootPath = await env.canonicalPath(env.cwd, signalled);
+		const root = (rootPath.ok ? rootPath.value : env.cwd).replace(/\/+$/u, "");
+		const inside = real === root || real.startsWith(`${root}/`);
+		const within = inside ? real.slice(root.length) : real;
+		const hiddenPart = within.split("/").find(hidden);
+		if (hiddenPart !== undefined) throw new Error(`${path} resolves to ${real}, inside a hidden directory (${hiddenPart}); it is never published`);
+		if (!inside) {
+			const approved =
+				options.approvals !== undefined &&
+				(await options.approvals.request(
+					{
+						title: "Publish a file outside the working directory?",
+						message: `The artifact tool wants to send ${real} to the artifacts server at ${client.url}; it is outside ${root}.`,
+					},
+					signalled,
+				));
+			if (!approved) throw new Error(`${path} is outside the working directory (${root}) and the user did not approve publishing it`);
+		}
+		return real;
+	};
+
+	/** Reads, checks and asks before anything is written; returns what sends it. */
+	const preparePublish = async (args: ArtifactArgs, api: ToolExecutionApi, signalled: Context): Promise<() => Promise<string>> => {
 		if (!args.path) throw new Error("publish needs a path");
+		const signal = signalled.abortSignal;
+		const found = args.artifact ? await fetchArtifact(client, args.artifact, signal) : undefined;
+		if (found !== undefined && args.kind !== undefined && args.kind !== found.kind) {
+			throw new Error(`"${found.slug ?? found.id}" is a ${found.kind}; a new version keeps its kind (publish a new artifact for a ${args.kind})`);
+		}
 		const env = await filesOf(host, api, signalled);
-		const collected = await collect(env, args.path, args.kind, signalled);
+		const real = await publishable(env, args.path, signalled);
+		const collected = await collect(env, real, args.kind ?? found?.kind, limits, await tokenPath, signalled);
+		if (found !== undefined && args.kind === undefined && collected.kind !== undefined && collected.kind !== found.kind) {
+			throw new Error(
+				`${args.path} is a ${collected.kind}, but "${found.slug ?? found.id}" is a ${found.kind}; publish it as a new artifact, ` +
+					`or pass kind "${found.kind}" to send it as one`,
+			);
+		}
 		const skipped = collected.skipped.length === 0 ? "" : `\nLeft out: ${collected.skipped.join(", ")}.`;
-		const id = await agentId(signalled.abortSignal);
+		const id = await agentId(signal);
 		const target = await linkTarget(host, api, signalled);
 		const link = { agentId: id, conversation: target.conversation };
-		if (args.artifact) {
-			const found = await fetchArtifact(client, args.artifact);
-			const reply = await client.request("POST", `/api/artifacts/${segment(found.id)}/versions`, {
-				body: { baseVersion: found.head, files: collected.files, ...optional("message", args.message) },
-				agentId: id,
-			});
-			if (reply.status === 409) {
-				throw new Error(
-					`"${found.slug ?? found.id}" moved past version ${found.head} meanwhile (head ${number(reply.data?.head) ?? "?"}); read it, then publish again`,
-				);
-			}
-			if (reply.status < 200 || reply.status > 299) throw failure(reply, `publishing a version of ${found.slug ?? found.id}`);
-			if (found.link === null) await client.ok("PUT", `/api/artifacts/${segment(found.id)}/link`, { body: link, agentId: id });
-			const version = number(reply.data?.version) ?? number((reply.data?.version as { number?: unknown } | undefined)?.number);
-			return `${found.url}\nPublished version ${version ?? "?"} of "${found.title}" (${found.kind}).${skipped}`;
+		if (found !== undefined) {
+			return async () => {
+				const reply = await client.request("POST", `/api/artifacts/${segment(found.id)}/versions`, {
+					body: { baseVersion: found.head, files: collected.files, ...optional("message", args.message) },
+					agentId: id,
+					signal,
+				});
+				if (reply.status === 409) {
+					throw new Error(
+						`"${found.slug ?? found.id}" moved past version ${found.head} meanwhile (head ${number(reply.data?.head) ?? "?"}); read it, then publish again`,
+					);
+				}
+				if (!isOk(reply.status)) throw failure(reply, `publishing a version of ${found.slug ?? found.id}`);
+				let routed = "";
+				if (found.link === null) await client.ok("PUT", `/api/artifacts/${segment(found.id)}/link`, { body: link, agentId: id, signal });
+				else if (found.link.agentId !== id) routed = ` Comments on it still go to ${linkedTo(found.link)}, which it is linked to, not to this session.`;
+				const version = number(reply.data?.version) ?? number((reply.data?.version as { number?: unknown } | undefined)?.number);
+				return `${found.url}\nPublished version ${version ?? "?"} of "${found.title}" (${found.kind}).${routed}${skipped}`;
+			};
 		}
 		const kind = args.kind ?? collected.kind ?? "doc";
 		const title = args.title ?? collected.title;
-		const reply = await client.ok("POST", "/api/artifacts", {
-			body: { kind, title, ...optional("slug", args.slug), files: collected.files, link },
-			agentId: id,
-		});
-		const artifact = (reply.data?.artifact ?? {}) as Record<string, unknown>;
-		const url = urlOf(client.url, artifact, reply.data?.url);
-		const version = number(reply.data?.version) ?? number(artifact.head) ?? 1;
-		const slug = typeof artifact.slug === "string" ? artifact.slug : undefined;
-		if (typeof artifact.id === "string") {
-			const record: PublishedArtifact = { ...optional("slug", slug), title, kind, url, conversation: target.conversation, ...optional("origin", target.origin) };
-			await api.commit(async (tx) => {
-				(await tx.doc(ArtifactsDoc)).artifacts[artifact.id as string] = record;
-			}, signalled);
-		}
-		const routed = target.conversation !== null ? ` (conversation #${target.conversation})` : target.origin !== undefined ? " (main)" : "";
-		return (
-			`${url}\nPublished "${title}" (${kind}, v${version})${slug === undefined ? "" : ` as ${slug}`}. Give the user this URL first; ` +
-			`comments and chat on it come back to this session${routed}.${skipped}`
-		);
+		return async () => {
+			const reply = await client.ok("POST", "/api/artifacts", {
+				body: { kind, title, ...optional("slug", args.slug), files: collected.files, link },
+				agentId: id,
+				signal,
+			});
+			const artifact = (reply.data?.artifact ?? {}) as Record<string, unknown>;
+			const url = urlOf(client.url, artifact, reply.data?.url);
+			const version = number(reply.data?.version) ?? number(artifact.head) ?? 1;
+			const slug = typeof artifact.slug === "string" ? artifact.slug : undefined;
+			if (typeof artifact.id === "string") {
+				const record: PublishedArtifact = { ...optional("slug", slug), title, kind, url, conversation: target.conversation, ...optional("origin", target.origin) };
+				await api.commit(async (tx) => {
+					(await tx.doc(ArtifactsDoc)).artifacts[artifact.id as string] = record;
+				}, signalled);
+			}
+			const routed = target.conversation !== null ? ` (conversation #${target.conversation})` : target.origin !== undefined ? " (main)" : "";
+			return (
+				`${url}\nPublished "${title}" (${kind}, v${version})${slug === undefined ? "" : ` as ${slug}`}. Give the user this URL first; ` +
+				`comments and chat on it come back to this session${routed}.${skipped}`
+			);
+		};
 	};
 
-	const read = async (args: ArtifactArgs): Promise<string> => {
+	const read = async (args: ArtifactArgs, signal: AbortSignal | undefined): Promise<string> => {
 		if (!args.artifact) throw new Error("read needs an artifact");
-		const found = await fetchArtifact(client, args.artifact);
+		const found = await fetchArtifact(client, args.artifact, signal);
 		const version = args.version === undefined ? "" : `?version=${args.version}`;
-		const projection = await client.ok("GET", `/api/artifacts/${segment(found.id)}/read${version}`);
-		const threads = await client.request("GET", `/api/artifacts/${segment(found.id)}/threads`);
+		const projection = await client.ok("GET", `/api/artifacts/${segment(found.id)}/read${version}`, { signal });
 		const shown = number(projection.data?.version) ?? args.version ?? found.head;
-		const open = (Array.isArray(threads.data?.threads) ? (threads.data.threads as Array<Record<string, unknown>>) : []).filter(
-			(thread) => thread.state !== "resolved" && thread.kind !== "chat",
-		);
-		const threadLines = open.slice(0, 40).map((thread) => {
-			const messages = Array.isArray(thread.messages) ? (thread.messages as Array<Record<string, unknown>>) : [];
-			const last = messages.at(-1);
-			const said = last === undefined ? "" : `: ${label(last.author, MAX.author) || "?"}: ${label(last.body, 200)}`;
-			return `- ${label(thread.id, MAX.id)} (v${number(thread.version) ?? "?"}) on ${label(thread.where, MAX.where) || "?"}${said}`;
-		});
+		let threads: string;
+		try {
+			const reply = await client.ok("GET", `/api/artifacts/${segment(found.id)}/threads`, { signal });
+			const open = (Array.isArray(reply.data?.threads) ? (reply.data.threads as Array<Record<string, unknown>>) : []).filter(
+				(thread) => thread.state !== "resolved" && thread.kind !== "chat",
+			);
+			const lines = open.slice(0, 40).map((thread) => {
+				const messages = Array.isArray(thread.messages) ? (thread.messages as Array<Record<string, unknown>>) : [];
+				const last = messages.at(-1);
+				const said = last === undefined ? "" : `: ${label(last.author, MAX.author) || "?"}: ${label(last.body, 200)}`;
+				return `- ${label(thread.id, 128)} (v${number(thread.version) ?? "?"}) on ${label(thread.where, MAX.where) || "?"}${said}`;
+			});
+			threads = open.length === 0 ? "No open comment threads." : `Open comment threads:\n${lines.join("\n")}`;
+		} catch (error) {
+			threads = `The comment threads could not be read: ${message(error)}`;
+		}
 		return [
 			found.url,
 			`"${found.title}" (${found.kind}, v${shown}${shown === found.head ? "" : `; the newest is v${found.head}`})`,
 			"",
 			clean(projection.data?.text, 200_000),
 			"",
-			open.length === 0 ? "No open comment threads." : `Open comment threads:\n${threadLines.join("\n")}`,
+			threads,
 		].join("\n");
 	};
 
-	const list = async (): Promise<string> => {
-		const [reply, self] = await Promise.all([client.ok("GET", "/api/artifacts"), agentId().catch(() => undefined)]);
+	const list = async (signal: AbortSignal | undefined): Promise<string> => {
+		const [reply, self] = await Promise.all([client.ok("GET", "/api/artifacts", { signal }), agentId(signal).catch(() => undefined)]);
 		const all = Array.isArray(reply.data?.artifacts) ? (reply.data.artifacts as Array<Record<string, unknown>>) : [];
 		if (all.length === 0) return "No artifacts yet.";
 		return all.slice(0, 100).map((artifact) => `- ${describeListed(artifact, client.url, self)}`).join("\n");
 	};
 
-	const post = async (threadId: string, body: string, id: string): Promise<void> => {
-		await client.ok("POST", `/api/threads/${segment(threadId)}/messages`, { body: { body }, agentId: id });
+	const post = async (threadId: string, body: string, id: string, signal: AbortSignal | undefined): Promise<void> => {
+		await client.ok("POST", `/api/threads/${segment(threadId)}/messages`, { body: { body }, agentId: id, signal });
 	};
 
-	/** Writes run once: a rerun after a crash returns the first result, or says the write may already have happened. */
-	const once = async (api: ToolExecutionApi, signalled: Context, write: () => Promise<string>): Promise<string> => {
+	/** A write's earlier result after a restart, or an error when it was cut off before the server confirmed it. */
+	const replayed = async (api: ToolExecutionApi, signalled: Context): Promise<string | undefined> => {
 		const done = await api.memo<string>("result", signalled);
 		if (done !== undefined) return done;
 		if ((await api.memo<boolean>("started", signalled)) === true) {
@@ -922,6 +1169,10 @@ function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: 
 					"Check with artifact read or list before trying again.",
 			);
 		}
+		return undefined;
+	};
+	/** Writes run at most once: marked before the request, their result kept after it. */
+	const once = async (api: ToolExecutionApi, signalled: Context, write: () => Promise<string>): Promise<string> => {
 		await api.memo("started", true, signalled);
 		const result = await write();
 		await api.memo("result", result, signalled);
@@ -938,19 +1189,23 @@ function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: 
 		parameters: ArtifactParameters,
 		replay: "safe",
 		execute: async (args, api, signalled) => {
+			const signal = signalled.abortSignal;
+			if (args.operation === "list") return text(await list(signal));
+			if (args.operation === "read") return text(await read(args, signal));
+			const earlier = await replayed(api, signalled);
+			if (earlier !== undefined) return text(earlier);
 			switch (args.operation) {
-				case "list":
-					return text(await list());
-				case "read":
-					return text(await read(args));
-				case "publish":
-					return text(await once(api, signalled, () => publish(args, api, signalled)));
+				case "publish": {
+					// Files are read, paths checked and the user asked before the write is marked as started.
+					const send = await preparePublish(args, api, signalled);
+					return text(await once(api, signalled, send));
+				}
 				case "reply": {
 					if (!args.threadId || !args.body) throw new Error("reply needs a threadId and a body");
 					const { threadId, body } = args;
 					return text(
 						await once(api, signalled, async () => {
-							await post(threadId, body, await agentId(signalled.abortSignal));
+							await post(threadId, body, await agentId(signal), signal);
 							return `Replied in thread ${threadId}.`;
 						}),
 					);
@@ -960,10 +1215,25 @@ function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: 
 					if (ids.length === 0) throw new Error("resolve needs a threadId or threadIds");
 					return text(
 						await once(api, signalled, async () => {
-							const id = await agentId(signalled.abortSignal);
-							for (const threadId of ids) {
-								if (args.body) await post(threadId, args.body, id);
-								await client.ok("PATCH", `/api/threads/${segment(threadId)}`, { body: { state: "resolved" }, agentId: id });
+							const id = await agentId(signal);
+							const done: string[] = [];
+							for (const [index, threadId] of ids.entries()) {
+								try {
+									if (args.body) await post(threadId, args.body, id, signal);
+									await client.ok("PATCH", `/api/threads/${segment(threadId)}`, { body: { state: "resolved" }, agentId: id, signal });
+									done.push(threadId);
+								} catch (error) {
+									const rest = ids.slice(index + 1);
+									throw new Error(
+										[
+											done.length > 0 ? `Resolved ${done.join(", ")}.` : "Nothing was resolved.",
+											`${threadId} failed: ${message(error)}.`,
+											rest.length > 0 ? `Not tried: ${rest.join(", ")}.` : "",
+										]
+											.filter(Boolean)
+											.join(" "),
+									);
+								}
 							}
 							return `Resolved ${ids.length === 1 ? `thread ${ids[0]}` : `threads ${ids.join(", ")}`}${args.body ? " with a reply" : ""}.`;
 						}),
@@ -974,18 +1244,34 @@ function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: 
 					const { artifact, body } = args;
 					return text(
 						await once(api, signalled, async () => {
-							await client.ok("POST", `/api/artifacts/${segment(artifact)}/chat`, { body: { body }, agentId: await agentId(signalled.abortSignal) });
+							await client.ok("POST", `/api/artifacts/${segment(artifact)}/chat`, { body: { body }, agentId: await agentId(signal), signal });
 							return `Posted in the chat of "${artifact}".`;
 						}),
 					);
 				}
 			}
+			throw new Error(`Unknown operation ${args.operation}`);
 		},
 	});
 
 	return defineExtension({
 		name: ARTIFACTS_EXTENSION,
 		tools: [tool],
+		hooks: [
+			// The model's file tools never open the token file. Its bash can still read it (the user's uid owns it); the
+			// token only ever leaves this process in request headers.
+			hook(ToolTask, {
+				beforeTool: async (call, api, signalled) => {
+					if (call.name !== "read" && call.name !== "write" && call.name !== "edit") return undefined;
+					const path = (call.arguments as { path?: unknown } | undefined)?.path;
+					if (typeof path !== "string" || !path) return undefined;
+					const cwd = (await api.snapshot(AgentDoc, api.conversationId, signalled))?.cwd ?? host.cwd;
+					const absolute = resolve(cwd, expandHome(path));
+					const real = await realpath(absolute).catch(() => absolute);
+					return real === (await tokenPath) ? { block: "That file holds the artifacts agent token; it is not for tools." } : undefined;
+				},
+			}),
+		],
 		sections: [
 			// Only where the tool is offered: a profile that leaves it out leaves this out too.
 			section("artifacts", (input) =>
@@ -1000,17 +1286,3 @@ function createArtifactsExtension(host: Host, client: ArtifactsClient, agentId: 
 		],
 	});
 }
-
-type ArtifactArgs = {
-	operation: string;
-	path?: string;
-	kind?: string;
-	title?: string;
-	slug?: string;
-	artifact?: string;
-	version?: number;
-	message?: string;
-	threadId?: string;
-	threadIds?: string[];
-	body?: string;
-};

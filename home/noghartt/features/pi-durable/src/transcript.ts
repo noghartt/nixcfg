@@ -241,15 +241,15 @@ export class Transcript {
 
 	#addEntry(entry: EntryRecord): void {
 		const message = entry.model?.[0];
+		const card = entry.kind === ARTIFACT_MESSAGE_KIND ? artifactCard(entry.data) : undefined;
 		if ((entry.kind === REPORT_KIND || entry.kind === MESSAGE_KIND) && entry.data !== undefined) {
 			const data = entry.data as NoteData;
 			const note = new NoteComponent(`${entry.kind === REPORT_KIND ? "report" : "message"} from ${data.from}`, data.text, this.#expanded);
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));
 			this.chat.addChild(note);
-		} else if (entry.kind === ARTIFACT_MESSAGE_KIND && artifactCard(entry.data) !== undefined) {
+		} else if (card !== undefined) {
 			// Comments or chat from the artifacts server's browser UI, collapsed like a message from another agent.
-			const card = artifactCard(entry.data)!;
 			const note = new NoteComponent(card.title, card.text, this.#expanded);
 			this.#summaries.push(note);
 			this.chat.addChild(new Spacer(1));

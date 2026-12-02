@@ -584,7 +584,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		// is open, like the inbox.
 		const artifactsSetup = await readArtifactsConfig();
 		for (const problem of artifactsSetup.problems) pendingNotices.push(["warning", problem]);
-		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config);
+		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config, { approvals });
 		if (artifacts !== undefined) registry.install(artifacts.extension);
 		registry.install(createResearch(location.cwd));
 		registry.install(createSandboxTools(host, approvals));

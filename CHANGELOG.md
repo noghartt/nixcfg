@@ -23,8 +23,10 @@ whenever it feels like a checkpoint.
   local server wrote), the session registers with the artifacts server, long-polls for comments and chat from the
   browser, and gets each as a message input (`pi-durable.artifact-message`, a collapsed card) exactly once through its
   `artifact:<deliveryId>` request ID, routed to main or the branch it was published from, steering when asked, with
-  every untrusted field sanitized. The `artifact` tool publishes a doc, Mermaid diagram, Vega-Lite chart or directory
-  (or a new version), reads, lists, replies in and resolves threads, and chats, leading with the review URL;
+  every untrusted field sanitized, acks retried or dropped by status. The `artifact` tool publishes a doc, Mermaid
+  diagram, Vega-Lite chart or directory (or a new version) from inside the working directory (outside only with the
+  user's approval; never hidden paths or the token file), reads, lists, replies in and resolves threads, and chats,
+  leading with the review URL;
   `/artifacts` lists and opens the session's artifacts. Off without a token; an unreachable server is retried
   quietly and reported once (`docs/pi-durable.md` Artifacts, `tests/artifacts.test.ts`).
 - **home/noghartt/pi-durable**: `watch` with `pane: true` runs a command in a Rex tab of its own (named after the

@@ -1563,53 +1563,84 @@ browser, and it reaches the session that published it as a message; the agent an
 
 - **Config.** `ARTIFACTS_URL` (default `http://127.0.0.1:7420`) and `ARTIFACTS_TOKEN_FILE` over
   `~/.config/artifacts/client.json` (`{url, tokenFile}`) over the token a local server writes to
-  `${ARTIFACTS_STATE_DIR:-$XDG_STATE_HOME/artifacts}/agent-token`. The token is read by the holding process only, so
-  no command the model runs sees it (the variable's name is scrubbed anyway). No readable token: the extension is not
-  installed (no tool, no prompt section, no bridge); a token file named explicitly that cannot be read, or a malformed
-  client.json, is a startup warning. Read once per open.
+  `${ARTIFACTS_STATE_DIR:-$XDG_STATE_HOME/artifacts}/agent-token`. The holding process reads the token and sends it
+  only in request headers: it never enters the model's environment (the variable's name is scrubbed anyway) or a
+  tool result or notice. The file itself belongs to the user's uid, so the model's `bash` could still read it; its
+  `read`, `write` and `edit` refuse it (a `beforeTool` hook), and `publish` never sends it. A 401 reads the token file
+  once more (a server set up again writes a new token) before it counts as refused. No readable token: the
+  extension is not installed (no tool, no prompt section, no bridge); a token file named explicitly that cannot be
+  read, or a malformed client.json, is a startup warning. Read once per open.
 - **Bridge.** Started by `openDurable` after the inbox, so only the process holding the session runs it, never a
-  read-only open. It registers `{host (short hostname), sessionId, sessionName, cwd, harness: "pi-durable"}` (again on
-  `/name`, and whenever a claim answers 404), then long-polls `POST /api/agents/:id/claims?wait=25` with the
-  session's `activity` (`working` while any conversation has a run). The runtime reports activity as it changes, and a
-  claim still waiting with the old value is aborted and renewed: a delivery the server leased meanwhile comes back on
-  the next claim. An unreachable server (or a refused token) is retried with backoff from 1 s up to 60 s and reported
-  once per outage, with one more notice when it answers again. Close aborts the claim and sends `DELETE` (2 s at most).
-- **Deliveries.** Each becomes an input to its `conversation` (null or unknown: main) with `requestId:
-  "artifact:<deliveryId>"`, `whenBusy` from `steer`, `onAbort: "keep"` and an entry of kind
-  `pi-durable.artifact-message` (data: the cleaned delivery), never a typed prompt (no skill or template expansion, no
-  UserPromptSubmit hooks). Durable dedups the request ID within the conversation, so the same delivery claimed again
-  (the server returns it while its lease holds, or after a crash between submit and ack) is not submitted twice; it is
-  acked `delivered` again, or `failed` with the reason when the submit throws. An ack that could not be sent is retried
-  before the next claim. The text is kind-agnostic (`where`, `quote`, `body`, `author`, `note` from the server): a header
+  read-only open. It registers `{host (short hostname), sessionId, sessionName, cwd, harness: "pi-durable"}`, where
+  `sessionName` is the `/name` or null (never the first message, which is not the server's to show), again on `/name`
+  and whenever a claim answers 404. It long-polls `POST /api/agents/:id/claims?wait=25` with the session's `activity`
+  (`working` while any conversation has a run); the runtime reports activity as it changes, and a claim still waiting
+  with the old value is aborted and renewed (a delivery the server leased meanwhile comes back on the next claim).
+  An unreachable server, a refused token or a server answering wrongly is retried with backoff from 1 s up to 60 s
+  and reported once per outage, with one more notice once a claim succeeds again; claims that keep answering 404
+  right after registering count as one such outage. Close aborts the claim, sends the acks still owed and then
+  `DELETE` (2 s each at most), with the agent ID of the last registration when a rename's was in flight.
+- **Deliveries.** A delivery ID must be `[A-Za-z0-9_-]{1,128}` and is used unchanged in the request ID and the acks;
+  one without a usable ID is reported once, never acked, and backed off. Each delivery becomes an input to its
+  `conversation` (null or unknown: main) with `requestId: "artifact:<deliveryId>"`, `whenBusy` from `steer`,
+  `onAbort: "keep"` and an entry of kind `pi-durable.artifact-message` (data: the cleaned delivery), never a typed
+  prompt (no skill or template expansion, no UserPromptSubmit hooks). Durable dedups the request ID within the
+  conversation for good, so the same delivery claimed again (the server returns it while its lease holds, or after a
+  crash between submit and ack) is not submitted twice; it is acked `delivered` again. A submit that throws is acked
+  `failed` with the reason, unless the submission was admitted after all (`submissionByRequest`), which is a delivery.
+  A claim that answers the delivery just handled again backs off, so an ack that did not take cannot spin. Acks are
+  sent oldest first before the next claim: network errors, 5xx, 401/403/408/429 are retried; any other 4xx is
+  dropped with one notice (404 silently: the server no longer knows the delivery).
+- **Messages.** The text is kind-agnostic (`where`, `quote`, `body`, `author`, `note` from the server): a header
   `[artifact "q3-plan" (doc, v3) · 2 comments from owner] <url>`, numbered items with the quote behind `   > ` and the
-  body indented with its thread ID, and how to answer. Every untrusted field loses bidirectional, zero-width,
-  tag-block and control characters and is capped (quote 300, body 4000, note 2000, 30 items); every untrusted line
-  is prefixed, so none starts with `/` or passes for a header. An artifact a subagent published names it in main.
-  The TUI shows the entry as a collapsed card, like inbox messages.
-- **Tool `artifact`** (everywhere; profiles' `tools` rule decides, it is not always offered): `publish` (a file or
-  directory, read through the conversation's `ExecutionEnv`, so a worktree or sandbox works; `.md` → doc as
-  `index.md`, `.mmd`/`.mermaid` → diagram as `diagram.mmd`, `.vl.json` → chart as `chart.vl.json`, `kind` overrides,
-  default doc; a directory sends its text files, skipping hidden entries and binaries, at most 200 files, 1 MiB each,
-  5 MiB in all; `artifact` publishes a new version with `baseVersion` = the current head, a 409 says read and retry),
-  `read` (the kind's projection and open comment threads), `list`, `reply`, `resolve` (one or several threads, an
-  optional last reply) and `chat`. Writes send `X-Artifacts-Agent`; a publish links to this session: main, the
-  calling `/tree` branch, or main for a subagent (recorded in `pi-durable.artifacts` with its origin). Results lead
-  with the review URL. Writes are replay-safe through memos: a rerun returns the first result, and one cut off before
-  the server confirmed says so instead of writing twice. A prompt section (only where the tool is offered) says that
-  artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first.
+  body indented with its thread ID, and how to answer. Every untrusted field loses format controls (bidirectional,
+  zero-width, the tag block, `\p{Cf}`), variation selectors, the combining grapheme joiner, Khmer and Mongolian
+  invisibles, Hangul fillers and control characters, and is capped (quote 300, body 4000, note 2000). A delivery keeps
+  at most 30 items within a 20 000 character budget, the rest counted as "… and N more" (in the stored entry too).
+  Every untrusted line is prefixed, so none starts with `/` or passes for a header, and quotes and brackets in names
+  and authors are replaced so they cannot end the header. An artifact a subagent published names it in main. The TUI
+  shows the entry as a collapsed card, like inbox messages.
+- **Tool `artifact`** (everywhere; profiles' `tools` rule decides, it is not always offered):
+  - `publish` reads through the conversation's `ExecutionEnv`, so a worktree or sandbox works. Paths stay inside its
+    working directory (worktree, sandbox checkout), after symbolic links resolve; one outside goes only with the
+    user's approval (`src/approvals.ts`; with no TUI it is refused). `~` paths, hidden files or directories (given,
+    or reached through a link) and the token file are always refused. `.md` → doc as `index.md`, `.mmd`/`.mermaid`
+    → diagram as `diagram.mmd`, `.vl.json` → chart as `chart.vl.json`, `kind` overrides, default doc. A directory
+    sends its text files (the first 8 KiB sniffed before a file is read), skipping hidden entries, symbolic links,
+    `node_modules` and similar trees and binaries (the first 20 named), within 5 000 entries, 200 files, 1 MiB each
+    and 5 MiB in all. `artifact` publishes a new version with `baseVersion` = the current head, in the artifact's
+    kind: a file of another kind, or another `kind`, is refused; a 409 says read and retry; one linked to another
+    session says where its comments go. A new artifact links to this session: main, the calling `/tree` branch, or
+    main for a subagent (recorded in `pi-durable.artifacts` with its origin).
+  - `read` (the kind's projection and open comment threads, or why they could not be read), `list`, `reply`,
+    `resolve` (one or several threads, an optional last reply; a partial failure says which were resolved) and `chat`.
+  - Writes send `X-Artifacts-Agent`, every request carries the call's abort signal, and results lead with the review
+    URL. Writes run at most once through memos: a rerun returns the first result, and one cut off before the server
+    confirmed it says so instead of writing twice. A prompt section (only where the tool is offered) says that
+    artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first.
 - **`/artifacts`** lists the artifacts linked to this session; `/artifacts <slug>` opens one in the browser
   (`openBrowser`, not over SSH). A session command, never filtered.
+- **Known follow-up.** An artifact message is an input like a `pi-durable.message` (`isInput()`), so `/tree` offers
+  to edit and resend it and the trace and `conversations read` show it as `user:`; the same treatment as messages from
+  other agents, to be revisited for both.
 
-Tests (`tests/artifacts.test.ts`, a fake Protocol v0 server on loopback and the faux model): config sources and
-problems, the tools rule, message formatting and sanitizing (bidi and zero-width characters, a leading `/`, a fake
-header, caps), registration and claim bodies, one input for a delivery claimed twice and both acks, steer versus
-followUp in the inbox, activity in claims and a renewed claim, routing to a branch and an unknown conversation to
-main with a subagent's origin, one report for an unreachable server and a re-registration after a 404, `publish` of
-every kind, a directory and a new version, `reply`/`resolve`/`chat`/`read`/`list`, the server's error text (bodies are
-`{_tag, error}`) and a 409 naming the head, and through `openDurable` no request without a token, registration with
-one and `DELETE` on close. The fake follows the protocol; the bridge was also run once by hand against the real server
-(publish, a comment and a chat delivered and acked, replies and a resolve, a held lease resumed by a new bridge as one
-input).
+Tests (`tests/artifacts.test.ts`, a fake Protocol v0 server on loopback with `{_tag, error}` error bodies, and the
+faux model): config sources and problems, the tools rule; message formatting and sanitizing (bidi, zero-width and
+variation selectors, a leading `/`, a fake header, brackets and quotes in names and authors, caps, more than 30 items
+and the content budget), delivery IDs; registration and claim bodies (no first message as the name, `/name`), one
+input for a delivery claimed twice and both acks, steer versus followUp in the inbox, activity in claims and a renewed
+claim, routing to a branch and an unknown conversation to main with a subagent's origin; an ack retried before the
+next claim and a 4xx one dropped, a submit that throws acked failed and one admitted after all acked delivered, a
+delivery without a usable ID, a crash between submit and ack resumed by a new bridge on the same session as one
+input, `stop()` with an ack in flight; one notice for an unreachable server and for claims that keep answering 404, a
+re-registration after a 404, a 401 re-reading the token file, the token absent from results and notices and refused to
+`read`; `publish` of every kind, a directory (hidden, symbolic links, `node_modules`, binaries, the capped skipped
+list), new versions (a diagram's, a kind mismatch, a 409 naming the head, a link elsewhere), paths outside the working
+directory, `~`, hidden and the token file refused and an approved one sent, directory limits; `reply`, `resolve`
+(also partial), `chat`, `read` (also with threads failing), `list`, the server's error text; a write's memoized
+rerun and a cut-off one; and through `openDurable` no request without a token, registration with one and `DELETE` on
+close. The fake follows the protocol; the bridge was also run once by hand against the real server (publish, a comment
+and a chat delivered and acked, replies and a resolve, a held lease resumed by a new bridge as one input).
 
 ## Code mode
 
