@@ -91,6 +91,22 @@ const migrations: ReadonlyArray<string> = [
     at INTEGER NOT NULL
   );
   CREATE INDEX messages_by_thread ON messages (thread_id);
+  `,
+  // Browser sign-in (one-time login codes, sessions; both stored as sha256 of the secret) and
+  // how often a delivery's lease expired without an ack.
+  `
+  CREATE TABLE login_codes (
+    hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+  );
+  CREATE TABLE browser_sessions (
+    hash TEXT PRIMARY KEY,
+    login TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  ALTER TABLE deliveries ADD COLUMN expiries INTEGER NOT NULL DEFAULT 0;
   `
 ]
 

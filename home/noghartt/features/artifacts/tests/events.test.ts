@@ -9,7 +9,7 @@ describe("events", () => {
     Effect.gen(function*() {
       const server = yield* startServer()
       const { agentId, artifact } = yield* promise(() => linkedDoc(server))
-      const events = yield* promise(() => openEvents(server.origin, `/api/artifacts/${artifact.id}/events`))
+      const events = yield* promise(() => openEvents(server.origin, `/api/artifacts/${artifact.id}/events`, server.cookie))
       yield* Effect.addFinalizer(() => Effect.sync(events.close))
       assert.strictEqual(events.status, 200)
       assert.match(events.headers.get("content-type") ?? "", /^text\/event-stream/)
@@ -45,11 +45,11 @@ describe("events", () => {
   it.live("the global stream sends artifact events", () =>
     Effect.gen(function*() {
       const server = yield* startServer()
-      const events = yield* promise(() => openEvents(server.origin, "/api/events"))
+      const events = yield* promise(() => openEvents(server.origin, "/api/events", server.cookie))
       yield* Effect.addFinalizer(() => Effect.sync(events.close))
       yield* promise(() => events.next("ready"))
       yield* promise(() => server.agent("POST", "/api/artifacts", { kind: "doc", title: "News", files: { "index.md": "# n\n" } }))
       assert.strictEqual(JSON.parse((yield* promise(() => events.next("artifact"))).data).artifact.slug, "news")
-      assert.strictEqual((yield* promise(() => server.raw("GET", "/api/artifacts/missing/events"))).status, 404)
+      assert.strictEqual((yield* promise(() => server.human("GET", "/api/artifacts/missing/events"))).status, 404)
     }))
 })

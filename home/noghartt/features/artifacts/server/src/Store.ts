@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { Context, Effect, Exit, Layer, Schema } from "effect"
-import { BadRequest, type Caller, Conflict, NotFound, VersionConflict } from "../../shared/src/Api.ts"
+import { BadRequest, type Caller, Conflict, Forbidden, NotFound, VersionConflict } from "../../shared/src/Api.ts"
 import type {
   Activity,
   Agent,
@@ -30,7 +30,15 @@ import type {
   VersionInfo
 } from "../../shared/src/Domain.ts"
 import { sessionLabel, sessionName } from "../../shared/src/Labels.ts"
-import { ONLINE_MS, ServerConfig } from "./Config.ts"
+import {
+  LOGIN_CODE_MS,
+  MAX_BODY_BYTES,
+  MAX_FIELD_BYTES,
+  MAX_LEASE_EXPIRIES,
+  ONLINE_MS,
+  ServerConfig,
+  SESSION_MS
+} from "./Config.ts"
 import { openDatabase, transaction } from "./core/db.ts"
 import { Events, type ServerEvent } from "./Events.ts"
 import { getKind, type Kind } from "./kinds/index.ts"
@@ -87,6 +95,14 @@ const badPath = (path: string): string | undefined => {
 }
 
 const isHuman = (author: string): boolean => !author.startsWith("agent:") && author !== "agent"
+
+const sha256Hex = (secret: string): string => createHash("sha256").update(secret).digest("hex")
+
+/** Cuts `text` to at most `max` UTF-8 bytes. */
+const truncateBytes = (text: string, max: number): string => {
+  const bytes = Buffer.from(text, "utf8")
+  return bytes.length <= max ? text : bytes.subarray(0, max).toString("utf8").replace(/\uFFFD$/, "")
+}
 
 interface ArtifactRow {
   readonly id: string
@@ -146,6 +162,7 @@ interface DeliveryRow {
   readonly state: DeliveryState
   readonly lease_until: number | null
   readonly reason: string | null
+  readonly expiries: number
   readonly updated_at: number
 }
 
@@ -388,6 +405,10 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
       const problem = badPath(path)
       if (problem !== undefined) return yield* new BadRequest({ error: problem })
     }
+    const total = Object.values(input).reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0)
+    if (total > MAX_BODY_BYTES) {
+      return yield* new BadRequest({ error: `a version holds at most ${MAX_BODY_BYTES / 1024 / 1024} MiB of files` })
+    }
     const files = kind.normalize(input)
     const problem = kind.validate(files)
     if (problem !== undefined) return yield* new BadRequest({ error: problem })
@@ -587,15 +608,13 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
         at,
         row.id
       )
-      // Waiting work follows the artifact to its new session.
+      // Waiting work follows the artifact to its new session or conversation. A leased
+      // delivery follows when its lease expires (requeueExpiredNow).
       if (agentId === null) return 0
-      const queued = all<DeliveryRow>(
-        "SELECT * FROM deliveries WHERE artifact_id = ? AND state = 'queued' AND agent_id != ?",
-        row.id,
-        agentId
-      )
-      for (const delivery of queued) {
+      let moved = 0
+      for (const delivery of all<DeliveryRow>("SELECT * FROM deliveries WHERE artifact_id = ? AND state = 'queued'", row.id)) {
         const payload = JSON.parse(delivery.payload) as Delivery
+        if (delivery.agent_id === agentId && payload.conversation === conversation) continue
         run(
           "UPDATE deliveries SET agent_id = ?, payload = ?, updated_at = ? WHERE id = ?",
           agentId,
@@ -603,8 +622,9 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
           at,
           delivery.id
         )
+        moved++
       }
-      return queued.length
+      return moved
     })
     const updated = artifactRow(row.id)!
     const link = linkJson(updated)
@@ -708,8 +728,12 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     return exit.value
   })
 
-  const checkBody = Effect.fnUntraced(function*(body: string) {
-    if (body.trim() === "") return yield* new BadRequest({ error: "body is empty" })
+  /** A text the model will read: not blank, at most 32 KiB. */
+  const checkBody = Effect.fnUntraced(function*(body: string, name: string = "body") {
+    if (body.trim() === "") return yield* new BadRequest({ error: `${name} is empty` })
+    if (Buffer.byteLength(body, "utf8") > MAX_FIELD_BYTES) {
+      return yield* new BadRequest({ error: `${name} is longer than ${MAX_FIELD_BYTES / 1024} KiB` })
+    }
     return body
   })
 
@@ -910,25 +934,46 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     return updated
   })
 
+  /** On its way with nothing new: the thread's last delivery is queued or leased, and no reply since. */
+  const inFlight = (thread: ThreadRow): boolean => {
+    const last = one<DeliveryRow>(
+      `SELECT d.* FROM delivery_threads t JOIN deliveries d ON d.id = t.delivery_id
+       WHERE t.thread_id = ? ORDER BY d.seq DESC LIMIT 1`,
+      thread.id
+    )
+    if (last === undefined || (last.state !== "queued" && last.state !== "leased")) return false
+    return !messagesOf(thread.id).some((message) =>
+      isHuman(message.author) && (message.delivery_id === null || message.d_state === "failed")
+    )
+  }
+
   const send = Effect.fn("Store.send")(function*(
     idOrSlug: string,
-    input: { readonly threadIds: ReadonlyArray<string>; readonly note?: string | null | undefined; readonly steer?: boolean | undefined }
+    input: { readonly threadIds: ReadonlyArray<string>; readonly note?: string | null | undefined; readonly steer?: boolean | undefined },
+    caller: Caller
   ) {
+    if (caller._tag !== "Human") return yield* new Forbidden({ error: "only a person sends comments to the session" })
     const row = yield* findArtifact(idOrSlug)
     if (input.threadIds.length === 0) return yield* new BadRequest({ error: "threadIds is empty" })
-    const threads: Array<ThreadRow> = []
+    const requested: Array<ThreadRow> = []
     for (const threadId of new Set(input.threadIds)) {
       const thread = threadRow(threadId)
       if (thread === undefined || thread.artifact_id !== row.id || thread.kind !== "comment") {
         return yield* new BadRequest({ error: `${threadId} is not a comment thread of ${row.slug}` })
       }
-      threads.push(thread)
+      requested.push(thread)
     }
     if (row.link_agent_id === null) {
       return yield* new Conflict({ error: `${row.slug} is not linked to a session` })
     }
-    const kind = kindOf(row)
+    // A thread already queued or leased, with no reply since, is not sent twice.
+    const threads = requested.filter((thread) => !inFlight(thread))
+    if (threads.length === 0) {
+      return yield* new BadRequest({ error: "nothing new to send: those comments are already on their way" })
+    }
     const note = input.note?.trim()
+    if (note !== undefined && note !== "") yield* checkBody(note, "note")
+    const kind = kindOf(row)
     const delivery = transaction(db, () => {
       const parts = threads.map((thread) => commentItem(kind, thread))
       return queueDelivery(row, {
@@ -985,17 +1030,47 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     return result.delivery === undefined ? { message } : { message, delivery: result.delivery }
   })
 
-  /** Expired leases go back to the queue; returns the agents to wake. */
+  /**
+   * Expired leases go back to the queue, addressed to the artifact's current
+   * link (agent and conversation), so a relink during a lease is honoured. A
+   * delivery whose lease expired MAX_LEASE_EXPIRIES times fails instead.
+   */
   const requeueExpiredNow = (): void => {
-    const expired = all<DeliveryRow>(
-      `UPDATE deliveries SET state = 'queued', lease_until = NULL, updated_at = ?
-       WHERE state = 'leased' AND lease_until <= ? RETURNING *`,
-      now(),
-      now()
-    )
-    if (expired.length > 0) {
-      flush(expired.map(deliveryEvent), [...new Set(expired.map((row) => row.agent_id))])
-    }
+    const at = now()
+    const expired = all<DeliveryRow>("SELECT * FROM deliveries WHERE state = 'leased' AND lease_until <= ?", at)
+    if (expired.length === 0) return
+    const wake = new Set<string>()
+    transaction(db, () => {
+      for (const delivery of expired) {
+        const expiries = delivery.expiries + 1
+        if (expiries >= MAX_LEASE_EXPIRIES) {
+          run(
+            `UPDATE deliveries SET state = 'failed', lease_until = NULL, expiries = ?, reason = ?, updated_at = ?
+             WHERE id = ?`,
+            expiries,
+            `not acknowledged after ${expiries} leases`,
+            at,
+            delivery.id
+          )
+          continue
+        }
+        const payload = JSON.parse(delivery.payload) as Delivery
+        const artifact = artifactRow(delivery.artifact_id)
+        const agentId = artifact?.link_agent_id ?? delivery.agent_id
+        const conversation = artifact?.link_agent_id == null ? payload.conversation : artifact.link_conversation
+        run(
+          `UPDATE deliveries SET state = 'queued', lease_until = NULL, expiries = ?, agent_id = ?, payload = ?,
+           updated_at = ? WHERE id = ?`,
+          expiries,
+          agentId,
+          JSON.stringify({ ...payload, agentId, conversation }),
+          at,
+          delivery.id
+        )
+        wake.add(agentId)
+      }
+    })
+    flush(expired.map((delivery) => deliveryEvent(deliveryRow(delivery.id)!)), [...wake])
   }
 
   const requeueExpired = Effect.sync(requeueExpiredNow)
@@ -1046,14 +1121,63 @@ const makeStore = (db: DatabaseSync, config: ServerConfig["Service"], bus: Event
     if (row.state === "delivered") return
     run(
       "UPDATE deliveries SET state = 'failed', lease_until = NULL, reason = ?, updated_at = ? WHERE id = ?",
-      reason?.trim() || "the session could not take it",
+      truncateBytes(reason?.trim() || "the session could not take it", MAX_FIELD_BYTES),
       now(),
       id
     )
     flush([deliveryEvent(deliveryRow(id)!)])
   })
 
+  // ------------------------------------------------------------ sign-in
+
+  /** A one-time login code, valid for 2 minutes; only its hash is stored. */
+  const createLoginCode = Effect.sync(() => {
+    const code = randomBytes(18).toString("base64url")
+    run("INSERT INTO login_codes (hash, expires_at) VALUES (?, ?)", sha256Hex(code), now() + LOGIN_CODE_MS)
+    return code
+  })
+
+  /** Spends a login code on a new browser session (30 days); the secret goes into the cookie. */
+  const redeemLoginCode = (code: string) =>
+    Effect.sync(() =>
+      transaction(db, () => {
+        const at = now()
+        const used = run(
+          "UPDATE login_codes SET used_at = ? WHERE hash = ? AND used_at IS NULL AND expires_at > ?",
+          at,
+          sha256Hex(code),
+          at
+        )
+        if (Number(used.changes) !== 1) return undefined
+        const secret = randomBytes(32).toString("base64url")
+        run(
+          "INSERT INTO browser_sessions (hash, login, created_at, expires_at) VALUES (?, 'owner', ?, ?)",
+          sha256Hex(secret),
+          at,
+          at + SESSION_MS
+        )
+        return secret
+      })
+    )
+
+  /** The human a session cookie stands for, if it is live. */
+  const sessionLogin = (secret: string): string | undefined =>
+    one<{ login: string }>(
+      "SELECT login FROM browser_sessions WHERE hash = ? AND expires_at > ?",
+      sha256Hex(secret),
+      now()
+    )?.login
+
+  const sweepSignIns = Effect.sync(() => {
+    run("DELETE FROM login_codes WHERE expires_at <= ?", now())
+    run("DELETE FROM browser_sessions WHERE expires_at <= ?", now())
+  })
+
   return {
+    createLoginCode,
+    redeemLoginCode,
+    sessionLogin,
+    sweepSignIns,
     registerAgent,
     touchAgent,
     removeAgent,

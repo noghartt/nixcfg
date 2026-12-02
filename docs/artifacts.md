@@ -243,6 +243,11 @@ This is the part that does not exist elsewhere.
     app.
 - If other people ever get comment access, their messages carry their login, and the default
   becomes "queue for the owner to forward" instead of direct delivery.
+- **What the sign-in protects.** A browser acts as you only with a session cookie made from a
+  one-time login code, and only the agent token can mint those codes. This stops other local
+  processes, cross-site pages and an accidental `curl` from speaking as you. It does not stop a
+  deliberately malicious process running as your user: anything that can read the agent token
+  (the same uid, for example a model's `bash`) can mint a login, or act as an agent directly.
 
 ## Custom apps and the artifact SDK
 
@@ -292,15 +297,19 @@ y-prosemirror or y-codemirror for docs) only if real simultaneous typing becomes
   - Apps and HTML render in `sandbox="allow-scripts"` frames (opaque origin, never
     `allow-same-origin`) with `default-src 'none'`, and scripts and styles only from the content
     origin.
-  - Auth uses no cookies, so ports sharing a cookie jar does not matter.
+  - The one cookie is the browser session (`artifacts_session`: `HttpOnly`, `SameSite=Strict`,
+    `Path=/`, `Secure` on https). Only the app origin reads it; the content origin must ignore it.
   - Move to per-version wildcard hosts (`*.art.<domain>`, DNS-01 wildcard certificate) only if
     opaque-origin limits bite.
-- **Humans.** The server listens on loopback only, behind `tailscale serve`, and trusts the
-  `Tailscale-User-Login` header that Serve sets and strips from incoming requests (Tailscale's
-  own guidance).
-- **Agents.** Each host gets a bearer token stored in 1Password and written by opnix. The
-  extension reads it in the host process, where the model's scrubbed `bash` environment never
-  sees it. Nothing is committed.
+- **Humans.** The server listens on loopback only (another bind needs `--unsafe-bind`), behind
+  `tailscale serve` from Phase 3. A browser signs in with a one-time code (Protocol v0, Auth).
+  With `--trust-tailscale` (allowed only for a loopback bind with an https origin), the
+  `Tailscale-User-Login` header that Serve sets, and strips from incoming requests, names the
+  person; it never replaces the session cookie, since a local process can send that header too.
+- **Agents.** Phase 0 has one bearer token per server (`<state>/agent-token`), shared by every
+  agent and the CLI. Phase 3 gives each host its own token, stored in 1Password and written by
+  opnix. The extension reads it in the host process, where the model's scrubbed `bash`
+  environment never sees it. Nothing is committed.
 
 ## Hosting
 
@@ -396,9 +405,13 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
   human-readable message. The status codes are the ones in the tables below. A version conflict is
   `409 {_tag: "VersionConflict", error, head}`. A request that fails to decode gets
   `400 {_tag: "BadRequest", error}`. A Host mismatch gets `403 {error}`, and an unknown `/api`
-  path gets `404 {error}`. Request bodies are limited to 10 MiB.
-- **Empty bodies.** `POST /api/agents/:id/claims` and `POST /api/deliveries/:id/failed` accept an
-  empty body, or one sent without a JSON content type, and treat it as `{}`.
+  path gets `404 {error}`. A person without a session gets `401 {_tag: "Unauthorized", error}`.
+- **Limits.** A request body is at most 10 MiB (`413 {error}`), and so are the files of one
+  version (`400`). Each text that reaches the model is at most 32 KiB: chat `body`, a comment, a
+  reply and a batch `note` get `400` beyond that, and a `failed` `reason` is cut to 32 KiB. At most
+  64 event streams are open at once (`503 {_tag: "TooManyStreams", error}`).
+- **Empty bodies.** `POST /api/agents/:id/claims`, `POST /api/deliveries/:id/failed` and
+  `POST /api/login-codes` accept an empty body, or one sent without a JSON content type, and treat it as `{}`.
   `POST /api/deliveries/:id/delivered` and `DELETE /api/agents/:id` read no body. Every other
   request with a body needs `Content-Type: application/json`.
 - **SSE.**
@@ -425,11 +438,24 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
 - **Agents** send `Authorization: Bearer <token>`. On first start the server writes a random token
   to `<state>/agent-token` (mode 0600). The state directory defaults to
   `$XDG_STATE_HOME/artifacts` (`~/.local/state/artifacts`), overridden by `ARTIFACTS_STATE_DIR`.
-- **Humans**: in local mode the server binds `127.0.0.1` and trusts browsers on the exact loopback
-  origin. Behind `tailscale serve`, the identity is `Tailscale-User-Login`. Every request must carry
-  a `Host` matching the configured origin (DNS-rebinding guard). Mutating requests need
-  `Content-Type: application/json` and an `Origin` equal to the server origin (CSRF guard). The
-  bearer token is never given to the browser.
+  Phase 0 has **one** token per server, shared by every agent and the CLI (per-host tokens come in
+  Phase 3).
+- **Humans** sign in with a browser session:
+  1. Something holding the token (`artifacts open [slug]`, or the banner of `artifacts serve`)
+     calls `POST /api/login-codes` and gets a random one-time code, valid for 2 minutes and
+     stored hashed, inside a URL.
+  2. `GET /login?code=…&next=/a/<slug>` redeems the code once. It creates a session (a random
+     32-byte secret, stored hashed, expiring after 30 days), sets the cookie `artifacts_session`
+     (`HttpOnly; SameSite=Strict; Path=/`, plus `Secure` when the origin is https), and redirects
+     with `303` to `next`. Only a path on this server is accepted; anything else goes to `/`. A
+     used, expired or unknown code gets `401`.
+  3. Every human `/api` request needs a valid session cookie, GETs and SSE included (`401`
+     otherwise). Mutating requests also need `Content-Type: application/json` and an `Origin`
+     equal to the server origin (CSRF guard, `403`).
+- The person is `owner`. With `serve --trust-tailscale`, a valid `Tailscale-User-Login` (`user@domain`,
+  never starting with `agent`) names them instead; without the flag the header is ignored.
+- Every request must carry a `Host` matching the configured origin (DNS-rebinding guard, `403`).
+  The bearer token is never given to the browser.
 - **Client config** (bridge and CLI): `ARTIFACTS_URL` (default `http://127.0.0.1:7420`) and
   `ARTIFACTS_TOKEN_FILE` (default `<state>/agent-token`), or `~/.config/artifacts/client.json`
   `{ "url": ..., "tokenFile": ... }`. The token is read from the file by the host process, never
@@ -440,10 +466,11 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
 | Request | Body | Response |
 | --- | --- | --- |
 | `POST /api/agents` | `{host, sessionId, sessionName?, cwd, harness}` | `200 {agentId}`; upserts on host + sessionId |
-| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}`, or empty | `200 {delivery}` or `204` after up to `wait` s (absent = 0, capped at 30); doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent: a claim while the agent still holds an unexpired lease returns that same delivery again with the lease renewed (a restarted bridge resumes at once; the `artifact:<deliveryId>` requestId dedups), and a newer claim from the same agent ends an older waiting one with `204`; unknown agent → `404` (re-register) |
-| `POST /api/deliveries/:id/delivered` | `{}` | `204`; idempotent |
+| `POST /api/login-codes` | `{next?}`, or empty | `201 {code, url}`: a one-time browser sign-in link (2 minutes) |
+| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}`, or empty | `200 {delivery}` or `204` after up to `wait` s (absent = 0, capped at 30); doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it, to the artifact's link at that time (agent and conversation), and after 5 expiries the delivery fails with `not acknowledged after 5 leases`; one active lease per agent: a claim while the agent still holds an unexpired lease returns that same delivery again with the lease renewed (a restarted bridge resumes at once; the `artifact:<deliveryId>` requestId dedups), and a newer claim from the same agent ends an older waiting one with `204`; unknown agent → `404` (re-register) |
+| `POST /api/deliveries/:id/delivered` | `{}` | `204`; idempotent; also after `failed` or a lease expiry, which it overrides (the session did get it) |
 | `POST /api/deliveries/:id/failed` | `{reason?}`, or empty | `204`; items go back to the human as not delivered; a failed delivery is never claimed again (sending the thread again queues a new one) |
-| `DELETE /api/agents/:id` | | `204`; marks offline on clean shutdown |
+| `DELETE /api/agents/:id` | | `204`; marks offline on clean shutdown and ends the agent's waiting claim with `204` |
 
 A delivery:
 
@@ -468,9 +495,10 @@ Versions are always numbers in responses (`artifact.head` is the head number). E
 artifact path accepts the id or the slug. A thread's (and a chat message's) `delivery` is
 `{id, state: "queued" | "leased" | "delivered" | "failed", reason?, at}`, or `null` when never sent.
 
-**Agent authorship.** The bearer token is per host, not per session, so bearer requests that
+**Agent authorship.** The bearer token is per server (per host from Phase 3), not per session, so bearer requests that
 write (publish, versions, chat, messages, thread state) send `X-Artifacts-Agent: <agentId>`.
-Without it the author falls back to the artifact's linked agent. An agent author is
+Without it the author falls back to the artifact's linked agent. The header is not verified: with
+one owner and one token, any agent may name any other. An agent author is
 `agent:<sessionName>`; a session registered without a name (null, empty or blank `sessionName`)
 is `agent:<short id>@<host>`, where the short id is the first 8 characters after the
 `<timestamp>-` of its session ID (`agent:e88ff038@palantir`). Registering again with a name renames
@@ -491,13 +519,13 @@ session; the bridge does.
 | `GET /api/artifacts/:id/versions` | | `{versions: [{number, author, message, createdAt}]}` |
 | `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file, with its media type, `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox` |
 | `GET /api/artifacts/:id/read?version=` | | `{version, text}`: the kind's agent projection |
-| `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}`; `agentId: null` unlinks; queued (unleased) deliveries move to the new agent |
+| `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}`; `agentId: null` unlinks; queued deliveries move to the new agent and conversation, leased ones when their lease expires |
 | `GET /api/agents` | | `{agents: [...]}` with `online`, `activity`, `sessionName`, `host` |
 | `GET /api/artifacts/:id/threads` | | `{threads: [{id, kind: "comment" \| "chat", version, anchor, where, state, delivery, messages: [{id, author, body, at}]}]}`; one `chat` thread per artifact |
 | `POST /api/artifacts/:id/threads` | `{version, anchor, body, send?: boolean}` | `201 {thread}`; `send` queues a delivery at once (on an unlinked artifact the thread stays unsent, no 409) |
 | `POST /api/threads/:id/messages` | `{body}` | `201 {message}`; the author comes from auth (`owner`, or `agent:<sessionName>` / `agent:<short id>@<host>`) |
 | `PATCH /api/threads/:id` | `{state: "open" \| "resolved"}` | `200 {thread}` |
-| `POST /api/artifacts/:id/send` | `{threadIds, note?, steer?}` | `201 {delivery}`; `409` when the artifact has no link |
+| `POST /api/artifacts/:id/send` | `{threadIds, note?, steer?}` | `201 {delivery}`; people only (`403` for the bearer); `409` when the artifact has no link; a thread already queued or leased with no reply since is skipped, and `400` when nothing is left |
 | `POST /api/artifacts/:id/chat` | `{body, steer?, context?: {version, anchor}}` | `201 {message, delivery?}`; from a human it also queues a delivery; from an agent it only posts |
 | `GET /api/artifacts/:id/events` | | SSE: `ready`, then `version`, `thread`, `message`, `agent`, `delivery` (see Wire format); heartbeat comment every 15 s |
 | `GET /api/events` | | SSE for the artifact list: `ready`, then `artifact`, `agent` |
@@ -537,15 +565,20 @@ The server, the `doc`, `diagram` and `chart` kinds and the web UI live in
 
 ### Running it
 
-- `artifacts serve [--host 127.0.0.1] [--port 7420] [--origin URL]`. The state directory is
+- `artifacts serve [--host 127.0.0.1] [--port 7420] [--origin URL] [--trust-tailscale] [--unsafe-bind]`.
+  It refuses a bind beyond loopback unless `--unsafe-bind` is given (Phase 3 sits behind
+  `tailscale serve`, which forwards to loopback). `--trust-tailscale` is accepted only for a
+  loopback bind with an https `--origin`. The banner prints a one-time sign-in URL. The state directory is
   `$ARTIFACTS_STATE_DIR`, else `$XDG_STATE_HOME/artifacts` (`~/.local/state/artifacts`): it holds
   `artifacts.sqlite`, `blobs/<aa>/<sha256 rest>` and `agent-token` (mode 0600, written on first
-  start). `ARTIFACTS_ORIGIN` sets the origin, and `ARTIFACTS_LEASE_MS` the lease length (for
+  start; an existing file is set back to 0600). `ARTIFACTS_ORIGIN` sets the origin, and `ARTIFACTS_LEASE_MS` the lease length (for
   tests). The wrapper sets `ARTIFACTS_WEB_DIR` to the built UI.
 - `artifacts publish <file|dir> [--kind doc|diagram|chart] [--title T] [--slug S] [--json]` prints
   the URL first. The kind is inferred from the files when not given. With a `--slug` that exists, it
   publishes a new version of that artifact.
-- `artifacts token` prints the token file's path; `artifacts open <slug>` opens the page.
+- `artifacts open [slug]` mints a one-time sign-in link with the token and opens it, which signs the
+  browser in for 30 days and lands on the artifact (or the list). Over SSH it only prints the link.
+- `artifacts token` prints the token file's path.
 - Development: in the feature directory, `nix shell nixpkgs#nodejs_24 -c npm ci`, then `npm test`,
   `npm run check` and `npm run build`. In `web/`, `npx vite` serves the UI and proxies `/api` to
   `ARTIFACTS_URL`.
@@ -554,7 +587,22 @@ The server, the `doc`, `diagram` and `chart` kinds and the web UI live in
 
 `@effect/ui` and `@effect/ui-kit` come from pkg.pr.new at commit
 `9a74c8278e18ceea2ef0aa153d1b78fb69a8694a` of Effect-TS/ui (main, 2026-11-30; the repository is
-archived). To bump the pin:
+archived).
+
+**Supply risk.** These two packages are on no registry. The lock pins each tarball's sha512, and
+`npmDepsHash` pins the whole dependency set, so a build is reproducible for as long as pkg.pr.new
+serves those URLs (or a Nix store or binary cache still holds the fetched dependencies). If
+pkg.pr.new stops serving them, the recovery path is:
+
+1. Build `packages/ui` and `packages/ui-kit` from the archived GitHub source at the pinned SHA
+   (pnpm workspace, `pnpm build`), or take them from a mirror.
+2. `npm pack` both packages and serve the tarballs from a URL of our own, or vendor them then.
+3. Point `web/package.json` at the new tarballs and refresh the lock and `npmDepsHash` as for a
+   bump.
+
+The tarballs are not vendored into this repository.
+
+To bump the pin:
 
 1. Put the new SHA in both URLs in `web/package.json`. Every Effect UI package must come from the
    same SHA.
@@ -577,6 +625,13 @@ Workarounds Effect UI and Effect forced:
 - **Inline styles.** The UI's CSP allows inline styles (`style-src 'self' 'unsafe-inline'`), because
   Pele's SVG and Effect UI's route announcer use style attributes. Scripts stay `'self'` only, with
   no `unsafe-inline` and no `unsafe-eval`.
+
+### Charts load nothing
+
+A chart must be a Vega-Lite spec with inline data. The server rejects any
+non-Vega-Lite `$schema`, Vega's `marks`/`signals`, a `url` in any data source (recursive:
+layers, lookups, data arrays), and `usermeta.embedOptions`. The UI drops `usermeta`, forces
+`mode: "vega-lite"` and `actions: false`, and hands vega-embed a loader that refuses every load.
 
 ### Wire details
 

@@ -7,8 +7,8 @@ import { createServer } from "node:http"
 import { extname, join, normalize, sep } from "node:path"
 // Deep import: the package index loads NodeRedis, which needs the redis peer.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer"
-import { Context, Effect, Layer, PubSub, Schema, Stream } from "effect"
-import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { ByteSize, Context, Effect, Layer, PubSub, Schema, Stream } from "effect"
+import { HttpIncomingMessage, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiMiddleware } from "effect/http-api"
 import {
   Api,
@@ -19,11 +19,12 @@ import {
   Forbidden,
   NotFound,
   SchemaErrors,
+  TooManyStreams,
   Unauthorized
 } from "../../shared/src/Api.ts"
 import { Activity } from "../../shared/src/Domain.ts"
 import { Claims } from "./Claims.ts"
-import { layerConfig, ServerConfig, type ServerOptions } from "./Config.ts"
+import { layerConfig, ServerConfig, type ServerOptions, SESSION_MS } from "./Config.ts"
 import { Events, type ServerEvent } from "./Events.ts"
 import { Store } from "./Store.ts"
 
@@ -35,10 +36,17 @@ const sameToken = (given: string, token: string): boolean => {
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"])
 
+export const SESSION_COOKIE = "artifacts_session"
+
+/** A Tailscale login as Serve sets it (`user@example.com`, `user@github`); never one that reads as an agent. */
+export const isTailscaleLogin = (login: string): boolean =>
+  /^[^\s@"'<>`\\]{1,64}@[A-Za-z0-9.-]{1,253}$/.test(login) && !/^agent/i.test(login)
+
 const AuthLive = Layer.effect(
   Auth,
   Effect.gen(function*() {
     const config = yield* ServerConfig
+    const store = yield* Store
     return Auth.of((httpEffect) =>
       Effect.gen(function*() {
         const request = yield* HttpServerRequest.HttpServerRequest
@@ -52,6 +60,12 @@ const AuthLive = Layer.effect(
           const agentId = request.headers["x-artifacts-agent"]?.trim()
           caller = { _tag: "Agent", agentId: agentId === "" ? undefined : agentId }
         } else {
+          // A person: only a browser holding a session made from a login code (`artifacts open`).
+          const secret = request.cookies[SESSION_COOKIE]
+          const session = secret === undefined ? undefined : store.sessionLogin(secret)
+          if (session === undefined) {
+            return yield* new Unauthorized({ error: "not signed in: run `artifacts open` to sign in" })
+          }
           if (MUTATING.has(request.method)) {
             const contentType = request.headers["content-type"] ?? ""
             if (!/^application\/json\s*(;|$)/i.test(contentType)) {
@@ -61,8 +75,9 @@ const AuthLive = Layer.effect(
               return yield* new Forbidden({ error: "writes need the server's own Origin" })
             }
           }
-          const login = request.headers["tailscale-user-login"]?.trim()
-          caller = { _tag: "Human", login: login === undefined || login === "" ? "owner" : login }
+          // Behind tailscale serve (and only when told so), the tailnet names the person.
+          const tailnet = config.trustTailscale ? request.headers["tailscale-user-login"]?.trim() : undefined
+          caller = { _tag: "Human", login: tailnet !== undefined && isTailscaleLogin(tailnet) ? tailnet : session }
         }
         return yield* Effect.provideService(httpEffect, CurrentCaller, caller)
       })
@@ -100,6 +115,20 @@ const lenientBody = <A>(schema: Schema.Codec<A, unknown>, request: HttpServerReq
 
 const ClaimBody = Schema.Struct({ activity: Schema.optionalKey(Activity) })
 const FailedBody = Schema.Struct({ reason: Schema.optionalKey(Schema.String) })
+const LoginCodeBody = Schema.Struct({ next: Schema.optionalKey(Schema.String) })
+
+/** Where `/login` may send the browser: a path on this server, never another site. */
+export const safeNext = (next: string | null | undefined, origin: string): string => {
+  if (next === null || next === undefined || !/^\/(?![/\\])/.test(next) || /[\s\u0000-\u001f]/.test(next)) return "/"
+  try {
+    return new URL(next, origin).origin === new URL(origin).origin ? next : "/"
+  } catch {
+    return "/"
+  }
+}
+
+const loginUrl = (origin: string, code: string, next: string): string =>
+  `${origin}/login?code=${encodeURIComponent(code)}${next === "/" ? "" : `&next=${encodeURIComponent(next)}`}`
 
 /** Agents' endpoints need the bearer token. */
 const requireAgent = Effect.gen(function*() {
@@ -131,8 +160,25 @@ const AgentsLive = HttpApiBuilder.group(
         Effect.gen(function*() {
           yield* requireAgent
           yield* store.removeAgent(params.id)
+          yield* claims.end(params.id)
         }))
       .handle("list", () => Effect.map(store.listAgents, (agents) => ({ agents })))
+  })
+)
+
+const SignInLive = HttpApiBuilder.group(
+  Api,
+  "signIn",
+  Effect.fn(function*(handlers) {
+    const store = yield* Store
+    const config = yield* ServerConfig
+    return handlers.handleRaw("createLoginCode", ({ request }) =>
+      Effect.gen(function*() {
+        yield* requireAgent
+        const body = yield* lenientBody(LoginCodeBody, request)
+        const code = yield* store.createLoginCode
+        return { code, url: loginUrl(config.origin(), code, safeNext(body.next, config.origin())) }
+      }))
   })
 )
 
@@ -215,7 +261,10 @@ const ChatLive = HttpApiBuilder.group(
   Effect.fn(function*(handlers) {
     const store = yield* Store
     return handlers
-      .handle("send", ({ params, payload }) => Effect.map(store.send(params.id, payload), (delivery) => ({ delivery })))
+      .handle("send", ({ params, payload }) =>
+        Effect.gen(function*() {
+          return { delivery: yield* store.send(params.id, payload, yield* CurrentCaller) }
+        }))
       .handle("chat", ({ params, payload }) =>
         Effect.gen(function*() {
           return yield* store.chat(params.id, payload, yield* CurrentCaller)
@@ -224,8 +273,16 @@ const ChatLive = HttpApiBuilder.group(
 )
 
 /** The bus as SSE: a `ready` event once subscribed, then the matching events. */
-const eventStream = (bus: Events["Service"], keep: (event: ServerEvent) => boolean) =>
+const eventStream = (
+  bus: Events["Service"],
+  streams: { count: number },
+  keep: (event: ServerEvent) => boolean
+) =>
   Stream.unwrap(Effect.gen(function*() {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => void streams.count++),
+      () => Effect.sync(() => void streams.count--)
+    )
     const subscription = yield* PubSub.subscribe(bus.events)
     return Stream.concat(
       Stream.make({ event: "ready", data: "{}" }),
@@ -242,14 +299,23 @@ const EventsLive = HttpApiBuilder.group(
   Effect.fn(function*(handlers) {
     const store = yield* Store
     const bus = yield* Events
+    const config = yield* ServerConfig
+    const streams = { count: 0 }
+    const room = Effect.suspend(() =>
+      streams.count >= config.maxStreams
+        ? Effect.fail(new TooManyStreams({ error: `at most ${config.maxStreams} event streams at once` }))
+        : Effect.void
+    )
     return handlers
       .handle("artifact", ({ params }) =>
         Effect.gen(function*() {
           const artifactId = store.artifactExists(params.id)
           if (artifactId === undefined) return yield* new NotFound({ error: `no artifact ${params.id}` })
-          return eventStream(bus, (event) => event.scope === "artifact" && event.artifactId === artifactId)
+          yield* room
+          return eventStream(bus, streams, (event) => event.scope === "artifact" && event.artifactId === artifactId)
         }))
-      .handle("global", () => Effect.succeed(eventStream(bus, (event) => event.scope === "global")))
+      .handle("global", () =>
+        Effect.as(room, eventStream(bus, streams, (event) => event.scope === "global")))
   })
 )
 
@@ -292,7 +358,33 @@ const assetTypes: Record<string, string> = {
 
 const WebLive = Layer.unwrap(Effect.gen(function*() {
   const config = yield* ServerConfig
+  const store = yield* Store
   const webDir = config.webDir
+  /** Redeems a login code once: sets the session cookie and goes on to `next` (a local path). */
+  const login = Effect.gen(function*() {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const url = new URL(request.url, config.origin())
+    const code = url.searchParams.get("code") ?? ""
+    const secret = code === "" ? undefined : yield* store.redeemLoginCode(code)
+    if (secret === undefined) {
+      return HttpServerResponse.text(
+        "This sign-in link was used already or has expired. Run `artifacts open` for a new one.\n",
+        { status: 401, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } }
+      )
+    }
+    const cookie = [
+      `${SESSION_COOKIE}=${secret}`,
+      "HttpOnly",
+      "SameSite=Strict",
+      "Path=/",
+      `Max-Age=${Math.floor(SESSION_MS / 1000)}`,
+      ...(config.origin().startsWith("https://") ? ["Secure"] : [])
+    ].join("; ")
+    return HttpServerResponse.redirect(safeNext(url.searchParams.get("next"), config.origin()), {
+      status: 303,
+      headers: { "set-cookie": cookie, "cache-control": "no-store", "referrer-policy": "no-referrer" }
+    })
+  })
   const page = Effect.sync(() => {
     const index = webDir === undefined ? undefined : join(webDir, "index.html")
     if (index === undefined || !existsSync(index)) {
@@ -327,6 +419,7 @@ const WebLive = Layer.unwrap(Effect.gen(function*() {
   return HttpRouter.addAll([
     HttpRouter.route("GET", "/", page),
     HttpRouter.route("GET", "/a/:slug", page),
+    HttpRouter.route("GET", "/login", login),
     HttpRouter.route("*", "/api/*", apiNotFound),
     HttpRouter.route("GET", "/*", asset)
   ])
@@ -343,7 +436,18 @@ const HostGuard = HttpRouter.middleware(
         if ((request.headers["host"] ?? "").toLowerCase() !== expected) {
           return HttpServerResponse.jsonUnsafe({ error: `Host must be ${expected}` }, { status: 403 })
         }
-        const response = yield* httpEffect
+        // Bodies are capped (10 MiB): at once by Content-Length, else while reading.
+        if (Number(request.headers["content-length"] ?? 0) > config.maxBodyBytes) {
+          return HttpServerResponse.jsonUnsafe(
+            { error: `the body is larger than ${config.maxBodyBytes} bytes` },
+            { status: 413 }
+          )
+        }
+        const response = yield* Effect.provideService(
+          httpEffect,
+          HttpIncomingMessage.MaxBodySize,
+          ByteSize.bytes(config.maxBodyBytes)
+        )
         return request.url.startsWith("/api/") && response.headers["cache-control"] === undefined
           ? HttpServerResponse.setHeader(response, "cache-control", "no-store")
           : response
@@ -358,13 +462,17 @@ const SweepLive = Layer.effectDiscard(Effect.gen(function*() {
   const store = yield* Store
   yield* Effect.forkScoped(
     Effect.forever(
-      Effect.sleep(config.sweepMs).pipe(Effect.andThen(Effect.all([store.requeueExpired, store.sweepAgents])))
+      Effect.sleep(config.sweepMs).pipe(
+        Effect.andThen(Effect.all([store.requeueExpired, store.sweepAgents, store.sweepSignIns])),
+        // One bad sweep must not stop the next ones.
+        Effect.catchCause((cause) => Effect.logError("artifacts: sweep failed", cause))
+      )
     )
   )
 }))
 
 const ApiLive = HttpApiBuilder.layer(Api).pipe(
-  Layer.provide([AgentsLive, DeliveriesLive, ArtifactsLive, ThreadsLive, ChatLive, EventsLive]),
+  Layer.provide([AgentsLive, SignInLive, DeliveriesLive, ArtifactsLive, ThreadsLive, ChatLive, EventsLive]),
   Layer.provide([AuthLive, SchemaErrorsLive])
 )
 
@@ -374,12 +482,17 @@ export class ArtifactsServer extends Context.Service<ArtifactsServer, {
   readonly token: string
   readonly tokenFile: string
   readonly stateDir: string
+  /** Where it listens (`http://127.0.0.1:7420`), which differs from `origin` behind tailscale serve. */
+  readonly listening: string
+  /** A fresh one-time sign-in URL (2 minutes) that lands on `next`. */
+  readonly signInUrl: (next?: string) => Effect.Effect<string>
 }>()("artifacts/ArtifactsServer") {}
 
 const AnnounceLive = Layer.effect(
   ArtifactsServer,
   Effect.gen(function*() {
     const config = yield* ServerConfig
+    const store = yield* Store
     const server = yield* HttpServer.HttpServer
     const bound = HttpServer.formatAddress(server.address)
     if (bound.startsWith("http://")) config.setOrigin(bound)
@@ -387,7 +500,10 @@ const AnnounceLive = Layer.effect(
       origin: config.origin(),
       token: config.token,
       tokenFile: config.tokenFile,
-      stateDir: config.stateDir
+      stateDir: config.stateDir,
+      listening: bound,
+      signInUrl: (next = "/") =>
+        Effect.map(store.createLoginCode, (code) => loginUrl(config.origin(), code, safeNext(next, config.origin())))
     })
   })
 )

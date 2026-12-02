@@ -28,3 +28,10 @@ export const reasonOf = (error: unknown): string => {
 
 export const isNotFound = (error: unknown): boolean =>
   typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "NotFound"
+
+/** The server wants a browser session: `artifacts open` signs this browser in. */
+export const isUnauthorized = (error: unknown): boolean => {
+  if (typeof error !== "object" || error === null) return false
+  const record = error as { _tag?: unknown; response?: { status?: unknown }; reason?: { response?: { status?: unknown } } }
+  return record._tag === "Unauthorized" || record.response?.status === 401 || record.reason?.response?.status === 401
+}

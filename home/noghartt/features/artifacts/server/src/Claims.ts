@@ -10,6 +10,8 @@ import { Events } from "./Events.ts"
 import { Store } from "./Store.ts"
 
 export class Claims extends Context.Service<Claims, {
+  /** Ends the agent's waiting claim with no delivery (its session closed). */
+  readonly end: (agentId: string) => Effect.Effect<void>
   readonly claim: (
     agentId: string,
     options: { readonly wait?: number | undefined; readonly activity?: Activity | undefined }
@@ -63,7 +65,13 @@ export class Claims extends Context.Service<Claims, {
         )
       })
 
-      return Claims.of({ claim })
+      const end = (agentId: string) =>
+        Effect.suspend(() => {
+          const current = waiting.get(agentId)
+          return current === undefined ? Effect.void : Deferred.succeed(current, undefined)
+        }).pipe(Effect.asVoid)
+
+      return Claims.of({ claim, end })
     })
   )
 }

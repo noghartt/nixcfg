@@ -1,7 +1,8 @@
 import { defineConfig } from "vite"
 
 // The server (`artifacts serve`) checks Host and Origin, so the dev server
-// forwards API calls as if they came from its own origin.
+// forwards API calls as if they came from its own origin; the session cookie
+// rides along.
 const api = process.env.ARTIFACTS_URL ?? "http://127.0.0.1:7420"
 
 export default defineConfig({
@@ -14,7 +15,9 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": { target: api, changeOrigin: true, headers: { origin: api } }
+      "/api": { target: api, changeOrigin: true, headers: { origin: api } },
+      // Sign in through the dev server too: `artifacts open`, then swap the origin for this one.
+      "/login": { target: api, changeOrigin: true }
     }
   }
 })

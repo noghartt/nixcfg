@@ -262,6 +262,76 @@ describe("bridge contract", () => {
       assert.strictEqual(chat.json.message.author, "agent:fix-login")
     }))
 
+  it.live("a relink during a lease: the expired lease goes to the new session, a late ack is harmless", () =>
+    Effect.gen(function*() {
+      const clock = makeClock()
+      const server = yield* startServer({ clock })
+      const { agentId: a, artifact } = yield* promise(() => linkedDoc(server))
+      const b = (yield* promise(() =>
+        server.agent("POST", "/api/agents", { host: "mellon", sessionId: "s-b", sessionName: "other", cwd: "/w" })
+      )).json.agentId
+      const chat = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/chat`, { body: "hi" }))
+      const leased = yield* promise(() => server.agent("POST", `/api/agents/${a}/claims`, {}))
+      assert.strictEqual(leased.json.delivery.id, chat.json.delivery.id)
+      yield* promise(() => server.human("PUT", `/api/artifacts/${artifact.id}/link`, { agentId: b, conversation: 4 }))
+      clock.advance(121_000)
+      const moved = yield* promise(() => server.agent("POST", `/api/agents/${b}/claims`, {}))
+      assert.strictEqual(moved.json.delivery.id, chat.json.delivery.id)
+      assert.strictEqual(moved.json.delivery.agentId, b)
+      assert.strictEqual(moved.json.delivery.conversation, 4)
+      assert.strictEqual((yield* promise(() => server.agent("POST", `/api/agents/${a}/claims`, {}))).status, 204)
+      // A's ack arrives late: it still counts, and B's ack after it is idempotent.
+      assert.strictEqual((yield* promise(() => server.agent("POST", `/api/deliveries/${chat.json.delivery.id}/delivered`, {}))).status, 204)
+      assert.strictEqual((yield* promise(() => server.agent("POST", `/api/deliveries/${chat.json.delivery.id}/delivered`, {}))).status, 204)
+      assert.strictEqual((yield* promise(() => server.agent("POST", `/api/agents/${b}/claims`, {}))).status, 204)
+    }))
+
+  it.live("a delivery never acknowledged in 5 leases fails", () =>
+    Effect.gen(function*() {
+      const clock = makeClock()
+      const server = yield* startServer({ clock })
+      const { agentId, artifact } = yield* promise(() => linkedDoc(server))
+      const chat = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/chat`, { body: "hi" }))
+      for (let lease = 1; lease <= 5; lease++) {
+        const claimed = yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))
+        assert.strictEqual(claimed.json.delivery.id, chat.json.delivery.id, `lease ${lease}`)
+        clock.advance(121_000)
+      }
+      assert.strictEqual((yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))).status, 204)
+      const threads = yield* promise(() => server.human("GET", `/api/artifacts/${artifact.id}/threads`))
+      const chatThread = threads.json.threads.find((thread: { kind: string }) => thread.kind === "chat")
+      assert.deepStrictEqual(
+        { state: chatThread.delivery.state, reason: chatThread.delivery.reason },
+        { state: "failed", reason: "not acknowledged after 5 leases" }
+      )
+    }))
+
+  it.live("DELETE ends the agent's waiting claim", () =>
+    Effect.gen(function*() {
+      const server = yield* startServer()
+      const { agentId } = yield* promise(() => linkedDoc(server))
+      const started = Date.now()
+      const waiting = server.agent("POST", `/api/agents/${agentId}/claims?wait=20`, {})
+      yield* promise(() => sleep(200))
+      assert.strictEqual((yield* promise(() => server.agent("DELETE", `/api/agents/${agentId}`))).status, 204)
+      assert.strictEqual((yield* promise(() => waiting)).status, 204)
+      assert.isBelow(Date.now() - started, 5000)
+    }))
+
+  it.live("delivered after failed switches the delivery to delivered", () =>
+    Effect.gen(function*() {
+      const server = yield* startServer()
+      const { agentId, artifact } = yield* promise(() => linkedDoc(server))
+      const chat = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/chat`, { body: "hi" }))
+      yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))
+      yield* promise(() => server.agent("POST", `/api/deliveries/${chat.json.delivery.id}/failed`, { reason: "busy" }))
+      yield* promise(() => server.agent("POST", `/api/deliveries/${chat.json.delivery.id}/delivered`))
+      const threads = yield* promise(() => server.human("GET", `/api/artifacts/${artifact.id}/threads`))
+      const chatThread = threads.json.threads.find((thread: { kind: string }) => thread.kind === "chat")
+      assert.strictEqual(chatThread.delivery.state, "delivered")
+      assert.notProperty(chatThread.delivery, "reason")
+    }))
+
   it.live("queued deliveries survive a server restart", () =>
     Effect.gen(function*() {
       const { stateDir, agentId, deliveryId } = yield* Effect.scoped(Effect.gen(function*() {

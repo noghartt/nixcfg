@@ -13,7 +13,8 @@ whenever it feels like a checkpoint.
 - **home/noghartt/artifacts**: Phase 0 of the self-hosted artifacts server (`artifacts serve`, every host): Protocol v0 as one
   Effect `HttpApi` shared by server and UI, `node:sqlite` metadata with sha256 blobs and versions with compare-and-swap,
   a claim/lease delivery queue whose long-polls wake as soon as work is queued, threads, chat and per-artifact SSE,
-  bearer auth for agents and Host/Origin guards for the browser. An Effect UI app renders `doc` (Markdown), `diagram`
+  bearer auth for agents; browsers sign in with one-time login codes (`artifacts open`) behind Host and
+  Origin guards. An Effect UI app renders `doc` (Markdown), `diagram`
   (Pele) and `chart` (Vega-Lite) artifacts with text-quote or point comments, highlights and pins, a live session link,
   and chat with an interrupt toggle. `artifacts publish|token|open` for the CLI. Vitest suites (including a bridge contract
   test) and type checks run in the Nix build (`docs/artifacts.md` Implementation).

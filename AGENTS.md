@@ -151,6 +151,11 @@ docs/                        per-feature design notes (read the matching doc bef
   `opnix` (1Password secrets — see Hard rules), `noctalia` (native desktop shell and
   its Home Manager module, newer than the legacy nixpkgs package), `herdr` (official,
   release-pinned source build of the terminal workspace manager).
+- Not a flake input, but pinned outside nixpkgs: the artifacts web UI takes `@effect/ui` and
+  `@effect/ui-kit` from pkg.pr.new snapshot tarballs at one Effect-TS/ui commit (Effect UI is on no
+  registry, and its repository is archived). The npm lock pins their sha512s and `npmDepsHash` the
+  set, so builds stay reproducible while pkg.pr.new serves them. Recovery (build both from the
+  archived source at that SHA, or a mirror) and bumping are in `docs/artifacts.md`, Implementation.
 
 ## Feature docs
 

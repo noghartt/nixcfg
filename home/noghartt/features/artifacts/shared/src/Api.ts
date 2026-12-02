@@ -42,6 +42,11 @@ export class Conflict extends Schema.TaggedError<Conflict>()("Conflict", { error
   httpApiStatus: 409
 }) {}
 
+/** `503`: the server already holds as many event streams as it allows. */
+export class TooManyStreams extends Schema.TaggedError<TooManyStreams>()("TooManyStreams", { error: Schema.String }, {
+  httpApiStatus: 503
+}) {}
+
 /** `409 {head}`: the version was not published on the current head. */
 export class VersionConflict extends Schema.TaggedError<VersionConflict>()("VersionConflict", {
   error: Schema.String,
@@ -57,9 +62,9 @@ export class CurrentCaller extends Context.Service<CurrentCaller, Caller>()("art
 
 /**
  * Auth for every endpoint (Protocol v0, Auth): a valid bearer token makes the
- * caller an agent; otherwise the caller is the human, and mutating requests
- * must be JSON from the server's own origin. The Host check runs before this,
- * for every route.
+ * caller an agent; otherwise the caller is the human, who needs a browser
+ * session cookie, and mutating requests must also be JSON from the server's
+ * own origin. The Host check runs before this, for every route.
  */
 export class Auth extends HttpApiMiddleware.Service<Auth, { provides: CurrentCaller }>()("artifacts/Auth", {
   error: [Unauthorized, Forbidden]
@@ -101,6 +106,15 @@ export class AgentsGroup extends HttpApiGroup.make("agents").add(
   }),
   HttpApiEndpoint.get("list", "/api/agents", {
     success: Schema.Struct({ agents: Schema.Array(Agent) })
+  })
+) {}
+
+/** Browser sign-in: an agent (bearer) mints a one-time code; `GET /login?code=` redeems it. */
+export class SignInGroup extends HttpApiGroup.make("signIn").add(
+  HttpApiEndpoint.post("createLoginCode", "/api/login-codes", {
+    payload: Schema.Struct({ next: Schema.optionalKey(Schema.String) }),
+    success: Schema.Struct({ code: Schema.String, url: Schema.String }).pipe(HttpApiSchema.status(201)),
+    error: Unauthorized
   })
 ) {}
 
@@ -224,7 +238,7 @@ export class ChatGroup extends HttpApiGroup.make("chat").add(
       steer: Schema.optionalKey(Schema.Boolean)
     }),
     success: Schema.Struct({ delivery: Delivery }).pipe(HttpApiSchema.status(201)),
-    error: [BadRequest, NotFound, Conflict]
+    error: [BadRequest, Forbidden, NotFound, Conflict]
   }),
   HttpApiEndpoint.post("chat", "/api/artifacts/:id/chat", {
     params: idParam,
@@ -244,15 +258,17 @@ export class EventsGroup extends HttpApiGroup.make("events").add(
   HttpApiEndpoint.get("artifact", "/api/artifacts/:id/events", {
     params: idParam,
     success: EventStream,
-    error: NotFound
+    error: [NotFound, TooManyStreams]
   }),
   HttpApiEndpoint.get("global", "/api/events", {
-    success: EventStream
+    success: EventStream,
+    error: TooManyStreams
   })
 ) {}
 
 export class Api extends HttpApi.make("artifacts")
   .add(AgentsGroup)
+  .add(SignInGroup)
   .add(DeliveriesGroup)
   .add(ArtifactsGroup)
   .add(ThreadsGroup)

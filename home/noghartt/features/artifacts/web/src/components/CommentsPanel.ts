@@ -31,6 +31,7 @@ export const CommentsPanelMessage = UiSchema.TaggedEnum({
   ClickedSend: {},
   SucceededPostReply: { threadId: Schema.String },
   SucceededSendThreads: {},
+  SucceededUpdateThread: {},
   Failed: { reason: Schema.String }
 })
 
@@ -58,12 +59,18 @@ export class PostReply extends Command.Service<PostReply>()("artifacts/PostReply
 }
 
 export class UpdateThread extends Command.Service<UpdateThread>()("artifacts/UpdateThread", {
-  args: { threadId: Schema.String, state: Schema.Literals(["open", "resolved"]) }
+  args: { threadId: Schema.String, state: Schema.Literals(["open", "resolved"]) },
+  success: CommentsPanelMessage
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* ApiClient
     return ({ state, threadId }) =>
-      api.threads.update({ params: { id: threadId }, payload: { state } }).pipe(Effect.ignore)
+      api.threads.update({ params: { id: threadId }, payload: { state } }).pipe(
+        Effect.match({
+          onSuccess: () => CommentsPanelMessage.SucceededUpdateThread(),
+          onFailure: (error) => CommentsPanelMessage.Failed({ reason: reasonOf(error) })
+        })
+      )
   }))
 }
 
@@ -182,7 +189,8 @@ export const CommentsPanelNoDeps = CommentsPanelDef.make({
       return $.evolve({ notice: null }).run(SendThreads.make({ artifactId: $.props.artifactId, threadIds, note: $.model.note }))
     },
     SucceededPostReply: ($, { threadId }) => $.evolve({ replies: (replies) => ({ ...replies, [threadId]: "" }) }),
-    SucceededSendThreads: ($) => $.evolve({ note: "" }),
+    SucceededSendThreads: ($) => $.evolve({ note: "", notice: null }),
+    SucceededUpdateThread: ($) => $.evolve({ notice: null }),
     Failed: ($, { reason }) => $.evolve({ notice: reason })
   },
   view: (h, model) => {

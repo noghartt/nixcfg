@@ -5,13 +5,13 @@ import { Query } from "@effect/ui"
 import { Effect, Schema, Stream } from "effect"
 import { HttpClient } from "effect/http"
 import { Artifact, Link, Thread, VersionInfo } from "../../../shared/src/Domain.ts"
-import { ApiClient, isNotFound, reasonOf } from "../api/ApiClient.ts"
+import { ApiClient, isNotFound, isUnauthorized, reasonOf } from "../api/ApiClient.ts"
 
-/** The stream again after a drop (2 s later), unless the server says there is no such thing. */
+/** The stream again after a drop (2 s later), unless there is no such thing or the browser is not signed in. */
 const reconnecting = <A, E>(open: () => Stream.Stream<A, E>): Stream.Stream<A, E> =>
   open().pipe(
     Stream.catchIf(
-      (error: E) => !isNotFound(error),
+      (error: E) => !isNotFound(error) && !isUnauthorized(error),
       () => Stream.unwrap(Effect.as(Effect.sleep("2 seconds"), Stream.suspend(() => reconnecting(open))))
     )
   )
@@ -23,9 +23,23 @@ const reloadOn = <A, E1, E2>(events: () => Stream.Stream<unknown, E1>, load: Eff
     Stream.mapEffect(() => load)
   )
 
+/** Why a page has nothing to show: no such artifact, no browser session, or something else. */
+export const LoadError = Schema.Struct({
+  notFound: Schema.Boolean,
+  unauthorized: Schema.Boolean,
+  reason: Schema.String
+})
+export type LoadError = typeof LoadError.Type
+
+const loadError = (error: unknown): LoadError => ({
+  notFound: isNotFound(error),
+  unauthorized: isUnauthorized(error),
+  reason: reasonOf(error)
+})
+
 export class ArtifactList extends Query.StreamService<ArtifactList>()("artifacts/ArtifactList", {
   success: Schema.Array(Artifact),
-  error: Schema.String
+  error: LoadError
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* ApiClient
@@ -33,7 +47,7 @@ export class ArtifactList extends Query.StreamService<ArtifactList>()("artifacts
       reloadOn(
         () => Stream.unwrap(api.events.global()),
         Effect.map(api.artifacts.list(), (result) => result.artifacts)
-      ).pipe(Stream.mapError(reasonOf))
+      ).pipe(Stream.mapError(loadError))
   }))
 }
 
@@ -45,13 +59,10 @@ export const ArtifactView = Schema.Struct({
 })
 export type ArtifactView = typeof ArtifactView.Type
 
-/** Why an artifact page has nothing to show. */
-export const ArtifactError = Schema.Struct({ notFound: Schema.Boolean, reason: Schema.String })
-
 export class ArtifactState extends Query.StreamService<ArtifactState>()("artifacts/ArtifactState", {
   args: { slug: Schema.String },
   success: ArtifactView,
-  error: ArtifactError
+  error: LoadError
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* ApiClient
@@ -69,7 +80,7 @@ export class ArtifactState extends Query.StreamService<ArtifactState>()("artifac
         }))
       )
       return reloadOn(() => Stream.unwrap(api.events.artifact({ params: { id: slug } })), load).pipe(
-        Stream.mapError((error) => ({ notFound: isNotFound(error), reason: reasonOf(error) }))
+        Stream.mapError(loadError)
       )
     }
   }))

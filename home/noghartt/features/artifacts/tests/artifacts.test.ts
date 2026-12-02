@@ -110,6 +110,20 @@ describe("artifacts", () => {
       const remote = { data: { url: "https://example.com/data.csv" }, mark: "bar" }
       assert.strictEqual((yield* publish({ kind: "chart", title: "x", files: { "chart.vl.json": JSON.stringify(remote) } })).status, 400)
       assert.strictEqual((yield* publish({ kind: "chart", title: "x", files: { "chart.vl.json": "{" } })).status, 400)
+      const publishChart = (body: object) => publish({ kind: "chart", title: "x", files: { "chart.vl.json": JSON.stringify(body) } })
+      // A raw Vega spec, data URLs anywhere (layers, lookups, data arrays), embed options: all refused.
+      const rejected = [
+        { $schema: "https://vega.github.io/schema/vega/v6.json", layer: [], data: [{ name: "x", url: "/api/agents" }] },
+        { layer: [], data: [{ name: "x", url: "/api/agents" }] },
+        { marks: [], layer: [] },
+        { layer: [{ data: { url: "/api/agents" }, mark: "bar" }] },
+        { mark: "bar", transform: [{ lookup: "id", from: { data: { url: "/x.csv" }, key: "id" } }] },
+        { mark: "bar", usermeta: { embedOptions: { mode: "vega", actions: true, config: "/api/agents" } } },
+        { $schema: "https://evil.example/schema/vega-lite/v6.json", mark: "bar" }
+      ]
+      for (const spec of rejected) assert.strictEqual((yield* publishChart(spec)).status, 400, JSON.stringify(spec))
+      const fine = { $schema: "https://vega.github.io/schema/vega-lite/v6.json", data: { values: [{ url: "a column" }] }, mark: "bar" }
+      assert.strictEqual((yield* publishChart(fine)).status, 201)
     }))
 
   it.live("link and relink; queued work follows the artifact", () =>
@@ -132,6 +146,13 @@ describe("artifacts", () => {
       assert.strictEqual(claimed.json.delivery.id, chat.json.delivery.id)
       assert.strictEqual(claimed.json.delivery.agentId, b)
       assert.strictEqual(claimed.json.delivery.conversation, null)
+      // The same session, another conversation: the queued payload follows too.
+      const second = yield* promise(() => server.human("POST", "/api/artifacts/plan/chat", { body: "again" }))
+      yield* promise(() => server.human("PUT", "/api/artifacts/plan/link", { agentId: b, conversation: 7 }))
+      yield* promise(() => server.agent("POST", `/api/deliveries/${chat.json.delivery.id}/delivered`, {}))
+      const next = yield* promise(() => server.agent("POST", `/api/agents/${b}/claims`, {}))
+      assert.strictEqual(next.json.delivery.id, second.json.delivery.id)
+      assert.strictEqual(next.json.delivery.conversation, 7)
       const unlinked = yield* promise(() => server.human("PUT", "/api/artifacts/plan/link", { agentId: null }))
       assert.strictEqual(unlinked.json.link, null)
       assert.strictEqual((yield* promise(() => server.human("PUT", "/api/artifacts/plan/link", { agentId: "ag_nope" }))).status, 400)

@@ -1,4 +1,8 @@
+import { chmodSync, mkdtempSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { assert, describe, it } from "@effect/vitest"
+import { ensureToken } from "../server/src/Config.ts"
 import { describeChartAnchor } from "../server/src/kinds/chart.ts"
 import { describeDiagramAnchor } from "../server/src/kinds/diagram.ts"
 import { describeDocAnchor, doc } from "../server/src/kinds/doc.ts"
@@ -35,6 +39,17 @@ describe("describeAnchor", () => {
       "the mark where month=Mar, revenue=120"
     )
     assert.strictEqual(describeChartAnchor({ point: { x: 0.25, y: 0.5 } }), "a point at 25%,50% of the chart")
+  })
+})
+
+describe("agent token", () => {
+  it("is written 0600, and an existing one is made 0600", () => {
+    const dir = mkdtempSync(join(tmpdir(), "artifacts-token-"))
+    const { file, token } = ensureToken(dir)
+    assert.strictEqual(statSync(file).mode & 0o777, 0o600)
+    chmodSync(file, 0o644)
+    assert.strictEqual(ensureToken(dir).token, token)
+    assert.strictEqual(statSync(file).mode & 0o777, 0o600)
   })
 })
 

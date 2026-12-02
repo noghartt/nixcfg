@@ -26,8 +26,12 @@ export interface TestServer {
   readonly clock: Clock
   /** A bearer request, as the bridge or the CLI sends it. */
   readonly agent: (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Reply>
-  /** A browser request from the UI's own origin. */
+  /** A request from the signed-in browser: its session cookie, and the UI's own Origin. */
   readonly human: (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Reply>
+  /** The signed-in browser's `Cookie` header. */
+  readonly cookie: string
+  /** Signs a new browser in the way `artifacts open` does: mint a code (bearer), redeem it at /login. */
+  readonly signIn: () => Promise<string>
   readonly raw: (method: string, path: string, init?: { body?: string; headers?: Record<string, string> }) => Promise<Reply>
 }
 
@@ -54,7 +58,12 @@ export interface StartOptions {
   readonly clock?: Clock
   readonly leaseMs?: number
   readonly webDir?: string
+  readonly maxBodyBytes?: number
+  readonly maxStreams?: number
 }
+
+/** The `name=value` of a response's Set-Cookie header. */
+export const cookieOf = (reply: Reply): string => (reply.headers.get("set-cookie") ?? "").split(";")[0] ?? ""
 
 /** Starts a server for the current scope; it stops when the scope closes. */
 export const startServer = (options: StartOptions = {}): Effect.Effect<TestServer, never, Scope.Scope> =>
@@ -69,7 +78,9 @@ export const startServer = (options: StartOptions = {}): Effect.Effect<TestServe
         now: clock.now,
         leaseMs: options.leaseMs ?? 120_000,
         sweepMs: 50,
-        webDir: options.webDir
+        webDir: options.webDir,
+        maxBodyBytes: options.maxBodyBytes,
+        maxStreams: options.maxStreams
       })
     ).pipe(Effect.orDie)
     const server = Context.get(context, ArtifactsServer)
@@ -77,34 +88,56 @@ export const startServer = (options: StartOptions = {}): Effect.Effect<TestServe
     const raw: TestServer["raw"] = (method, path, init = {}) =>
       fetch(`${origin}${path}`, {
         method,
+        redirect: "manual",
         headers: init.headers ?? {},
         ...(init.body === undefined ? {} : { body: init.body })
       }).then(toReply)
     const withBody = (body: unknown, headers: Record<string, string>) =>
       body === undefined ? { headers } : { headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }
+    const agent: TestServer["agent"] = (method, path, body, headers = {}) =>
+      raw(method, path, withBody(body, { authorization: `Bearer ${server.token}`, ...headers }))
+    const signIn = async () => {
+      const minted = await agent("POST", "/api/login-codes", {})
+      const landed = await raw("GET", `/login?code=${encodeURIComponent(minted.json.code)}`)
+      if (landed.status !== 303) throw new Error(`sign-in failed: ${landed.status} ${landed.text}`)
+      return cookieOf(landed)
+    }
+    const cookie = yield* Effect.promise(signIn)
     return {
       origin,
       token: server.token,
       stateDir,
       clock,
       raw,
-      agent: (method, path, body, headers = {}) =>
-        raw(method, path, withBody(body, { authorization: `Bearer ${server.token}`, ...headers })),
-      human: (method, path, body, headers = {}) => raw(method, path, withBody(body, { origin, ...headers }))
+      agent,
+      cookie,
+      signIn,
+      human: (method, path, body, headers = {}) => raw(method, path, withBody(body, { origin, cookie, ...headers }))
     }
   })
 
-/** A request with a Host header of our choosing (fetch always sends the real one). */
-export const requestWithHost = (origin: string, path: string, host: string): Promise<number> =>
+/** A request with headers of our choosing, Host included (fetch always sends the real Host). */
+export const nodeRequest = (
+  address: string,
+  init: { method?: string; path: string; headers?: Record<string, string>; body?: string }
+): Promise<{ status: number; headers: Record<string, string | Array<string> | undefined>; text: string }> =>
   new Promise((resolve, reject) => {
-    const url = new URL(path, origin)
-    const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, headers: { host } }, (res) => {
-      res.resume()
-      resolve(res.statusCode ?? 0)
-    })
+    const url = new URL(init.path, address)
+    const req = httpRequest(
+      { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: init.method ?? "GET", headers: init.headers ?? {} },
+      (res) => {
+        let text = ""
+        res.setEncoding("utf8")
+        res.on("data", (chunk) => (text += chunk))
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, text }))
+      }
+    )
     req.on("error", reject)
-    req.end()
+    req.end(init.body)
   })
+
+export const requestWithHost = (origin: string, path: string, host: string, cookie = ""): Promise<number> =>
+  nodeRequest(origin, { path, headers: { host, ...(cookie === "" ? {} : { cookie }) } }).then((reply) => reply.status)
 
 export interface SseEvent {
   readonly event: string
@@ -112,9 +145,9 @@ export interface SseEvent {
 }
 
 /** Reads an SSE stream; `next(name)` waits for the next event of that name. */
-export const openEvents = async (origin: string, path: string) => {
+export const openEvents = async (origin: string, path: string, cookie: string) => {
   const controller = new AbortController()
-  const response = await fetch(`${origin}${path}`, { signal: controller.signal })
+  const response = await fetch(`${origin}${path}`, { signal: controller.signal, headers: { cookie } })
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ""
   const pending: Array<SseEvent> = []

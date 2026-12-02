@@ -6,19 +6,20 @@ import { basename, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
 import { Effect } from "effect"
-import { DEFAULT_PORT } from "./Config.ts"
+import { checkServerOptions, DEFAULT_PORT, type ServerOptions } from "./Config.ts"
 import { clientConfig, readToken } from "./client.ts"
 import { ArtifactsServer, serverLayer } from "./Http.ts"
 
 const USAGE = `usage: artifacts <command> [options]
 
-  serve [--host 127.0.0.1] [--port ${DEFAULT_PORT}] [--origin URL]
-                         run the server (state in $ARTIFACTS_STATE_DIR, default ~/.local/state/artifacts)
+  serve [--host 127.0.0.1] [--port ${DEFAULT_PORT}] [--origin URL] [--trust-tailscale] [--unsafe-bind]
+                         run the server (state in $ARTIFACTS_STATE_DIR, default ~/.local/state/artifacts);
+                         prints a one-time sign-in URL for the browser
   publish <file|dir> [--kind doc|diagram|chart] [--title T] [--slug S] [--json]
                          publish a new artifact, or a new version of --slug when it exists;
                          prints the artifact's URL first
   token                  print the agent token file's path
-  open <slug>            open an artifact in the browser
+  open [slug]            sign this machine's browser in (one-time link) and open an artifact, or the list
 
 client: ARTIFACTS_URL, ARTIFACTS_TOKEN_FILE or ~/.config/artifacts/client.json {"url", "tokenFile"}`
 
@@ -150,24 +151,37 @@ const openUrl = (url: string): boolean => {
 const serve = (args: ReadonlyArray<string>) => {
   const { values } = parseArgs({
     args: [...args],
-    options: { host: { type: "string" }, port: { type: "string" }, origin: { type: "string" } }
+    options: {
+      host: { type: "string" },
+      port: { type: "string" },
+      origin: { type: "string" },
+      "trust-tailscale": { type: "boolean" },
+      "unsafe-bind": { type: "boolean" }
+    }
   })
   const port = values.port === undefined ? DEFAULT_PORT : Number(values.port)
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UsageError(`bad port '${values.port}'`)
   const leaseMs = process.env.ARTIFACTS_LEASE_MS === undefined ? undefined : Number(process.env.ARTIFACTS_LEASE_MS)
+  const options: ServerOptions = {
+    host: values.host ?? "127.0.0.1",
+    port,
+    origin: values.origin ?? process.env.ARTIFACTS_ORIGIN,
+    webDir: process.env.ARTIFACTS_WEB_DIR,
+    leaseMs: leaseMs !== undefined && Number.isFinite(leaseMs) && leaseMs > 0 ? leaseMs : undefined,
+    trustTailscale: values["trust-tailscale"] === true,
+    unsafeBind: values["unsafe-bind"] === true
+  }
+  const refused = checkServerOptions(options)
+  if (refused !== undefined) throw new UsageError(refused)
   const program = Effect.gen(function*() {
     const server = yield* ArtifactsServer
-    process.stdout.write(`artifacts: serving ${server.origin}\n  state ${server.stateDir}\n  agent token ${server.tokenFile}\n`)
+    const signIn = yield* server.signInUrl("/")
+    process.stdout.write(
+      `artifacts: serving ${server.origin}\n  state ${server.stateDir}\n  agent token ${server.tokenFile}\n` +
+        `  sign in (one-time, 2 minutes; \`artifacts open\` makes a new one): ${signIn}\n`
+    )
     return yield* Effect.never
-  }).pipe(
-    Effect.provide(serverLayer({
-      host: values.host ?? "127.0.0.1",
-      port,
-      origin: values.origin ?? process.env.ARTIFACTS_ORIGIN,
-      webDir: process.env.ARTIFACTS_WEB_DIR,
-      leaseMs: leaseMs !== undefined && Number.isFinite(leaseMs) && leaseMs > 0 ? leaseMs : undefined
-    }))
-  )
+  }).pipe(Effect.provide(serverLayer(options)))
   NodeRuntime.runMain(program)
 }
 
@@ -182,11 +196,16 @@ const main = async (argv: ReadonlyArray<string>) => {
       process.stdout.write(`${clientConfig().tokenFile}\n`)
       return
     case "open": {
+      // A one-time login code from the server (bearer), so the browser gets a session.
       const slug = rest[0]
-      if (slug === undefined) throw new UsageError("open takes a slug")
-      const url = `${clientConfig().url}/a/${encodeURIComponent(slug)}`
+      if (rest.length > 1) throw new UsageError("open takes at most one slug")
+      const config = clientConfig()
+      const next = slug === undefined ? "/" : `/a/${encodeURIComponent(slug)}`
+      const minted = await request(config.url, readToken(config), "POST", "/api/login-codes", { next })
+      if (minted.status !== 201) throw new Error(`cannot get a sign-in link (${minted.status}): ${String(minted.json.error)}`)
+      const url = minted.json.url as string
       process.stdout.write(`${url}\n`)
-      openUrl(url)
+      if (!openUrl(url)) process.stderr.write("artifacts: open the URL above in your browser (valid for 2 minutes, once)\n")
       return
     }
     case undefined:

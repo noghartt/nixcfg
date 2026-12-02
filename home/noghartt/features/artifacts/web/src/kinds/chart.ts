@@ -7,6 +7,7 @@ import { Effect, Queue, Schema, Stream } from "effect"
 import type { ChartAnchor } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
 import type { ViewEvent } from "../domain/Selection.ts"
+import { chartSpec, denyLoader } from "./chartSpec.ts"
 import { Figure, percent, pointIn } from "./figure.ts"
 import type { FigureProps } from "./diagram.ts"
 
@@ -53,7 +54,10 @@ export const RenderChart = Mount.makeStream(
           finalize = undefined
           try {
             const dark = globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches === true
-            const result = await embed(node, JSON.parse(spec), {
+            const result = await embed(node, chartSpec(spec), {
+              // Forced, whatever the spec says: Vega-Lite only, no actions menu, no loading.
+              mode: "vega-lite",
+              loader: denyLoader,
               actions: false,
               renderer: "svg",
               ast: true,

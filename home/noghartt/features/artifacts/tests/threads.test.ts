@@ -125,6 +125,35 @@ describe("threads, send and chat", () => {
       assert.notProperty(again.json.delivery, "note")
     }))
 
+  it.live("send is for people, and does not send a thread that is already on its way", () =>
+    Effect.gen(function*() {
+      const server = yield* startServer()
+      const { agentId, artifact } = yield* promise(() => linkedDoc(server))
+      const thread = (yield* promise(() =>
+        server.human("POST", `/api/artifacts/${artifact.id}/threads`, { anchor: anchor("Revenue grows 40%"), body: "source?" })
+      )).json.thread
+      const byAgent = yield* promise(() => server.agent("POST", `/api/artifacts/${artifact.id}/send`, { threadIds: [thread.id] }))
+      assert.strictEqual(byAgent.status, 403)
+      const first = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/send`, { threadIds: [thread.id] }))
+      assert.strictEqual(first.status, 201)
+      const twice = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/send`, { threadIds: [thread.id] }))
+      assert.strictEqual(twice.status, 400)
+      assert.match(twice.json.error, /already on their way/)
+      // A reply since is new: only the reply goes.
+      yield* promise(() => server.human("POST", `/api/threads/${thread.id}/messages`, { body: "and the date?" }))
+      const reply = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/send`, { threadIds: [thread.id] }))
+      assert.strictEqual(reply.status, 201)
+      assert.strictEqual(reply.json.delivery.items[0].body, "and the date?")
+      // Once delivered, sending it again is an explicit re-send.
+      for (const id of [first.json.delivery.id, reply.json.delivery.id]) {
+        yield* promise(() => server.agent("POST", `/api/agents/${agentId}/claims`, {}))
+        yield* promise(() => server.agent("POST", `/api/deliveries/${id}/delivered`, {}))
+      }
+      const resend = yield* promise(() => server.human("POST", `/api/artifacts/${artifact.id}/send`, { threadIds: [thread.id] }))
+      assert.strictEqual(resend.status, 201)
+      assert.strictEqual(resend.json.delivery.items[0].body, "and the date?")
+    }))
+
   it.live("send without a link is 409; bad thread ids and anchors are 400", () =>
     Effect.gen(function*() {
       const server = yield* startServer()

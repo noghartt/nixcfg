@@ -12,6 +12,7 @@ import { ApiClient, reasonOf } from "../../api/ApiClient.ts"
 import { ChatPanel } from "../../components/ChatPanel.ts"
 import { CommentsPanel } from "../../components/CommentsPanel.ts"
 import { LinkPill } from "../../components/LinkPill.ts"
+import { SignIn } from "../../components/SignIn.ts"
 import { Selection, type ViewEvent } from "../../domain/Selection.ts"
 import { isFigure, KindView } from "../../kinds/index.ts"
 import { ArtifactState, type ArtifactView, FileText } from "../../queries/Artifacts.ts"
@@ -266,6 +267,7 @@ export const ArtifactPageNoDeps = ArtifactPageDef.make({
       onInitial: () => h.p.class("muted").children("Loading…"),
       onFailure: (failure) => {
         const error = Option.getOrUndefined(Cause.findErrorOption(failure.cause))
+        if (error?.unauthorized === true) return SignIn(h, h.props.slug)
         return h.section.class("empty").children(
           h.h1(error?.notFound === true ? "No such artifact" : "Cannot load this artifact"),
           h.p.class("muted").children(error?.reason ?? "unknown error")

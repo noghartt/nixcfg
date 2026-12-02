@@ -23,7 +23,9 @@ export class Events extends Context.Service<Events, EventBus>()("artifacts/Event
   static readonly layer = Layer.effect(
     Events,
     Effect.gen(function*() {
-      const events = yield* Effect.acquireRelease(PubSub.unbounded<ServerEvent>(), PubSub.shutdown)
+      // Sliding: a slow stream drops its oldest events rather than holding memory; the UI
+      // reloads the whole artifact on any event, so a dropped one costs nothing.
+      const events = yield* Effect.acquireRelease(PubSub.sliding<ServerEvent>(256), PubSub.shutdown)
       const queued = yield* Effect.acquireRelease(PubSub.unbounded<string>(), PubSub.shutdown)
       return Events.of({
         events,

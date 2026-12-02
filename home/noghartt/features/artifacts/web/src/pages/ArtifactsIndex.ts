@@ -5,6 +5,7 @@ import { Cause, Layer, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { ApiClient } from "../api/ApiClient.ts"
 import { LinkPill } from "../components/LinkPill.ts"
+import { SignIn } from "../components/SignIn.ts"
 import { ArtifactList } from "../queries/Artifacts.ts"
 import { AppRoute } from "../routes.ts"
 
@@ -22,10 +23,12 @@ export const ArtifactsIndexNoDeps = Html.component({
       h.h1("Artifacts"),
       AsyncResult.match(h.queries.artifacts, {
         onInitial: () => h.p.class("muted").children("Loading…"),
-        onFailure: (failure) =>
-          h.p.class("alert").children(
-            `Cannot list artifacts: ${Option.getOrElse(Cause.findErrorOption(failure.cause), () => "unknown error")}`
-          ),
+        onFailure: (failure) => {
+          const error = Option.getOrUndefined(Cause.findErrorOption(failure.cause))
+          return error?.unauthorized === true
+            ? SignIn(h)
+            : h.p.class("alert").children(`Cannot list artifacts: ${error?.reason ?? "unknown error"}`)
+        },
         onSuccess: ({ value }) =>
           value.length === 0
             ? h.p.class("muted").children("Nothing published yet. Agents publish with the artifact tool; you can use `artifacts publish <file>`.")

@@ -10,13 +10,26 @@ const compositions = ["mark", "layer", "concat", "hconcat", "vconcat", "facet", 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-/** A data source the browser would have to fetch: Phase 0 renders inline data only. */
-const findUrlData = (value: unknown): boolean => {
+/**
+ * A data source the browser would have to fetch, anywhere in the spec (layers,
+ * lookups, raw-Vega data arrays): Phase 0 renders inline data only. Inline rows
+ * (`values`, `datasets`) are not searched, so a column named `url` is fine.
+ */
+export const findUrlData = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.some(findUrlData)
   if (!isObject(value)) return false
-  if (isObject(value.data) && typeof value.data.url === "string") return true
-  return Object.values(value).some(findUrlData)
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "values" || key === "datasets") continue
+    if (key === "data") {
+      const sources = Array.isArray(child) ? child : [child]
+      if (sources.some((source) => isObject(source) && "url" in source)) return true
+    }
+    if (findUrlData(child)) return true
+  }
+  return false
 }
+
+const VEGA_LITE_SCHEMA = /^https:\/\/vega\.github\.io\/schema\/vega-lite\/v\d+(\.\d+)*(\.json)?$/
 
 const formatValue = (value: unknown): string =>
   typeof value === "number" ? String(Math.round(value * 1000) / 1000) : String(value)
@@ -50,6 +63,11 @@ export const chart: Kind<ChartAnchor> = {
       return `${canonical} is not JSON: ${error instanceof Error ? error.message : String(error)}`
     }
     if (!isObject(spec)) return `${canonical} must hold a Vega-Lite spec object`
+    if (spec.$schema !== undefined && (typeof spec.$schema !== "string" || !VEGA_LITE_SCHEMA.test(spec.$schema))) {
+      return "a chart is a Vega-Lite spec: $schema must be https://vega.github.io/schema/vega-lite/…"
+    }
+    if ("marks" in spec || "signals" in spec) return "a chart is a Vega-Lite spec, not a Vega spec"
+    if (isObject(spec.usermeta) && "embedOptions" in spec.usermeta) return "usermeta.embedOptions is not allowed"
     if (!compositions.some((key) => key in spec)) return `${canonical} has no mark, layer, concat, facet or repeat`
     if (findUrlData(spec)) return "charts take inline data (data.values) for now, not data.url"
     return undefined

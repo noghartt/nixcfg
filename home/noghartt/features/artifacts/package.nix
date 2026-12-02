@@ -92,15 +92,24 @@ buildNpmPackage {
     export HOME="$TMPDIR/home" ARTIFACTS_STATE_DIR="$TMPDIR/state" XDG_CONFIG_HOME="$TMPDIR/config"
     "$out/bin/artifacts" --help | grep -q '^usage: artifacts'
     port=$((20000 + RANDOM % 20000))
-    "$out/bin/artifacts" serve --port "$port" &
-    server=$!
-    for _ in $(seq 50); do curl -sf "http://127.0.0.1:$port/api/artifacts" >/dev/null && break; sleep 0.2; done
-    curl -sf -D "$TMPDIR/headers" "http://127.0.0.1:$port/a/anything" | grep -q '<div id="app">'
-    grep -qi '^content-security-policy:.*frame-ancestors' "$TMPDIR/headers"
-    printf '# Smoke\n\nok\n' > "$TMPDIR/smoke.md"
-    ARTIFACTS_URL="http://127.0.0.1:$port" "$out/bin/artifacts" publish "$TMPDIR/smoke.md" | head -1 \
-      | grep -qx "http://127.0.0.1:$port/a/smoke"
-    kill "$server"
+    base="http://127.0.0.1:$port"
+    # A subshell, so its EXIT trap stops the server whatever fails, without
+    # replacing stdenv's own EXIT handler.
+    (
+      "$out/bin/artifacts" serve --port "$port" &
+      server=$!
+      trap 'kill $server 2>/dev/null' EXIT
+      for _ in $(seq 50); do curl -sf "$base/" >/dev/null && break; sleep 0.2; done
+      curl -sf -D "$TMPDIR/headers" "$base/a/anything" | grep -q '<div id="app">'
+      grep -qi '^content-security-policy:.*frame-ancestors' "$TMPDIR/headers"
+      # No session, no API; the one-time link from `artifacts open` (no browser over "SSH") signs in.
+      test "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/artifacts")" = 401
+      link=$(ARTIFACTS_URL="$base" SSH_CONNECTION=check "$out/bin/artifacts" open)
+      curl -s -o /dev/null -c "$TMPDIR/cookies" "$link"
+      curl -sf -b "$TMPDIR/cookies" "$base/api/artifacts" | grep -q '"artifacts"'
+      printf '# Smoke\n\nok\n' > "$TMPDIR/smoke.md"
+      ARTIFACTS_URL="$base" "$out/bin/artifacts" publish "$TMPDIR/smoke.md" | head -1 | grep -qx "$base/a/smoke"
+    )
     runHook postInstallCheck
   '';
 
