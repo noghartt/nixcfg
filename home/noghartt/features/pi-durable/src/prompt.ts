@@ -53,9 +53,11 @@ const CONTRIBUTIONS = {
 		guidelines: [],
 	},
 	watch: {
-		snippet: "Start a background watcher (command exit or output match, file changes, timer) that wakes you with a message",
+		snippet:
+			"Start a background task or watcher (a command, with exit or output match; file changes; a timer) that wakes you with a message",
 		guidelines: [
 			"Use watch for long-running commands (test suites, builds, servers) instead of blocking bash; end your turn and act on the report when it arrives.",
+			"Run a process that should keep running (a dev or app server, a file watcher) as a watch command, never with & or nohup in bash: pattern on its ready line wakes you once it is up, conversations read <name> shows its output so far, conversations stop <name> ends it.",
 		],
 	},
 	conversations: {

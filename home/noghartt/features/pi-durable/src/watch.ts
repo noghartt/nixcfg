@@ -1,7 +1,9 @@
 import { execFile, spawn } from "node:child_process";
-import { type FSWatcher, watch as watchPath } from "node:fs";
-import { stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createWriteStream, type FSWatcher, mkdirSync, watch as watchPath } from "node:fs";
+import { open, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -35,6 +37,8 @@ export type WatchInput = {
 	restartOnResume: boolean;
 	/** Command: run it in a Rex tab of its own (named `name`) instead of a hidden process; see {@link runPane}. */
 	pane?: boolean;
+	/** Hidden command: the file its whole output goes to (appended across restarts), read by {@link watcherOutput}. */
+	log?: string;
 };
 type WatchState = { phase: "start" } | { phase: "run" } | { phase: "fire" };
 type Runtime = TaskRuntime<WatchInput, WatchState, null, object>;
@@ -77,6 +81,17 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 		// Its own process group, so stopping the watcher stops everything the command started. The model wrote the
 		// command, so it gets the bash tool's environment, without secrets.
 		const child = spawn("bash", ["-c", command!], { cwd, env: helperEnv(), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		// Every byte, not just the tail: `conversations read` (and `read`) show a long-running server's output on demand.
+		let log: ReturnType<typeof createWriteStream> | undefined;
+		if (task.input.log !== undefined) {
+			try {
+				mkdirSync(dirname(task.input.log), { recursive: true, mode: 0o700 });
+				log = createWriteStream(task.input.log, { flags: "a", mode: 0o600 });
+				log.on("error", (error) => runtime.report(error));
+			} catch (error) {
+				runtime.report(error);
+			}
+		}
 		const kill = () => {
 			if (child.pid === undefined || child.exitCode !== null) return;
 			try {
@@ -92,6 +107,7 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 		runtime.signal.addEventListener("abort", kill, { once: true });
 		let buffer = "";
 		const onData = (chunk: string) => {
+			log?.write(chunk);
 			buffer += chunk;
 			const lines = buffer.split("\n");
 			buffer = lines.pop() ?? "";
@@ -112,11 +128,15 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 		};
 		child.stdout.setEncoding("utf8").on("data", onData);
 		child.stderr.setEncoding("utf8").on("data", onData);
-		child.on("error", (error) => done({ code: null, signal: null, error }));
+		child.on("error", (error) => {
+			log?.end();
+			done({ code: null, signal: null, error });
+		});
 		child.on("close", (code, signal) => {
 			runtime.signal.removeEventListener("abort", kill);
 			if (buffer) onLine(buffer);
-			done({ code, signal });
+			if (log === undefined) done({ code, signal });
+			else log.end(() => done({ code, signal }));
 		});
 	});
 	await pending;
@@ -127,7 +147,8 @@ async function runCommand(task: { input: WatchInput; id: TaskId }, runtime: Runt
 		: exit.signal !== null
 			? `was killed by ${exit.signal}`
 			: `exited with code ${exit.code}`;
-	await report(runtime, name, `\`${command}\` ${status}. Last output:\n${tail.join("\n") || "(none)"}`, `exit-${run}`, context);
+	const full = task.input.log === undefined ? "" : ` (whole output in ${task.input.log})`;
+	await report(runtime, name, `\`${command}\` ${status}${full}. Last output:\n${tail.join("\n") || "(none)"}`, `exit-${run}`, context);
 	await finish(runtime, context);
 }
 
@@ -371,6 +392,71 @@ async function runPane(task: { input: WatchInput; id: TaskId }, runtime: Runtime
 	await finish(runtime, context);
 }
 
+/** Where hidden command watchers write their output: one file per watcher, private to the user. */
+export const watchLogDir = () => process.env.PI_DURABLE_WATCH_LOGS || join(tmpdir(), "pi-durable-watch");
+
+/** The last `chars` characters of a file, without reading the rest; whether it had more. */
+async function tailFile(path: string, chars: number): Promise<{ text: string; cut: boolean }> {
+	const handle = await open(path, "r");
+	try {
+		const { size } = await handle.stat();
+		// Bytes, so a multi-byte character may be cut at the front; the first partial line goes anyway.
+		const length = Math.min(size, chars * 2);
+		const buffer = Buffer.alloc(length);
+		await handle.read(buffer, 0, length, size - length);
+		let text = buffer.toString("utf8");
+		const cut = size > length || text.length > chars;
+		if (text.length > chars) text = text.slice(-chars);
+		if (cut) text = text.slice(text.indexOf("\n") + 1);
+		return { text, cut };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** The pane a pane watcher opened: its memo while the watcher runs, else the Rex block labelled after it. */
+async function watcherPane(name: string, memo: unknown): Promise<string | undefined> {
+	if (typeof memo === "string") return memo;
+	try {
+		const listed = JSON.parse(await rex(["block", "ls"], ["--json"], true)) as { blocks?: Array<{ block_id?: string; label?: string }> };
+		return listed.blocks?.find((block) => block.label === paneLabel(name))?.block_id;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * What a watcher's command has printed so far (its last `chars` characters), as `conversations read` shows it: a hidden
+ * command's log file, or a pane watcher's Rex pane. The way to look at a dev server or other long-running job between
+ * its reports, like reading a background shell.
+ */
+export async function watcherOutput(
+	record: { input: unknown; memos?: Readonly<Record<string, unknown>>; state: { status: string } },
+	chars: number,
+): Promise<string> {
+	const input = record.input as WatchInput;
+	const status = record.state.status === "terminal" ? "ended" : "running";
+	if (input.kind !== "command") throw new Error(`watch ${input.name} watches a ${input.kind}; it has no output, only reports`);
+	const head = `watch ${input.name} (${status}): \`${oneLine(input.command ?? "", 120)}\` in ${input.cwd}`;
+	if (input.pane) {
+		const block = await watcherPane(input.name, record.memos?.block);
+		const lines = block === undefined ? undefined : await paneLines(block);
+		if (lines === undefined) return `${head}\nIts Rex tab is closed; the output went with it.`;
+		const text = lines.join("\n").trimEnd();
+		const shown = text.length > chars ? text.slice(-chars) : text;
+		return `${head}\nRex pane ${block}${text.length > chars ? `, last ${chars} characters` : ""}:\n${shown || "(no output yet)"}`;
+	}
+	if (input.log === undefined) return `${head}\nIt was started before watchers kept their output; only its reports have it.`;
+	let tail: { text: string; cut: boolean };
+	try {
+		tail = await tailFile(input.log, chars);
+	} catch {
+		return `${head}\nNo output yet (${input.log}).`;
+	}
+	const where = tail.cut ? `last ${chars} characters of ${input.log}` : input.log;
+	return `${head}\nOutput (${where}):\n${tail.text.trimEnd() || "(none yet)"}`;
+}
+
 /** Watch a file or directory until the watcher stops (or after the first change, `once`). */
 async function runFile(task: { input: WatchInput; id: TaskId }, runtime: Runtime, context: Context): Promise<void> {
 	const { name, path, once } = task.input;
@@ -469,7 +555,8 @@ export const Watcher = defineTask<WatchInput, WatchState, null>({
 const WatchParameters = obj({
 	kind: oneOf(["command", "file", "timer"], {
 		description:
-			"command: run a shell command in the background and report its exit (and output lines matching pattern); " +
+			"command: run a shell command in the background (a background task: a dev server, a build, a test run) and " +
+			"report its exit (and output lines matching pattern); " +
 			"file: report changes to a file or directory; timer: report after seconds",
 	}),
 	name: opt(str({ description: "A short name for reports and conversations stop" })),
@@ -501,7 +588,9 @@ export function createWatchExtension(defaultCwd: string): Extension {
 		description:
 			"Start a background watcher that wakes you with a message: when a command exits or prints a matching line " +
 			"(a test run, a build, a dev server becoming ready), when files change, or when a timer fires. Returns at once; " +
-			"keep working or end your turn, and the report arrives as a new message. List and stop watchers with agents. " +
+			"keep working or end your turn, and the report arrives as a new message. A command is also how to run a " +
+			"background process (a server, a long build): read what it printed so far with conversations read <name>, " +
+			"list watchers with conversations list, end one with conversations stop <name>. " +
 			"A timer is a one-off reminder to you; a prompt at a time or on a recurrence (a check every hour, a report at " +
 			"18:00) is the schedule tool's job, where you have it.",
 		parameters: WatchParameters,
@@ -539,6 +628,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 				once: args.once ?? true,
 				restartOnResume: args.restartOnResume ?? false,
 				...(pane ? { pane: true } : {}),
+				...(args.kind === "command" && !pane ? { log: join(watchLogDir(), `${name.replace(/[^\w.-]+/gu, "_")}-${randomUUID()}.log`) } : {}),
 			};
 			// A background task of the conversation: Esc and idle waits leave it running; conversations stop ends it.
 			const taskId = await api.createTask(
@@ -547,6 +637,8 @@ export function createWatchExtension(defaultCwd: string): Extension {
 				{ ownership: { kind: "conversation" }, background: true, abandonOnRestart: false, key: "watcher" },
 				context,
 			);
+			// A rerun finds the task it created, with the log path chosen then, not this call's.
+			const log = ((await api.getTask(taskId, context))?.input as WatchInput | undefined)?.log ?? input.log;
 			await api.commit(async (tx) => {
 				(await tx.doc(Background, api.conversationId)).watchers[String(taskId)] = {
 					taskId,
@@ -560,9 +652,13 @@ export function createWatchExtension(defaultCwd: string): Extension {
 				: wantsPane
 					? " in the background (pane: needs a Rex terminal and no sandbox)"
 					: "";
+			const output =
+				args.kind !== "command"
+					? ""
+					: ` Its output so far: conversations read ${name}${log === undefined ? "" : ` (whole log: ${log})`}; conversations stop ${name} ends it.`;
 			return {
-				output: [{ type: "text", text: `Watching ${description} as ${name}${where} (task #${taskId}).` }],
-				details: { watcher: taskId, name },
+				output: [{ type: "text", text: `Watching ${description} as ${name}${where} (task #${taskId}).${output}` }],
+				details: { watcher: taskId, name, ...(log === undefined ? {} : { log }) },
 			};
 		},
 	});

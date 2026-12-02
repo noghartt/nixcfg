@@ -10,6 +10,10 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: background tasks like Claude Code's background shells, on `watch`: a hidden command
+  watcher keeps its whole output in a log file (named in the tool result and exit report), and `conversations read
+  <name>` shows a command watcher's output so far (the log's tail, or its Rex pane). The prompt steers servers such as
+  `artifacts serve` to a watch command instead of `&`/`nohup` in bash (`docs/pi-durable.md`, Agent tools).
 - **home/noghartt/pi-durable**: the `artifact` tool and its prompt section know doc figures and dashboards: ```mermaid
   and ```vega-lite blocks (inline `data.values` only, no `data.url` or embed options, no `width` to fill),
   `layout: dashboard` with `##` cards and ` {.wide}`, and to present results in one dashboard doc rather than many

@@ -1363,12 +1363,23 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   Outside Rex or in a sandbox the watcher runs hidden and its result says so. The prompt's watch
   guideline suggests `pane` inside Rex and reusing the name for reruns. `tests/watch.test.ts`
   covers it with a stand-in `rex`.
+  A command watcher is also pi-durable's background task, as Claude Code's background shells are: a dev or app server
+  (`artifacts serve`), a long build. A hidden one appends its whole output (stdout and stderr) to a log file of its own,
+  `<tmpdir>/pi-durable-watch/<name>-<uuid>.log` (`PI_DURABLE_WATCH_LOGS` moves the directory), chosen in the tool call
+  and kept in the task input, so a rerun finds the same path and a restart (`restartOnResume`) appends to it. The
+  tool's result and the exit report name the file. `conversations read <name>` shows what the command printed so far
+  (`watcherOutput`): the log's last `chars` characters, read from the end of the file, or for a pane watcher the pane's
+  content (its block from the task memo while it runs, else the block labelled `watch:<name>`); it works after the
+  watcher ended too. File and timer watchers have no output. The prompt tells the model to run servers this way rather
+  than with `&` or `nohup` in bash: a pattern on the ready line wakes it once the server is up, `conversations read`
+  checks its logs, `conversations stop` ends it. Logs are not cleaned up; the system's temp directory ages them out.
   The timer is a one-off reminder that wakes the agent with a report; a prompt at a
   time or on a recurrence is `schedule`'s, as both descriptions tell the model.
 - **`schedule`** (`create`, `list`, `cancel`) sends a prompt to this conversation at a time (`at`) or on a
   recurrence (`every`, `cron`), as the user would, each fire a full agent run (see Schedules). Not offered to
   subagents.
-- **`conversations`** lists, messages, reads and stops this session's conversations and watchers.
+- **`conversations`** lists, messages, reads and stops this session's conversations and watchers
+  (reading a command watcher returns its output so far, see `watch`).
   A message to a background subagent goes through a reporter, so its answer comes back to the
   sender; other targets get a `pi-durable.message` input they can answer with `send`.
   Subagents reach their parent as `parent`. A conversation cannot stop itself or its ancestors.

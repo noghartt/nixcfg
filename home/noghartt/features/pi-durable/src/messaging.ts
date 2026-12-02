@@ -26,6 +26,7 @@ import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { type Host, oneLine, requireHarness } from "./host.ts";
 import { isSessionOpen, listAllSessions, readMeta, type SessionListing } from "./sessions.ts";
 import { Background, Identity, Labels, MESSAGE_KIND, type NoteData, ProfileDoc, REPORT_KIND } from "./state.ts";
+import { watcherOutput } from "./watch.ts";
 import { answerText, finishStopped, markStopped, Reporter, type ReporterInput } from "./subagent.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -233,7 +234,7 @@ const AgentsParameters = obj({
 	action: oneOf(["list", "send", "read", "stop"], {
 		description:
 			"list: the session's conversations (main, branches, subagents) and watchers; send: a message to one; " +
-			"read: its recent transcript; stop: abort a subagent's current work or end a watcher",
+			"read: its recent transcript (a command watcher: its output so far); stop: abort a subagent's current work or end a watcher",
 	}),
 	target: opt(
 		str({
@@ -247,7 +248,7 @@ const AgentsParameters = obj({
 			description: "send: deliver it into the target's current work instead of after its current answer",
 		}),
 	),
-	chars: opt(int({ description: `read: how much transcript to return (default ${READ_CHARS} characters)` })),
+	chars: opt(int({ description: `read: how much transcript or output to return (default ${READ_CHARS} characters)` })),
 });
 
 /** `conversations`: see, message, read, and stop the other agents and watchers of this session. Every conversation has it. */
@@ -257,7 +258,8 @@ function createConversationsTool(host: Host) {
 		description:
 			"See and talk to the other agents of this session: the main conversation, branches, subagents (also ones " +
 			"working in the background), and watchers. send delivers a message (a background subagent's answer comes back " +
-			"to you as a message; others can reply with conversations send), read returns a transcript, stop aborts a subagent's " +
+			"to you as a message; others can reply with conversations send), read returns a transcript (or a command watcher's " +
+			"output so far), stop aborts a subagent's " +
 			"work or ends a watcher. Other sessions are reached with the sessions tool.",
 		parameters: AgentsParameters,
 		replay: "safe",
@@ -267,7 +269,11 @@ function createConversationsTool(host: Host) {
 			if (args.target === undefined) throw new Error(`${args.action} needs a target`);
 			const target = await resolveTarget(harness, api.conversationId, args.target);
 			if (args.action === "read") {
-				if (target.kind !== "conversation") throw new Error("Watchers have no transcript; their reports arrive as messages");
+				if (target.kind === "watcher") {
+					const record = await harness.getTask(target.taskId, context);
+					if (record === undefined) throw new Error(`${target.label} is gone`);
+					return text(await watcherOutput(record, args.chars ?? READ_CHARS));
+				}
 				return text(`${target.label}:\n\n${await conversationText(harness, target.id, args.chars === undefined ? {} : { chars: args.chars })}`);
 			}
 			if (args.action === "stop") {

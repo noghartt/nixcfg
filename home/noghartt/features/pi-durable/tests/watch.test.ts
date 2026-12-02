@@ -13,10 +13,10 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { ExecutionEnvs } from "./harness-setup.ts";
 import { REPORT_KIND } from "./state.ts";
-import { createWatchExtension, resumeAt } from "./watch.ts";
+import { createWatchExtension, resumeAt, watcherOutput } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
-const KNOBS = ["PI_DURABLE_REX", "REX_BLOCK", "REX_SESSION", "PD_TEST_API_KEY", "PD_TEST_VISIBLE"];
+const KNOBS = ["PI_DURABLE_REX", "PI_DURABLE_WATCH_LOGS", "REX_BLOCK", "REX_SESSION", "PD_TEST_API_KEY", "PD_TEST_VISIBLE"];
 
 afterEach(() => {
 	for (const name of KNOBS) delete process.env[name];
@@ -104,10 +104,10 @@ test("a pane watcher runs its command in a Rex tab of this session and reports m
 
 test("outside Rex a pane watcher runs hidden, and says so", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-durable-watch-pane-"));
-	process.env.PI_DURABLE_REX = fakeRex(dir);
+	Object.assign(process.env, { PI_DURABLE_REX: fakeRex(dir), PI_DURABLE_WATCH_LOGS: join(dir, "logs") });
 	const { reports, result } = await watchOnce(dir, { kind: "command", name: "quiet", command: "echo hi", pane: true }, /exited/u);
 	assert.match(result, /in the background \(pane: needs a Rex terminal/u);
-	assert.match(reports.find((text) => text.includes("exited"))!, /exited with code 0\. Last output:\nhi/u);
+	assert.match(reports.find((text) => text.includes("exited"))!, /exited with code 0 \(whole output in \S+\)\. Last output:\nhi/u);
 	assert.equal(existsSync(join(dir, "calls")), false, "rex never ran");
 });
 
@@ -118,4 +118,39 @@ test("a pane scan resumes after the lines it read, also once the scrollback cap 
 	assert.equal(resumeAt(["b", "c", "d", "e"], ["b", "c"], 3), 2, "two lines dropped at the front");
 	assert.equal(resumeAt(["x", "x", "x", "x", "x"], ["x", "x"], 3), 3, "repeated lines: not past where it was");
 	assert.equal(resumeAt(["new"], ["b", "c"], 3), 0, "cleared");
+});
+
+test("a hidden command keeps its whole output in a log, and watcherOutput shows its tail like a background shell", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-watch-log-"));
+	process.env.PI_DURABLE_WATCH_LOGS = join(dir, "logs");
+	const command = "for i in $(seq 1 60); do echo line $i; done; echo oops >&2";
+	const { reports, result } = await watchOnce(dir, { kind: "command", name: "server", command }, /exited/u);
+	const log = /whole log: (\S+?\.log)\)/u.exec(result)?.[1];
+	assert.ok(log?.startsWith(join(dir, "logs", "server-")), result);
+	assert.match(result, /conversations read server/u);
+	const exit = reports.find((text) => text.includes("exited"))!;
+	assert.ok(exit.includes(`exited with code 0 (whole output in ${log})`), exit);
+	const written = readFileSync(log!, "utf-8");
+	assert.match(written, /^line 1\n/u, "every line, not just the last 40");
+	assert.match(written, /line 60\noops\n$/u, "stderr too");
+
+	const input = { name: "server", kind: "command", cwd: dir, command, once: true, restartOnResume: false, log };
+	const shown = await watcherOutput({ input, state: { status: "running" } }, 30);
+	assert.match(shown, /^watch server \(running\): `for i/u);
+	assert.match(shown, new RegExp(`last 30 characters of ${log}`, "u"));
+	assert.match(shown, /line 60\noops$/u);
+	assert.doesNotMatch(shown, /line 1\n/u);
+	const all = await watcherOutput({ input, state: { status: "terminal" } }, 100_000);
+	assert.match(all, /\(ended\)/u);
+	assert.match(all, /Output \(\S+\):\nline 1\n/u, "a short log whole, from its first line");
+	await assert.rejects(watcherOutput({ input: { ...input, kind: "timer" }, state: { status: "running" } }, 10), /no output/u);
+});
+
+test("watcherOutput reads a pane watcher's Rex pane", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-watch-pane-out-"));
+	Object.assign(process.env, { PI_DURABLE_REX: fakeRex(dir), REX_BLOCK: "block:me", REX_SESSION: "session:s1" });
+	writeFileSync(join(dir, "out"), "listening on :8080\n");
+	const input = { name: "web", kind: "command", cwd: dir, command: "serve", once: true, restartOnResume: false, pane: true };
+	const shown = await watcherOutput({ input, memos: { block: "block:b1" }, state: { status: "running" } }, 1000);
+	assert.match(shown, /Rex pane block:b1:\nlistening on :8080$/u);
 });
