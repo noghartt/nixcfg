@@ -124,6 +124,25 @@ describe("artifacts", () => {
       for (const spec of rejected) assert.strictEqual((yield* publishChart(spec)).status, 400, JSON.stringify(spec))
       const fine = { $schema: "https://vega.github.io/schema/vega-lite/v6.json", data: { values: [{ url: "a column" }] }, mark: "bar" }
       assert.strictEqual((yield* publishChart(fine)).status, 201)
+      // A doc's ```vega-lite blocks follow the chart kind's rules; the error names the block's line.
+      const publishDoc = (markdown: string) => publish({ kind: "doc", title: "Dashboard", files: { "index.md": markdown } })
+      const withChart = (spec: string) => `---\nlayout: dashboard\n---\n# Ops\n\n## Flow\n\n\`\`\`mermaid\nflowchart LR\n  A -->\n\`\`\`\n\n## Numbers {.wide}\n\n\`\`\`vega-lite\n${spec}\n\`\`\`\n`
+      const good = yield* publishDoc(withChart(JSON.stringify(fine)))
+      assert.strictEqual(good.status, 201)
+      const doc = yield* promise(() => server.agent("GET", `/api/artifacts/${good.json.artifact.id}/read`))
+      assert.include(doc.json.text, "```vega-lite\n{")
+      assert.include(doc.json.text, "```mermaid\nflowchart LR")
+      const refusals: Array<[string, RegExp]> = [
+        [JSON.stringify(remote), /^the vega-lite block at line 15 of index\.md: charts take inline data/],
+        [JSON.stringify({ mark: "bar", usermeta: { embedOptions: { mode: "vega" } } }), /^the vega-lite block at line 15 of index\.md: usermeta\.embedOptions is not allowed$/],
+        ["{ mark: bar", /^the vega-lite block at line 15 of index\.md is not JSON: /],
+        [JSON.stringify({ $schema: "https://vega.github.io/schema/vega/v6.json", mark: "bar" }), /line 15 of index\.md is not Vega-Lite/]
+      ]
+      for (const [spec, message] of refusals) {
+        const refused = yield* publishDoc(withChart(spec))
+        assert.strictEqual(refused.status, 400, spec)
+        assert.match(refused.json.error, message)
+      }
     }))
 
   it.live("link and relink; queued work follows the artifact", () =>

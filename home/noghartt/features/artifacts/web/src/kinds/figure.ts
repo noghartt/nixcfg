@@ -24,6 +24,19 @@ const pointOf = (mark: Mark): Point | undefined => {
   return typeof x === "number" && typeof y === "number" ? { x, y } : undefined
 }
 
+/** A comment's numbered pin at `point` (fractions of the pin layer), a button naming its thread. */
+export const pinFor = (mark: Pick<Mark, "id" | "number">, point: Point, active: boolean): HTMLButtonElement => {
+  const pin = document.createElement("button")
+  pin.type = "button"
+  pin.className = active ? "pin pin-active" : "pin"
+  pin.textContent = String(mark.number)
+  pin.dataset.markBadge = mark.id
+  pin.setAttribute("aria-label", `Comment ${mark.number}`)
+  pin.style.left = `${point.x * 100}%`
+  pin.style.top = `${point.y * 100}%`
+  return pin
+}
+
 export interface FigureFrame {
   readonly canvas: HTMLElement
   readonly pins: HTMLElement
@@ -54,16 +67,7 @@ export const figureFrame = (node: HTMLElement): FigureFrame => {
     paintPins: (marks, active) => {
       pins.replaceChildren(...marks.flatMap((mark) => {
         const point = pointOf(mark)
-        if (point === undefined) return []
-        const pin = document.createElement("button")
-        pin.type = "button"
-        pin.className = mark.id === active ? "pin pin-active" : "pin"
-        pin.textContent = String(mark.number)
-        pin.dataset.markBadge = mark.id
-        pin.setAttribute("aria-label", `Comment ${mark.number}`)
-        pin.style.left = `${point.x * 100}%`
-        pin.style.top = `${point.y * 100}%`
-        return [pin]
+        return point === undefined ? [] : [pinFor(mark, point, mark.id === active)]
       }))
     },
     pinClick: (event) => {

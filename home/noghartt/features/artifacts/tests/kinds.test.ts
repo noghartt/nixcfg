@@ -8,6 +8,8 @@ import { Exit, Schema } from "effect"
 import { DocAnchor } from "../shared/src/Anchors.ts"
 import { describeDiagramAnchor } from "../server/src/kinds/diagram.ts"
 import { describeDocAnchor, doc } from "../server/src/kinds/doc.ts"
+import { embedBlocks, embedProblem } from "../server/src/kinds/embeds.ts"
+import { embedOf, layoutOf, splitFrontmatter } from "../shared/src/Embeds.ts"
 import { sessionLabel, shortSessionId } from "../shared/src/Labels.ts"
 
 describe("describeAnchor", () => {
@@ -78,6 +80,120 @@ describe("describeAnchor", () => {
     assert.isTrue(Exit.isFailure(decode({ exact: "" })))
   })
 
+  it("doc embeds: the spot inside the figure, the figure and the headings above it", () => {
+    assert.strictEqual(
+      describeDocAnchor({
+        type: "embed",
+        embed: "mermaid",
+        headingPath: ["Q3 plan", "Architecture"],
+        index: 0,
+        inner: { element: "node", nodeId: "auth", label: "Auth service", point: { x: 0.5, y: 0.4 } }
+      }),
+      "the node 'Auth service' in the diagram under 'Q3 plan › Architecture'"
+    )
+    assert.strictEqual(
+      describeDocAnchor({
+        type: "embed",
+        embed: "vega-lite",
+        headingPath: ["Q3 plan", "Numbers"],
+        index: 1,
+        inner: { point: { x: 0.8, y: 0.2 }, mark: "bar", datum: { month: "Mar", revenue: 120 } }
+      }),
+      "the bar month=Mar, revenue=120 in the chart under 'Q3 plan › Numbers'"
+    )
+    assert.strictEqual(
+      describeDocAnchor({ type: "embed", embed: "vega-lite", headingPath: [], index: 0, inner: { point: { x: 0.25, y: 0.5 } } }),
+      "a point at 25%,50% in the chart"
+    )
+    assert.strictEqual(
+      describeDocAnchor({ type: "element", tag: "figure", role: "diagram", text: "", headingPath: ["Plan", "Flow"], index: 0 }),
+      "the diagram under 'Plan › Flow'"
+    )
+    assert.strictEqual(
+      doc.quote({ type: "embed", embed: "vega-lite", headingPath: [], index: 0, inner: { point: { x: 0, y: 0 }, datum: { month: "Mar" } } }),
+      "month=Mar"
+    )
+    assert.strictEqual(
+      doc.quote({ type: "embed", embed: "mermaid", headingPath: [], index: 0, inner: { label: "Auth service", point: { x: 0, y: 0 } } }),
+      "Auth service"
+    )
+  })
+
+  it("doc embed anchors decode by embed type; the inner anchor is the standalone kind's", () => {
+    const decode = Schema.decodeUnknownExit(DocAnchor)
+    const node = { element: "node", label: "Auth", point: { x: 0.1, y: 0.2 } }
+    assert.isTrue(Exit.isSuccess(decode({ type: "embed", embed: "mermaid", headingPath: ["A"], index: 0, inner: node })))
+    const mark = { point: { x: 0.1, y: 0.2 }, mark: "bar", datum: { month: "Mar", revenue: 120 } }
+    assert.isTrue(Exit.isSuccess(decode({ type: "embed", embed: "vega-lite", headingPath: [], index: 2, inner: mark })))
+    assert.isTrue(Exit.isFailure(decode({ type: "embed", embed: "vega", headingPath: [], index: 0, inner: mark })))
+    assert.isTrue(Exit.isFailure(decode({ type: "embed", embed: "vega-lite", headingPath: [], index: -1, inner: mark })))
+    assert.isTrue(Exit.isFailure(decode({ type: "embed", embed: "vega-lite", headingPath: [], index: 0, inner: { ...mark, mark: "blob" } })))
+    assert.isTrue(Exit.isFailure(decode({ type: "embed", embed: "mermaid", headingPath: [], index: 0, inner: { label: "x" } })))
+    assert.isTrue(Exit.isFailure(decode({ type: "embed", embed: "mermaid", headingPath: [], index: 0 })))
+    assert.isTrue(Exit.isSuccess(decode({ type: "element", tag: "figure", role: "chart", text: "", headingPath: [], index: 0 })))
+  })
+
+  it("doc embeds: fences, frontmatter and the blocks the lexer finds, numbered by line", () => {
+    assert.strictEqual(embedOf("mermaid"), "mermaid")
+    assert.strictEqual(embedOf("vega-lite {.wide}"), "vega-lite")
+    assert.strictEqual(embedOf("Mermaid"), undefined)
+    assert.strictEqual(embedOf("vegalite"), undefined)
+    assert.strictEqual(embedOf(undefined), undefined)
+    const front = splitFrontmatter("---\ntitle: Ops\nlayout: Dashboard\n---\n# Ops\n")
+    assert.deepStrictEqual(front.meta, { title: "Ops", layout: "Dashboard" })
+    assert.strictEqual(front.body, "# Ops\n")
+    assert.strictEqual(front.lines, 4)
+    assert.strictEqual(layoutOf(front.meta), "dashboard")
+    assert.strictEqual(layoutOf(splitFrontmatter("# No frontmatter").meta), "doc")
+    const markdown = [
+      "---",
+      "layout: dashboard",
+      "---",
+      "# Ops",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+      "````markdown",
+      "```vega-lite",
+      "not a block: inside a fence",
+      "```",
+      "````",
+      "",
+      "- in a list",
+      "",
+      "  ```vega-lite",
+      "  {\"mark\": \"bar\"}",
+      "  ```",
+      "",
+      "> ```vega-lite",
+      "> {\"mark\": \"line\"}",
+      "> ```"
+    ].join("\n")
+    assert.deepStrictEqual(embedBlocks(markdown), [
+      { type: "mermaid", source: "flowchart LR\n  A --> B", line: 6 },
+      { type: "vega-lite", source: "{\"mark\": \"bar\"}", line: 19 },
+      { type: "vega-lite", source: "{\"mark\": \"line\"}", line: 23 }
+    ])
+    assert.isUndefined(embedProblem(markdown, "index.md"))
+    assert.strictEqual(
+      embedProblem("# A\n\n```vega-lite\n{\"mark\": \"bar\", \"data\": {\"url\": \"/x.csv\"}}\n```\n", "index.md"),
+      "the vega-lite block at line 3 of index.md: charts take inline data (data.values) for now, not data.url"
+    )
+    // An indented code block is code, not a figure; the list item's fence is the block, at its own line.
+    assert.match(
+      embedProblem("    ```vega-lite\n\n- x\n\n   ```vega-lite\n   {\n   ```\n", "index.md") ?? "",
+      /^the vega-lite block at line 5 of index\.md is not JSON: /
+    )
+    // A paragraph running into the fence, CRLF line ends: still the fence's own line.
+    assert.deepStrictEqual(
+      embedBlocks("# T\r\ntext\r\n```vega-lite\r\n{}\r\n```\r\n").map((block) => block.line),
+      [3]
+    )
+  })
+
   it("diagram: the node, or a point", () => {
     assert.strictEqual(describeDiagramAnchor({ label: "Auth service", nodeId: "A", point: { x: 0.1, y: 0.2 } }), "the node 'Auth service'")
     assert.strictEqual(describeDiagramAnchor({ nodeId: "A", point: { x: 0.1, y: 0.2 } }), "the node 'A'")
@@ -93,6 +209,10 @@ describe("describeAnchor", () => {
     assert.strictEqual(
       describeChartAnchor({ point: { x: 0, y: 0 }, datum: { month: "Mar", revenue: 120 } }),
       "the mark where month=Mar, revenue=120"
+    )
+    assert.strictEqual(
+      describeChartAnchor({ point: { x: 0, y: 0 }, mark: "bar", datum: { month: "Mar", revenue: 120 } }),
+      "the bar where month=Mar, revenue=120"
     )
     assert.strictEqual(describeChartAnchor({ point: { x: 0.25, y: 0.5 } }), "a point at 25%,50% of the chart")
   })

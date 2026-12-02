@@ -120,7 +120,7 @@ Adding a kind never touches the bridge: the server describes anchors, the bridge
 
 | Kind | Canonical file (what the agent reads and writes) | Browser | Comment anchor | Agent operations |
 | --- | --- | --- | --- | --- |
-| `doc` | `index.md` (GFM + frontmatter) | Milkdown (MIT, ProseMirror, Markdown-native) or CodeMirror 6 + preview | A text selection: W3C TextQuote `{type: "text", exact, prefix, suffix, headingPath}`, re-anchored by quote after edits. Or, in comment mode, a whole block: `{type: "element", tag, role, text, headingPath, index, row?, column?}`, re-anchored by headings, tag and text, then index | `replace(old,new)` (fails if `old` changed, like the `edit` tool), `write` |
+| `doc` | `index.md` (GFM + frontmatter). Fenced ` ```mermaid ` and ` ```vega-lite ` blocks are drawn as figures (Pele, vega-embed, under the chart kind's rules), and `layout: dashboard` in the frontmatter lays the H2 sections out as a grid of cards | Milkdown (MIT, ProseMirror, Markdown-native) or CodeMirror 6 + preview | A text selection: W3C TextQuote `{type: "text", exact, prefix, suffix, headingPath}`, re-anchored by quote after edits. Or, in comment mode, a whole block: `{type: "element", tag, role, text, headingPath, index, row?, column?}`, re-anchored by headings, tag and text, then index (a whole figure is a block with role `diagram` or `chart`). Or a spot inside a figure: `{type: "embed", embed: "mermaid" \| "vega-lite", headingPath, index, inner}`, `inner` being the diagram or chart anchor, re-anchored by headings, embed type and index | `replace(old,new)` (fails if `old` changed, like the `edit` tool), `write` |
 | `sheet` | Univer workbook snapshot (JSON, sparse `cellData`) | Univer (Apache-2.0 core with formulas; real-time collaboration is their paid Server SDK, which we do not need) | `{sheet, range: "B2:D9"}` | `read(range)` → Markdown table/CSV, `set(cells)`, `append(rows)`, `add_sheet` |
 | `canvas` | `.excalidraw` JSON (MIT) | Excalidraw; import from JSON Canvas and Mermaid | `{elementIds[], point}` in scene coordinates | `upsert(elements)`, `delete(ids)`, `from_mermaid(src)`, `read` → element summary |
 | `chart` | Vega-Lite spec `chart.vl.json` (BSD-3); data inline, from a file, or bound to a sheet range (`{"artifact": "q3-budget", "range": "A1:D9"}`, re-rendered when the sheet changes) | vega-embed | `{point}` plus the datum under it (`{field: value}`) | `set(spec)`, `patch(jsonPatch)`, `bind(sheet, range)` |
@@ -492,21 +492,35 @@ delivery failed), joined by blank lines; a human reply therefore makes a thread 
 Every artifact object also carries its `link` and `openComments` (open comment threads), and a
 message carries `context` (chat) and, for human messages, `delivery`.
 
-**Doc anchors.** A doc comment anchors to a text selection or to a whole block:
+**Doc anchors.** A doc comment anchors to a text selection, to a whole block, or to a spot inside
+an embedded figure:
 
 - `{type: "text", exact, prefix?, suffix?, headingPath?}`: a W3C TextQuote over the rendered text.
   Anchors stored before blocks existed have no `type` and decode as text.
 - `{type: "element", tag, role, text, headingPath, index, row?, column?, selector?}`:
   - `role` is one of `paragraph`, `heading`, `list item`, `code block`, `table`, `table row`,
-    `table cell`, `image` or `quote`.
-  - `text` is the block's text (an image's alt text), at most 300 characters.
+    `table cell`, `image`, `quote`, `diagram` or `chart` (a whole embedded figure, `tag` `figure`).
+  - `text` is the block's text (an image's alt text; a chart's title or description; a
+    diagram's first line, such as `flowchart LR`), at most 300 characters.
   - `index` is the block's position among blocks of that tag under the same headings.
   - `row` (1-based, header row included) and `column` (the header text) locate table rows and
     cells.
+- `{type: "embed", embed: "mermaid" | "vega-lite", headingPath, index, inner}`: a node, edge or
+  group of an embedded diagram, or a mark of an embedded chart.
+  - `index` is the figure's position among the embeds of that type under the same headings; the
+    figure is found again by `headingPath`, `embed` and `index`. A doc that no longer has it
+    keeps the thread but loses its pin.
+  - `inner` is the anchor the standalone kind makes: a diagram anchor for `mermaid`, a chart
+    anchor for `vega-lite`. Its `point` is a fraction of the drawn figure.
+- Chart anchors (standalone or inside a doc) may carry `mark`: `bar`, `point`, `line`,
+  `area`, `slice`, `rule`, `label`, `trail`, `image` or `mark`.
 
 The server describes either kind for `where`, for example `the list item under 'Q3 plan › Risks':
 'Effect UI is a preview release.'` or `the table cell (row 3, 'Revenue') under 'Q3 plan ›
-Numbers': '120'`, and uses the block's `text` as the `quote`. Diagram anchors may name an
+Numbers': '120'`, and uses the block's `text` as the `quote`. A spot inside a figure reads `the
+node 'Auth service' in the diagram under 'Q3 plan › Architecture'` or `the bar month=Mar,
+revenue=120 in the chart under 'Q3 plan › Numbers'`, quoting the node's label or the mark's
+fields; a standalone chart's mark reads `the bar where month=Mar, revenue=120`. Diagram anchors may name an
 `element` (`node`, `edge` or `cluster`), described as `the edge 'Web → Auth service (login)'` or
 `the group 'Backend'`. The bridge only formats `where` and `quote`, so new anchor shapes need no
 bridge change.
@@ -607,6 +621,34 @@ system sans for the interface and a system serif for prose, with no webfonts.
     vega-embed's dark theme is used for dark.
   - The control is an icon button at the right of the top bar on every page. It cycles
     Light → Dark → System, and its tooltip and label name the current choice.
+- **Figures in docs.**
+  - A fenced block whose info string's first word is exactly `mermaid` or `vega-lite` (lower
+    case) is drawn in place of its code, at the content's full width. Any other fence stays code,
+    and agent messages in the conversation never draw figures.
+  - Each figure has a caption bar naming its kind ("Mermaid diagram", "Vega-Lite chart") and a
+    "View source" toggle that shows the block's code.
+  - Mermaid blocks are drawn by Pele, themed by the same CSS variables as the diagram kind.
+    Vega-Lite blocks go through the chart kind's path: the server checks every ```vega-lite
+    block of `index.md` with the chart kind's rules and refuses the version (400) naming the
+    block's line, and the UI forces the same embed options and refusing loader.
+  - A single-view chart (`mark` or `layer`) without a `width` fills the column
+    (`width: "container"`) and is drawn again, debounced, when the column changes width.
+    Charts are drawn again for a new theme.
+  - A block Pele or vega-embed cannot draw shows its message in an error box; the rest of the doc
+    renders. Mermaid blocks are not checked on the server, so Pele's parser message is the
+    first report.
+  - Only the libraries' SVG reaches the page: the Markdown keeps going through marked and
+    DOMPurify, and a figure's source never passes through HTML.
+  - A figure's labels and source are not part of the doc's text, so text anchors and their
+    context are prose only.
+- **Dashboards.** `layout: dashboard` in the frontmatter draws the doc as a dashboard:
+  - The H1 and what comes before the first H2 are the header.
+  - Each H2 section is a card in a grid (`repeat(auto-fit, minmax(22.5rem, 1fr))`, so one
+    column on phones and on the 700–1099 px layout, two or three on wide screens).
+  - A section whose H2 line ends with `{.wide}` spans the full row; the marker is not part of
+    the title (or of heading paths).
+  - Blocks keep their order, so anchors are the same as in the plain layout. Without the
+    frontmatter key a doc renders as before.
 - **Layout.**
 
   | Width | Layout |
@@ -641,7 +683,10 @@ system sans for the interface and a system serif for prose, with no webfonts.
   - The element under the pointer is outlined with a label chip: `List item`,
     `Cell (row 4, 'Accounts')`, `Node 'Auth service'`, `Edge 'Web → Auth service (login)'` or
     `Bar month=Mar, revenue=120`.
-  - A click opens the composer there. A figure click with nothing under it anchors to the point.
+  - Inside a doc's figures the same labels apply to nodes, edges, groups and marks; the caption
+    bar, the background, an axis or a legend gives the whole figure (`Diagram`, `Chart`).
+  - A click opens the composer there. A figure click with nothing under it anchors to the point
+    (on standalone diagrams and charts).
   - Links do not navigate.
 
   Outside comment mode, clicks and selections behave normally.
@@ -650,7 +695,7 @@ system sans for the interface and a system serif for prose, with no webfonts.
     the badges only.
   - Element anchors get a tinted outline.
   - Every open thread has a numbered badge: in the doc's right margin, or as a pin at its point
-    on figures. A marker opens the thread in a popover (a bottom sheet on phones) and marks
+    on figures (including a doc's embedded figures). A marker opens the thread in a popover (a bottom sheet on phones) and marks
     its card.
   - Hovering a card highlights its anchor. Clicking a card's anchor scrolls the artifact to the
     anchor and flashes it.
@@ -729,7 +774,7 @@ Workarounds Effect UI and Effect forced:
 
 ### Charts load nothing
 
-A chart must be a Vega-Lite spec with inline data. The server rejects any
+A chart, and every ```vega-lite block of a doc, must be a Vega-Lite spec with inline data. The server rejects any
 non-Vega-Lite `$schema`, Vega's `marks`/`signals`, a `url` in any data source (recursive:
 layers, lookups, data arrays), and `usermeta.embedOptions`. The UI drops `usermeta`, forces
 `mode: "vega-lite"` and `actions: false`, and hands vega-embed a loader that refuses every load.

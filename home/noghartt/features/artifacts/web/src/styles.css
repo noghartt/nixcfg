@@ -641,6 +641,98 @@ textarea, input[type="text"] {
 @keyframes flash { 0% { box-shadow: 0 0 0 0 var(--accent); } 100% { box-shadow: 0 0 0 14px transparent; } }
 .flash { animation: flash 900ms ease-out 2; }
 
+/* ------------------------------------------------- figures inside a doc */
+
+.embed {
+  position: relative;
+  margin: 1.25rem 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.embed-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 2.25rem;
+  padding: 0.2rem 0.35rem 0.2rem 0.8rem;
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--raised);
+  font: 600 0.7rem/1.2 var(--sans);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.embed-toggle {
+  min-height: 28px;
+  padding: 0 0.6rem;
+  border: none;
+  background: transparent;
+  font: 500 0.8rem/1 var(--sans);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+.embed-toggle:hover:not(:disabled) { background: var(--panel); color: var(--fg); }
+/* The stage is the box a spot's point is a fraction of: the drawing itself, or the column for a chart that fills it. */
+.embed-stage { position: relative; width: fit-content; max-width: calc(100% - 2rem); margin: 0.9rem auto; }
+.embed-stage-fill, .embed-broken .embed-stage { width: auto; max-width: none; margin: 0.9rem 1rem; }
+.embed-canvas { position: relative; min-height: 2rem; overflow-x: auto; }
+.embed-canvas svg { display: block; max-width: 100%; height: auto; }
+.embed-drawing { position: absolute; top: 0; left: 0; right: 0; visibility: hidden; }
+.embed-error {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bad) 9%, transparent);
+  color: var(--fg);
+  font: 0.82rem/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.doc-body .embed-source {
+  margin: 0;
+  border: none;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.mark-el.embed { outline-offset: 2px; }
+
+/* ----------------------------------------------------------- dashboards */
+
+.doc.dashboard { max-width: 90rem; }
+.dashboard .doc-body { font-size: 1rem; }
+.dash-head { margin-bottom: 1.25rem; }
+.dash-head h1 { margin: 0 0 0.4rem; }
+.dash-head > :last-child { margin-bottom: 0; }
+.dash-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22.5rem), 1fr));
+  gap: 1rem;
+}
+.dash-card {
+  min-width: 0;
+  padding: 0.9rem 1.1rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+}
+.dash-wide { grid-column: 1 / -1; }
+.dash-card > h2 { margin: 0 0 0.6rem; font-size: 1.12rem; line-height: 1.3; }
+.dash-card > :last-child { margin-bottom: 0; }
+.dash-card .embed { margin: 0.6rem 0; }
+.dash-card table { margin: 0.5rem 0; }
+
+/* Phones: the column is narrow, so cards and figures give their padding back to the drawing. */
+@media (max-width: 699.98px) {
+  .dash-card { padding: 0.75rem 0.75rem 0.85rem; border-radius: var(--radius); }
+  .embed-stage { max-width: calc(100% - 1rem); margin: 0.6rem auto; }
+  .embed-stage-fill, .embed-broken .embed-stage { margin: 0.6rem 0.5rem; }
+  .embed-bar { padding-left: 0.65rem; }
+}
+
 /* -------------------------------------------------------------- figures */
 
 .figure { position: relative; display: block; max-width: 100%; margin: 0 auto; width: fit-content; }

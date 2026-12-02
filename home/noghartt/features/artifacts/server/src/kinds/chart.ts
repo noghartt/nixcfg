@@ -40,12 +40,45 @@ const datumText = (anchor: ChartAnchor): string =>
     .map(([field, value]) => `${field}=${formatValue(value)}`)
     .join(", ")
 
-/** `the mark where month=Mar, revenue=120`, or `a point at 40%,62% of the chart`. */
+/** `the bar where month=Mar, revenue=120` (`the mark` when the mark type is unknown), or `a point at 40%,62% of the chart`. */
 export const describeChartAnchor = (anchor: ChartAnchor): string => {
   const fields = datumText(anchor)
   return fields === ""
     ? `a point at ${percent(anchor.point.x)},${percent(anchor.point.y)} of the chart`
-    : `the mark where ${clip(fields, 120)}`
+    : `the ${anchor.mark ?? "mark"} where ${clip(fields, 120)}`
+}
+
+/** The same spot inside a doc's embedded chart: `the bar month=Mar, revenue=120`, or `a point at 40%,62%`. */
+export const chartPhrase = (anchor: ChartAnchor): string => {
+  const fields = datumText(anchor)
+  return fields === ""
+    ? `a point at ${percent(anchor.point.x)},${percent(anchor.point.y)}`
+    : `the ${anchor.mark ?? "mark"} ${clip(fields, 120)}`
+}
+
+export const chartQuote = (anchor: ChartAnchor): string => clip(datumText(anchor), 300)
+
+/**
+ * Why `source` is not a chart this server draws, or undefined: JSON holding a
+ * Vega-Lite spec (no raw Vega), inline data only, no embed options. `name`
+ * names the source in the message (the file, or a doc's block).
+ */
+export const chartProblem = (source: string, name: string): string | undefined => {
+  let spec: unknown
+  try {
+    spec = JSON.parse(source)
+  } catch (error) {
+    return `${name} is not JSON: ${error instanceof Error ? error.message : String(error)}`
+  }
+  if (!isObject(spec)) return `${name} must hold a Vega-Lite spec object`
+  if (spec.$schema !== undefined && (typeof spec.$schema !== "string" || !VEGA_LITE_SCHEMA.test(spec.$schema))) {
+    return `${name} is not Vega-Lite: $schema must be https://vega.github.io/schema/vega-lite/…`
+  }
+  if ("marks" in spec || "signals" in spec) return `${name} is a Vega spec, not a Vega-Lite one`
+  if (isObject(spec.usermeta) && "embedOptions" in spec.usermeta) return `${name}: usermeta.embedOptions is not allowed`
+  if (!compositions.some((key) => key in spec)) return `${name} has no mark, layer, concat, facet or repeat`
+  if (findUrlData(spec)) return `${name}: charts take inline data (data.values) for now, not data.url`
+  return undefined
 }
 
 export const chart: Kind<ChartAnchor> = {
@@ -55,22 +88,7 @@ export const chart: Kind<ChartAnchor> = {
   normalize: (files) => renameLone(files, canonical, [".json"]),
   validate: (files) => {
     const source = files[canonical]
-    if (source === undefined) return `a chart needs ${canonical} (or a single .json file)`
-    let spec: unknown
-    try {
-      spec = JSON.parse(source)
-    } catch (error) {
-      return `${canonical} is not JSON: ${error instanceof Error ? error.message : String(error)}`
-    }
-    if (!isObject(spec)) return `${canonical} must hold a Vega-Lite spec object`
-    if (spec.$schema !== undefined && (typeof spec.$schema !== "string" || !VEGA_LITE_SCHEMA.test(spec.$schema))) {
-      return "a chart is a Vega-Lite spec: $schema must be https://vega.github.io/schema/vega-lite/…"
-    }
-    if ("marks" in spec || "signals" in spec) return "a chart is a Vega-Lite spec, not a Vega spec"
-    if (isObject(spec.usermeta) && "embedOptions" in spec.usermeta) return "usermeta.embedOptions is not allowed"
-    if (!compositions.some((key) => key in spec)) return `${canonical} has no mark, layer, concat, facet or repeat`
-    if (findUrlData(spec)) return "charts take inline data (data.values) for now, not data.url"
-    return undefined
+    return source === undefined ? `a chart needs ${canonical} (or a single .json file)` : chartProblem(source, canonical)
   },
   read: (files) => {
     const source = files.get(canonical) ?? ""
@@ -81,5 +99,5 @@ export const chart: Kind<ChartAnchor> = {
     }
   },
   describe: describeChartAnchor,
-  quote: (anchor) => clip(datumText(anchor), 300)
+  quote: chartQuote
 }

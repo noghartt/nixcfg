@@ -2,7 +2,7 @@
 // blocks in order (headings included), so they are tested without a DOM: the
 // heading path above each block, a block's index among its peers, the label
 // shown while hovering, and re-anchoring a stored element after edits.
-import type { DocElementAnchor, ElementRole } from "../../../shared/src/Anchors.ts"
+import type { DocElementAnchor, DocEmbedAnchor, ElementRole, EmbedType } from "../../../shared/src/Anchors.ts"
 
 /** The blocks comment mode can pick, innermost first when nested (a cell before its row and table). */
 export const BLOCK_SELECTOR = "p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, table, tr, td, th, img"
@@ -10,6 +10,8 @@ export const BLOCK_SELECTOR = "p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, t
 export interface Block {
   readonly tag: string
   readonly text: string
+  /** An embedded figure: which kind (its role is then `diagram` or `chart`). */
+  readonly embed?: EmbedType | undefined
 }
 
 export interface BlockInfo extends Block {
@@ -50,7 +52,8 @@ export const indexAmong = (blocks: ReadonlyArray<BlockInfo>, at: number): number
   return index
 }
 
-export const roleOf = (tag: string): ElementRole => {
+export const roleOf = (tag: string, embed?: EmbedType): ElementRole => {
+  if (embed !== undefined) return embed === "mermaid" ? "diagram" : "chart"
   if (headingLevel(tag) !== undefined) return "heading"
   switch (tag) {
     case "li":
@@ -96,7 +99,7 @@ export const elementAnchor = (
   return {
     type: "element",
     tag: block.tag,
-    role: roleOf(block.tag),
+    role: roleOf(block.tag, block.embed),
     text: normalize(block.text).slice(0, 300),
     headingPath: block.headingPath.map(normalize),
     index: indexAmong(blocks, at),
@@ -122,4 +125,24 @@ export const findElement = (blocks: ReadonlyArray<BlockInfo>, anchor: DocElement
   return nearest(underHeading.filter(({ block }) => sameText(block))) ??
     nearest(peers.filter(({ block }) => sameText(block))) ??
     underHeading.find(({ at }) => indexAmong(blocks, at) === anchor.index)?.at
+}
+
+/** The embed's position among the embeds of its type under the same headings. */
+export const embedIndex = (blocks: ReadonlyArray<BlockInfo>, at: number): number => {
+  const block = blocks[at]
+  if (block?.embed === undefined) return 0
+  let index = 0
+  for (let i = 0; i < at; i++) {
+    const other = blocks[i]!
+    if (other.embed === block.embed && samePath(other.headingPath, block.headingPath)) index++
+  }
+  return index
+}
+
+/** Where an embed anchor's figure is now: the embed of its type at its index under the same headings. */
+export const findEmbed = (blocks: ReadonlyArray<BlockInfo>, anchor: Pick<DocEmbedAnchor, "embed" | "headingPath" | "index">): number | undefined => {
+  const at = blocks.findIndex((block, i) =>
+    block.embed === anchor.embed && samePath(block.headingPath, anchor.headingPath) && embedIndex(blocks, i) === anchor.index
+  )
+  return at < 0 ? undefined : at
 }

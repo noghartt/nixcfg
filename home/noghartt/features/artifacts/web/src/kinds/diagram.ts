@@ -5,19 +5,21 @@ import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import DOMPurify from "dompurify"
 import { Effect, Queue, Schema, Stream } from "effect"
-import type { DiagramAnchor } from "../../../shared/src/Anchors.ts"
+import type { DiagramAnchor, Point } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
 import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
 import { figureFrame } from "./figure.ts"
 import { pointIn } from "./figure.ts"
 
-const loadPele = () => import("pele")
+let loading: Promise<typeof import("pele")> | undefined
+export const loadPele = () => (loading ??= import("pele"))
 
 /** Pele escapes diagram text itself; DOMPurify (SVG profile) is the second fence. */
-const sanitizeSvg = (svg: string): DocumentFragment =>
+export const sanitizeSvg = (svg: string): DocumentFragment =>
   DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true }, RETURN_DOM_FRAGMENT: true })
 
-const ELEMENT = ".pele-node, .pele-edge, .pele-edge-label, .pele-cluster"
+/** What comment mode picks in a drawn diagram. */
+export const ELEMENT = ".pele-node, .pele-edge, .pele-edge-label, .pele-cluster"
 
 const textOf = (element: Element | null | undefined, selector: string): string =>
   element === null || element === undefined
@@ -36,6 +38,40 @@ export const edgeEnds = (id: string, labels: ReadonlyMap<string, string>): strin
   return undefined
 }
 
+const nouns = { node: "Node", edge: "Edge", cluster: "Group" } as const
+
+/** What a thread card or the hover label calls a diagram anchor: `Node 'Auth'`, `Edge 'Web → Auth'`, `Group 'Backend'`. */
+export const diagramLabel = (anchor: DiagramAnchor): string | undefined =>
+  anchor.label === undefined ? undefined : `${nouns[anchor.element ?? "node"]} '${anchor.label}'`
+
+/**
+ * The anchor of a Pele node, edge (or its label) or cluster drawn in
+ * `canvas`, at `point`, and its label: edges are named by their ends'
+ * labels and their own text.
+ */
+export const diagramHit = (canvas: Element, element: Element, point: Point): { anchor: DiagramAnchor; label: string } => {
+  const id = element.getAttribute("data-id") ?? undefined
+  const labels = new Map(
+    Array.from(canvas.querySelectorAll(".pele-node")).map((n) => [n.getAttribute("data-id") ?? "", textOf(n, ".pele-label")])
+  )
+  const at = (kind: "node" | "edge" | "cluster", name: string): { anchor: DiagramAnchor; label: string } => {
+    const anchor: DiagramAnchor = {
+      element: kind,
+      point,
+      ...(id === undefined ? {} : { nodeId: id }),
+      ...(name === "" ? {} : { label: name })
+    }
+    return { anchor, label: `${nouns[kind]} '${name}'` }
+  }
+  if (element.matches(".pele-cluster")) return at("cluster", textOf(element, ".pele-cluster-label") || id || "")
+  if (element.matches(".pele-edge, .pele-edge-label")) {
+    const ends = id === undefined ? undefined : edgeEnds(id, labels)
+    const text = id === undefined ? "" : textOf(canvas.querySelector(`.pele-edge-label[data-id="${CSS.escape(id)}"]`), "text")
+    return at("edge", [ends, text === "" ? undefined : `(${text})`].filter((part) => part !== undefined).join(" ") || id || "")
+  }
+  return at("node", textOf(element, ".pele-label") || id || "")
+}
+
 export const RenderDiagram = Mount.makeStream(
   "RenderDiagram",
   { args: { source: Schema.String, marks: Schema.Array(Mark), active: Schema.NullOr(Schema.String), commentMode: Schema.Boolean } },
@@ -51,27 +87,7 @@ export const RenderDiagram = Mount.makeStream(
       const targetOf = (element: Element, event: MouseEvent): Target => {
         const svg = frame.canvas.querySelector("svg")
         const point = pointIn((svg ?? frame.canvas).getBoundingClientRect(), event.clientX, event.clientY)
-        const id = element.getAttribute("data-id") ?? undefined
-        const labels = new Map(
-          Array.from(frame.canvas.querySelectorAll(".pele-node")).map((n) => [n.getAttribute("data-id") ?? "", textOf(n, ".pele-label")])
-        )
-        let anchor: DiagramAnchor
-        let label: string
-        if (element.matches(".pele-cluster")) {
-          const name = textOf(element, ".pele-cluster-label") || id || ""
-          anchor = { element: "cluster", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
-          label = `Group '${name}'`
-        } else if (element.matches(".pele-edge, .pele-edge-label")) {
-          const ends = id === undefined ? undefined : edgeEnds(id, labels)
-          const text = id === undefined ? "" : textOf(frame.canvas.querySelector(`.pele-edge-label[data-id="${CSS.escape(id)}"]`), "text")
-          const name = [ends, text === "" ? undefined : `(${text})`].filter((part) => part !== undefined).join(" ") || id || ""
-          anchor = { element: "edge", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
-          label = `Edge '${name}'`
-        } else {
-          const name = textOf(element, ".pele-label") || id || ""
-          anchor = { element: "node", point, ...(id === undefined ? {} : { nodeId: id }), ...(name === "" ? {} : { label: name }) }
-          label = `Node '${name}'`
-        }
+        const { anchor, label } = diagramHit(frame.canvas, element, point)
         return { anchor: anchor as unknown as Anchor, label, rect: frame.rectOf(element.getBoundingClientRect()) }
       }
       const elementAt = (target: EventTarget | null): Element | undefined => {

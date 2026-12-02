@@ -10,6 +10,16 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/artifacts**: docs that mix text, diagrams and charts. A doc's fenced ```mermaid blocks are drawn by
+  Pele and its ```vega-lite blocks by vega-embed, in place of their code, at full width, under a caption bar with a
+  "View source" toggle; a block that cannot be drawn shows its parser message in an error box. Charts without a width
+  fill the column and are drawn again when it resizes or the theme changes. On publish the server checks every
+  ```vega-lite block with the chart kind's rules (Vega-Lite only, inline data, no embed options) and answers 400 naming
+  the block's line. `layout: dashboard` in the frontmatter draws the H1 and its text as a header over a responsive grid
+  of H2 cards (`{.wide}` at the end of an H2 spans the row). Comment mode and pins work inside the figures: a new doc
+  anchor `{type: "embed", embed, headingPath, index, inner}` (described as "the node 'Auth service' in the diagram under
+  'Q3 plan › Architecture'"), and a whole figure is an element anchor with role `diagram` or `chart`. Chart anchors
+  name their mark (`mark: "bar"`). The server reads Markdown with marked, now a runtime dependency (no new package).
 - **home/noghartt/artifacts**: Phase 0 of the self-hosted artifacts server (`artifacts serve`, every host): Protocol v0 as one
   Effect `HttpApi` shared by server and UI, `node:sqlite` metadata with sha256 blobs and versions with compare-and-swap,
   a claim/lease delivery queue whose long-polls wake as soon as work is queued, threads, chat and per-artifact SSE,

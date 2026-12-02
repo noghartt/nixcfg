@@ -1,57 +1,68 @@
-// `doc`: Markdown rendered as an island (marked + DOMPurify, raw HTML shown as
-// text). A text selection becomes a TextQuote anchor; in comment mode the block
-// under the pointer is outlined and a click anchors to it. Commented text is
-// highlighted with the CSS Custom Highlight API, commented blocks get a tinted
-// outline, and every comment gets a numbered badge in the right margin.
+// `doc`: Markdown rendered as an island (markdown.ts: marked + DOMPurify, raw
+// HTML shown as text), its ```mermaid and ```vega-lite blocks drawn as
+// figures (embeds.ts), laid out as a dashboard on request (dashboard.ts). A
+// text selection becomes a TextQuote anchor over the prose (figures are not
+// part of it); in comment mode the block under the pointer is outlined and a
+// click anchors to it, and inside a figure the node, edge, group or chart mark
+// under the pointer. Commented text is highlighted with the CSS Custom
+// Highlight API, commented blocks get a tinted outline and a numbered badge in
+// the right margin, and comments inside figures a numbered pin at their spot.
 import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
-import DOMPurify from "dompurify"
-import { Marked } from "marked"
 import { Effect, Queue, Schema, Stream } from "effect"
-import { type DocAnchor, type DocElementAnchor, isElementAnchor } from "../../../shared/src/Anchors.ts"
+import {
+  type ChartAnchor,
+  type DiagramAnchor,
+  type DocAnchor,
+  type DocElementAnchor,
+  type DocEmbedAnchor,
+  isElementAnchor,
+  isEmbedAnchor
+} from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
 import { toContent } from "../float/place.ts"
 import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
-import { BLOCK_SELECTOR, chipLabel, elementAnchor, findElement, normalize, withPaths } from "./docElements.ts"
+import { chartLabel } from "./chart.ts"
+import { layoutDashboard } from "./dashboard.ts"
+import { diagramLabel } from "./diagram.ts"
+import {
+  BLOCK_SELECTOR,
+  chipLabel,
+  elementAnchor,
+  embedIndex,
+  findElement,
+  findEmbed,
+  normalize,
+  withPaths
+} from "./docElements.ts"
+import { buildEmbed, type Embed, type EmbedHit } from "./embeds.ts"
+import { renderDocument } from "./markdown.ts"
 import { findQuote, type Heading, quoteAnchor, shortQuote } from "./textQuote.ts"
 
-const escapeHtml = (text: string): string =>
-  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
-
-const marked = new Marked({
-  gfm: true,
-  async: false,
-  // Raw HTML in an agent's Markdown shows as text, never as markup.
-  renderer: { html: ({ text }) => escapeHtml(text) }
-})
-
-let hooked = false
-/** Markdown to sanitized HTML: GFM, no raw HTML, links open elsewhere. */
-export const renderMarkdown = (markdown: string): string => {
-  if (!hooked) {
-    hooked = true
-    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-      if (node.tagName === "A" && node.getAttribute("href") !== null) {
-        node.setAttribute("target", "_blank")
-        node.setAttribute("rel", "noopener noreferrer")
-      }
-    })
+/** The prose's text nodes, in order: a figure's labels and source are not part of the text. */
+const textNodes = (root: Node): Array<Text> => {
+  const nodes: Array<Text> = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    if ((node.parentElement?.closest(".embed") ?? null) === null) nodes.push(node as Text)
   }
-  const body = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
-  const html = marked.parse(body) as string
-  return DOMPurify.sanitize(html, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ["style", "form", "button", "textarea", "select", "iframe"],
-    FORBID_ATTR: ["style"]
-  })
+  return nodes
 }
 
-/** Text offset of a DOM position within `root`'s text content. */
+const proseText = (root: Node): string => textNodes(root).map((node) => node.data).join("")
+
+/** Text offset of a DOM position within `root`'s prose. */
 const offsetOf = (root: Node, container: Node, offset: number): number => {
-  const range = document.createRange()
-  range.setStart(root, 0)
-  range.setEnd(container, offset)
-  return range.toString().length
+  const point = document.createRange()
+  point.setStart(container, offset)
+  let position = 0
+  for (const node of textNodes(root)) {
+    if (node === container) return position + Math.min(offset, node.data.length)
+    // A text node starting at or after the point ends the count; one starting before it lies wholly before it.
+    if (point.comparePoint(node, 0) >= 0) return position
+    position += node.data.length
+  }
+  return position
 }
 
 const headingsOf = (root: HTMLElement): Array<Heading> =>
@@ -61,13 +72,12 @@ const headingsOf = (root: HTMLElement): Array<Heading> =>
     offset: offsetOf(root, heading, 0)
   }))
 
-/** A DOM Range over `root`'s text content from `start` to `end`. */
+/** A DOM Range over `root`'s prose from `start` to `end`. */
 const rangeAt = (root: Node, start: number, end: number): Range | undefined => {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   const range = document.createRange()
   let position = 0
   let started = false
-  for (let node = walker.nextNode() as Text | null; node !== null; node = walker.nextNode() as Text | null) {
+  for (const node of textNodes(root)) {
     const length = node.data.length
     if (!started && start < position + length) {
       range.setStart(node, start - position)
@@ -88,10 +98,17 @@ const supportsHighlights = (): boolean =>
 const lastHeading = (path: ReadonlyArray<string> | undefined): string =>
   path === undefined || path.length === 0 ? "" : `› ${path[path.length - 1]} · `
 
-/** What a thread card and a quote chip call a doc anchor: `› Intro · 'Revenue grows 40%'`. */
+/** What the hover label and a card call the spot inside a figure: `Node 'Auth'`, `Bar month=Mar, revenue=120`. */
+const embedLabel = (anchor: DocEmbedAnchor): string =>
+  (anchor.embed === "mermaid" ? diagramLabel(anchor.inner) : chartLabel(anchor.inner)) ??
+    (anchor.embed === "mermaid" ? "Diagram" : "Chart")
+
+/** What a thread card and a quote chip call a doc anchor: `› Intro · 'Revenue grows 40%'`, `› Flow · Node 'Auth'`. */
 export const docAnchorLabel = (anchor: DocAnchor): string =>
   isElementAnchor(anchor)
     ? `${lastHeading(anchor.headingPath)}${chipLabel(anchor)}${anchor.text === "" ? "" : ` '${shortQuote(anchor.text, 48)}'`}`
+    : isEmbedAnchor(anchor)
+    ? `${lastHeading(anchor.headingPath)}${embedLabel(anchor)}`
     : `${lastHeading(anchor.headingPath)}'${shortQuote(anchor.exact, 60)}'`
 
 /** A table cell's or row's row number (1-based, header row included) and its column header. */
@@ -119,7 +136,9 @@ export const RenderDoc = Mount.makeStream(
       markdown: Schema.String,
       marks: Schema.Array(Mark),
       active: Schema.NullOr(Schema.String),
-      commentMode: Schema.Boolean
+      commentMode: Schema.Boolean,
+      /** The chosen theme (not the OS's): embedded charts draw again when it changes. */
+      dark: Schema.Boolean
     }
   },
   (node: HTMLElement, _args, changes) =>
@@ -136,15 +155,26 @@ export const RenderDoc = Mount.makeStream(
       let marks: ReadonlyArray<Mark> = []
       let active: string | null = null
       let commentMode = false
+      let dark: boolean | undefined
       let resolved: Array<Resolved> = []
-      let hovered: HTMLElement | undefined
+      let hovered: unknown
+      let embeds = new Map<Element, Embed>()
 
-      const blocks = () => Array.from(body.querySelectorAll<HTMLElement>(BLOCK_SELECTOR))
+      /** The blocks comment mode picks, figures included as one block each (not what is inside them). */
+      const blocks = () =>
+        Array.from(body.querySelectorAll<HTMLElement>(`${BLOCK_SELECTOR}, figure.embed`)).filter((element) =>
+          embeds.has(element) || element.closest(".embed") === null
+        )
       const infos = (elements: ReadonlyArray<HTMLElement>) =>
-        withPaths(elements.map((element) => ({
-          tag: element.tagName.toLowerCase(),
-          text: element.tagName === "IMG" ? element.getAttribute("alt") ?? "" : element.textContent ?? ""
-        })))
+        withPaths(elements.map((element) => {
+          const embed = embeds.get(element)
+          return embed !== undefined
+            ? { tag: "figure", text: embed.text, embed: embed.type }
+            : {
+              tag: element.tagName.toLowerCase(),
+              text: element.tagName === "IMG" ? element.getAttribute("alt") ?? "" : element.textContent ?? ""
+            }
+        }))
 
       const targetOf = (element: HTMLElement): Target => {
         const elements = blocks()
@@ -153,9 +183,39 @@ export const RenderDoc = Mount.makeStream(
         return { anchor: anchor as unknown as Anchor, label, rect: toContent(element.getBoundingClientRect(), scroller()) }
       }
 
+      /** A spot inside a figure: the figure found by its headings, type and index, and the standalone kind's anchor. */
+      const embedTarget = (figure: HTMLElement, embed: Embed, hit: EmbedHit): Target => {
+        const elements = blocks()
+        const blockInfos = infos(elements)
+        const at = elements.indexOf(figure)
+        const anchor = {
+          type: "embed",
+          embed: embed.type,
+          headingPath: (blockInfos[at]?.headingPath ?? []).map(normalize),
+          index: embedIndex(blockInfos, at),
+          inner: hit.inner
+        } as DocEmbedAnchor
+        return { anchor: anchor as unknown as Anchor, label: hit.label, rect: toContent(hit.box, scroller()) }
+      }
+
+      /** What comment mode points at under `target`: a spot in a figure, a whole figure, or a block. */
+      const pointedAt = (target: EventTarget | null, event: MouseEvent): { key: unknown; target: () => Target } | undefined => {
+        if (!(target instanceof Element) || !body.contains(target)) return undefined
+        const figure = target.closest<HTMLElement>("figure.embed")
+        const embed = figure === null ? undefined : embeds.get(figure)
+        if (figure !== null && embed !== undefined) {
+          const hit = embed.hit(target, event)
+          return hit === undefined
+            ? { key: figure, target: () => targetOf(figure) }
+            : { key: hit.key, target: () => embedTarget(figure, embed, hit) }
+        }
+        const element = blockAt(target)
+        return element === undefined ? undefined : { key: element, target: () => targetOf(element) }
+      }
+
       /** Where each mark is now, its highlight or outline, and its badge in the margin. */
       const paint = () => {
-        const text = body.textContent ?? ""
+        const text = proseText(body)
         const elements = blocks()
         const blockInfos = infos(elements)
         for (const element of body.querySelectorAll("[data-mark-el]")) {
@@ -163,9 +223,14 @@ export const RenderDoc = Mount.makeStream(
           element.classList.remove("mark-el", "mark-el-active")
         }
         resolved = []
+        const pinned = new Map<Embed, Array<{ mark: Mark; inner: DiagramAnchor | ChartAnchor }>>()
         for (const mark of marks) {
           const anchor = mark.anchor as unknown as DocAnchor
-          if (isElementAnchor(anchor)) {
+          if (isEmbedAnchor(anchor)) {
+            const at = findEmbed(blockInfos, anchor)
+            const embed = at === undefined ? undefined : embeds.get(elements[at]!)
+            if (embed !== undefined) pinned.set(embed, [...(pinned.get(embed) ?? []), { mark, inner: anchor.inner }])
+          } else if (isElementAnchor(anchor)) {
             const at = findElement(blockInfos, anchor as DocElementAnchor)
             const element = at === undefined ? undefined : elements[at]
             if (element === undefined) continue
@@ -207,6 +272,7 @@ export const RenderDoc = Mount.makeStream(
             return badge
           })
         margin.replaceChildren(...badges)
+        for (const embed of embeds.values()) embed.paintPins(pinned.get(embed) ?? [], active)
       }
 
       const textTarget = (): Target | undefined => {
@@ -214,7 +280,7 @@ export const RenderDoc = Mount.makeStream(
         if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return undefined
         const range = selection.getRangeAt(0)
         if (!body.contains(range.commonAncestorContainer)) return undefined
-        const text = body.textContent ?? ""
+        const text = proseText(body)
         const start = offsetOf(body, range.startContainer, range.startOffset)
         const end = offsetOf(body, range.endContainer, range.endOffset)
         const anchor = quoteAnchor(text, start, end, headingsOf(body))
@@ -226,8 +292,7 @@ export const RenderDoc = Mount.makeStream(
         }
       }
 
-      const blockAt = (target: EventTarget | null): HTMLElement | undefined => {
-        if (!(target instanceof Element) || !body.contains(target)) return undefined
+      const blockAt = (target: Element): HTMLElement | undefined => {
         const element = target.closest<HTMLElement>(BLOCK_SELECTOR)
         return element !== null && body.contains(element) ? element : undefined
       }
@@ -249,10 +314,10 @@ export const RenderDoc = Mount.makeStream(
       }
       const onPointerMove = (event: PointerEvent) => {
         if (!commentMode) return
-        const element = blockAt(event.target)
-        if (element === hovered) return
-        hovered = element
-        send(element === undefined ? { _tag: "Unhovered" } : { _tag: "Hovered", target: targetOf(element) })
+        const pointed = pointedAt(event.target, event)
+        if (pointed?.key === hovered) return
+        hovered = pointed?.key
+        send(pointed === undefined ? { _tag: "Unhovered" } : { _tag: "Hovered", target: pointed.target() })
       }
       const onPointerLeave = () => {
         if (!commentMode || hovered === undefined) return
@@ -273,8 +338,8 @@ export const RenderDoc = Mount.makeStream(
         // In comment mode a click picks the block; links and the rest stay inert.
         event.preventDefault()
         event.stopPropagation()
-        const element = blockAt(event.target)
-        if (element !== undefined) send({ _tag: "Picked", target: targetOf(element) })
+        const pointed = pointedAt(event.target, event)
+        if (pointed !== undefined) send({ _tag: "Picked", target: pointed.target() })
       }
       const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => paint())
 
@@ -296,6 +361,7 @@ export const RenderDoc = Mount.makeStream(
             node.removeEventListener("click", onClick, true)
             observer?.disconnect()
             clearTimeout(settle)
+            for (const embed of embeds.values()) embed.dispose()
             if (supportsHighlights()) {
               CSS.highlights.delete("artifact-comment")
               CSS.highlights.delete("artifact-comment-active")
@@ -306,7 +372,23 @@ export const RenderDoc = Mount.makeStream(
         Effect.sync(() => {
           if (args.markdown !== rendered) {
             rendered = args.markdown
-            body.innerHTML = renderMarkdown(args.markdown)
+            for (const embed of embeds.values()) embed.dispose()
+            const doc = renderDocument(args.markdown)
+            body.innerHTML = doc.html
+            node.classList.toggle("dashboard", doc.layout === "dashboard")
+            if (doc.layout === "dashboard") layoutDashboard(body)
+            embeds = new Map(
+              Array.from(body.querySelectorAll<HTMLElement>("figure[data-embed-at]")).flatMap((figure) => {
+                const source = doc.embeds[Number(figure.dataset.embedAt)]
+                return source === undefined ? [] : [[figure, buildEmbed(figure, source.type, source.source)] as const]
+              })
+            )
+            for (const embed of embeds.values()) void embed.draw(args.dark)
+            dark = args.dark
+            hovered = undefined
+          } else if (args.dark !== dark) {
+            dark = args.dark
+            for (const embed of embeds.values()) void embed.draw(args.dark)
           }
           marks = args.marks
           active = args.active
@@ -329,6 +411,7 @@ export const DocView = <M>(h: Html.H<M>, props: KindViewProps, toMessage: (event
         markdown: props.text,
         marks: props.marks,
         active: props.active,
-        commentMode: props.commentMode
+        commentMode: props.commentMode,
+        dark: props.dark
       }).pipe(Mount.map(toMessage))
     )

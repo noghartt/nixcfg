@@ -2,11 +2,11 @@
 // one view per kind, each a mount island fed the canonical file's text, and
 // how each kind names its anchors on cards and chips.
 import type { Html } from "@effect/ui/html"
-import type { DiagramAnchor, DocAnchor } from "../../../shared/src/Anchors.ts"
+import type { ChartAnchor, DiagramAnchor, DocAnchor } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
 import type { KindViewProps, ViewEvent } from "../domain/Selection.ts"
-import { ChartView } from "./chart.ts"
-import { DiagramView } from "./diagram.ts"
+import { ChartView, chartLabel } from "./chart.ts"
+import { DiagramView, diagramLabel } from "./diagram.ts"
 import { DocView, docAnchorLabel } from "./doc.ts"
 import { percent } from "./figure.ts"
 
@@ -33,18 +33,15 @@ export const anchorLabel = (kind: string, anchor: Anchor | null, where: string |
   if (anchor === null) return where ?? "comment"
   switch (kind) {
     case "doc":
-      return typeof anchor.exact === "string" || anchor.type === "element"
+      return typeof anchor.exact === "string" || anchor.type === "element" || anchor.type === "embed"
         ? docAnchorLabel(anchor as unknown as DocAnchor)
         : where ?? "comment"
-    case "diagram": {
-      const diagram = anchor as unknown as DiagramAnchor
-      const noun = { node: "Node", edge: "Edge", cluster: "Group" }[diagram.element ?? "node"]
-      return diagram.label !== undefined ? `${noun} '${diagram.label}'` : pointLabel(anchor) ?? where ?? "comment"
-    }
+    case "diagram":
+      return diagramLabel(anchor as unknown as DiagramAnchor) ?? pointLabel(anchor) ?? where ?? "comment"
     case "chart": {
       const datum = anchor.datum
       return typeof datum === "object" && datum !== null && !Array.isArray(datum)
-        ? `Mark ${Object.entries(datum).map(([field, value]) => `${field}=${String(value)}`).join(", ")}`
+        ? chartLabel(anchor as unknown as ChartAnchor) ?? "comment"
         : pointLabel(anchor) ?? where ?? "comment"
     }
     default:

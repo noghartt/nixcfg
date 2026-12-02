@@ -40,7 +40,7 @@ buildNpmPackage {
   };
 
   nodejs = nodejs_24;
-  npmDepsHash = "sha256-8GDuMJuzXGNiaQW2WQVBxqVXO4v05bSEIqaxSTHQh0k=";
+  npmDepsHash = "sha256-yUAd8meWM6jkfWjxxWvFoL7kljvDDmC9WFrRJ71NP6A=";
   # Effect UI's snapshots and @effect/platform-node declare peers that npm would
   # otherwise try to resolve (redis); the lock was made the same way (.npmrc).
   npmFlags = [ "--legacy-peer-deps" ];

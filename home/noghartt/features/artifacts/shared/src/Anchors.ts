@@ -11,6 +11,35 @@ export const Point = Schema.Struct({
 })
 export type Point = typeof Point.Type
 
+/** What a diagram comment points at: a node (the default), an edge or a cluster (subgraph). */
+export const DiagramElement = Schema.Literals(["node", "edge", "cluster"])
+
+/**
+ * `diagram`: the Pele element under the click when there is one (`nodeId` is
+ * its Pele id, `element` its type, `label` its text), and always the point.
+ */
+export const DiagramAnchor = Schema.Struct({
+  element: Schema.optionalKey(DiagramElement),
+  nodeId: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.String),
+  point: Point
+})
+export type DiagramAnchor = typeof DiagramAnchor.Type
+
+export const DatumValue = Schema.Union([Schema.String, Schema.Number, Schema.Boolean, Schema.Null])
+
+/** What a chart mark is, in words (Vega's mark type: `rect` is a bar, `symbol` a point, `arc` a slice). */
+export const ChartMark = Schema.Literals(["bar", "point", "line", "area", "slice", "rule", "label", "trail", "image", "mark"])
+export type ChartMark = typeof ChartMark.Type
+
+/** `chart`: the clicked point, and the fields of the mark's datum (and what the mark is) when a mark was hit. */
+export const ChartAnchor = Schema.Struct({
+  point: Point,
+  datum: Schema.optionalKey(Schema.Record(Schema.String, DatumValue)),
+  mark: Schema.optionalKey(ChartMark)
+})
+export type ChartAnchor = typeof ChartAnchor.Type
+
 /**
  * `doc`, a text selection: a W3C TextQuote selector over the rendered text, plus
  * the headings above it. Anchors stored before `type` existed have none and
@@ -35,7 +64,9 @@ export const ElementRole = Schema.Literals([
   "table row",
   "table cell",
   "image",
-  "quote"
+  "quote",
+  "diagram",
+  "chart"
 ])
 export type ElementRole = typeof ElementRole.Type
 
@@ -58,34 +89,36 @@ export const DocElementAnchor = Schema.Struct({
 })
 export type DocElementAnchor = typeof DocElementAnchor.Type
 
-export const DocAnchor = Schema.Union([DocElementAnchor, DocTextAnchor])
+/** The blocks a doc draws instead of showing their code: fenced ```mermaid and ```vega-lite. */
+export const EmbedType = Schema.Literals(["mermaid", "vega-lite"])
+export type EmbedType = typeof EmbedType.Type
+
+const embedPlace = {
+  type: Schema.Literal("embed"),
+  headingPath: Schema.Array(Schema.String),
+  /** The embed's position among the embeds of its type under those headings. */
+  index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+}
+
+/**
+ * `doc`, a spot inside an embedded block (comment mode): the block found
+ * again by the headings above it, its type and `index`, and inside it the
+ * anchor the standalone kind would make (a diagram's node, edge or group, a
+ * chart's mark).
+ */
+export const DocEmbedAnchor = Schema.Union([
+  Schema.Struct({ ...embedPlace, embed: Schema.Literal("mermaid"), inner: DiagramAnchor }),
+  Schema.Struct({ ...embedPlace, embed: Schema.Literal("vega-lite"), inner: ChartAnchor })
+])
+export type DocEmbedAnchor = typeof DocEmbedAnchor.Type
+
+export const DocAnchor = Schema.Union([DocElementAnchor, DocEmbedAnchor, DocTextAnchor])
 export type DocAnchor = typeof DocAnchor.Type
 
 export const isElementAnchor = (anchor: DocAnchor): anchor is DocElementAnchor => anchor.type === "element"
-
-/** What a diagram comment points at: a node (the default), an edge or a cluster (subgraph). */
-export const DiagramElement = Schema.Literals(["node", "edge", "cluster"])
-
-/**
- * `diagram`: the Pele element under the click when there is one (`nodeId` is
- * its Pele id, `element` its type, `label` its text), and always the point.
- */
-export const DiagramAnchor = Schema.Struct({
-  element: Schema.optionalKey(DiagramElement),
-  nodeId: Schema.optionalKey(Schema.String),
-  label: Schema.optionalKey(Schema.String),
-  point: Point
-})
-export type DiagramAnchor = typeof DiagramAnchor.Type
-
-export const DatumValue = Schema.Union([Schema.String, Schema.Number, Schema.Boolean, Schema.Null])
-
-/** `chart`: the clicked point, and the fields of the mark's datum when a mark was hit. */
-export const ChartAnchor = Schema.Struct({
-  point: Point,
-  datum: Schema.optionalKey(Schema.Record(Schema.String, DatumValue))
-})
-export type ChartAnchor = typeof ChartAnchor.Type
+export const isEmbedAnchor = (anchor: DocAnchor): anchor is DocEmbedAnchor => anchor.type === "embed"
+export const isTextAnchor = (anchor: DocAnchor): anchor is DocTextAnchor =>
+  anchor.type === undefined || anchor.type === "text"
 
 export const anchorSchemas = {
   doc: DocAnchor,

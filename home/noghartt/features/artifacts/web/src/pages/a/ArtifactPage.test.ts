@@ -84,7 +84,7 @@ const listItem: Target = {
   rect: { x: 40, y: 120, width: 600, height: 26 }
 }
 
-const doc = (commentMode: boolean) => RenderDoc({ markdown, marks: [], active: null, commentMode })
+const doc = (commentMode: boolean) => RenderDoc({ markdown, marks: [], active: null, commentMode, dark: false })
 
 /** The page loaded on the head version, its mounts acknowledged. */
 const loaded = Effect.gen(function*() {
@@ -250,6 +250,65 @@ describe("ArtifactPage", () => {
         .expectMount(drawn(true))
         .props({ slug: "revenue", theme: "light" })
         .expectMount(drawn(false))
+    }))
+
+  it.effect("scene: in a doc's figures, comment mode labels a chart mark and a diagram node; a pick comments on the node", () =>
+    Effect.gen(function*() {
+      const dashboard = "---\nlayout: dashboard\n---\n# Ops\n\n## Numbers\n\n```vega-lite\n{}\n```\n\n## Architecture\n\n```mermaid\nflowchart LR\n  auth[Auth service]\n```\n"
+      const drawn = (commentMode: boolean, dark: boolean) =>
+        RenderDoc({ markdown: dashboard, marks: [], active: null, commentMode, dark })
+      const bar: Target = {
+        anchor: {
+          type: "embed",
+          embed: "vega-lite",
+          headingPath: ["Ops", "Numbers"],
+          index: 0,
+          inner: { point: { x: 0.8, y: 0.3 }, mark: "bar", datum: { month: "Mar", revenue: 120 } }
+        },
+        label: "Bar month=Mar, revenue=120",
+        rect: { x: 300, y: 200, width: 40, height: 120 }
+      }
+      const node: Target = {
+        anchor: {
+          type: "embed",
+          embed: "mermaid",
+          headingPath: ["Ops", "Architecture"],
+          index: 0,
+          inner: { element: "node", nodeId: "auth", label: "Auth service", point: { x: 0.5, y: 0.5 } }
+        },
+        label: "Node 'Auth service'",
+        rect: { x: 80, y: 500, width: 120, height: 40 }
+      }
+      const s = yield* HtmlScene.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
+      s.loaded("state", view)
+        .loaded("file", dashboard)
+        .mounted(WatchLayout, "wide")
+        .mounted(RestoreSidebar, false)
+        .expectMount(ResizeColumn())
+        .expectMount(drawn(false, false))
+        // The figures follow the app's theme: the doc's mount gets it.
+        .props({ slug: "q3-plan", theme: "dark" })
+        .expectMount(drawn(false, true))
+        .click(HtmlLocator.role("button", { name: "Comment" }))
+        .expectMount(drawn(true, true))
+        .mounted(RenderDoc, { _tag: "Hovered", target: bar })
+        .expect(HtmlLocator.role("status")).toHaveText("Bar month=Mar, revenue=120")
+        .expectMount(Float({ anchor: bar.rect, side: "cover", sheet: false }))
+        .expectMount(Float({ anchor: bar.rect, side: "top", sheet: false }))
+        .mounted(RenderDoc, { _tag: "Hovered", target: node })
+        .expect(HtmlLocator.role("status")).toHaveText("Node 'Auth service'")
+        .expectMount(Float({ anchor: node.rect, side: "cover", sheet: false }))
+        .expectMount(Float({ anchor: node.rect, side: "top", sheet: false }))
+        .mounted(RenderDoc, { _tag: "Picked", target: node })
+        .expectExact(FocusComment)
+        .resolve(FocusComment, { found: true })
+        .expect(Locator.text("Node 'Auth service'")).toExist()
+        .expectMount(Float({ anchor: node.rect, side: "bottom", sheet: true }))
+        .type(HtmlLocator.role("textbox", { name: "Comment" }), "shared DB?")
+        .submit(HtmlLocator.role("textbox", { name: "Comment" }))
+        .expectExact(CreateThread.make({ artifactId: "ar_1", version: 2, anchor: node.anchor, body: "shared DB?", send: false }))
+        .resolve(CreateThread, ArtifactPageMessage.SucceededCreateThread({ threadId: "th_1" }))
+        .expect(HtmlLocator.role("form", { name: "New comment" })).toBeAbsent()
     }))
 
   it.effect("story: versions step back and forward, and the latest follows the head", () =>

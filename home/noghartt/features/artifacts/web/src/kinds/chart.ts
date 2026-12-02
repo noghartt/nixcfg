@@ -1,14 +1,15 @@
-// `chart`: a Vega-Lite spec drawn by vega-embed (loaded on demand, expressions
-// run by vega-interpreter so the page needs no eval). In comment mode the mark
-// under the pointer is outlined and a click anchors to its point and datum.
+// `chart`: a Vega-Lite spec drawn by vega-embed (vega.ts). In comment mode the
+// mark under the pointer is outlined and a click anchors to its point, datum
+// and mark type. A doc's embedded charts name their marks the same way.
 import { Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import { Effect, Queue, Schema, Stream } from "effect"
-import type { ChartAnchor } from "../../../shared/src/Anchors.ts"
+import type { ChartAnchor, ChartMark, Point } from "../../../shared/src/Anchors.ts"
 import type { Anchor } from "../../../shared/src/Domain.ts"
 import { type KindViewProps, Mark, type Target, type ViewEvent } from "../domain/Selection.ts"
-import { chartSpec, denyLoader } from "./chartSpec.ts"
+import { chartSpec } from "./chartSpec.ts"
 import { figureFrame, pointIn } from "./figure.ts"
+import { drawVegaLite } from "./vega.ts"
 
 type Datum = Record<string, string | number | boolean | null>
 
@@ -32,24 +33,39 @@ export const datumOf = (value: unknown): Datum | undefined => {
   return Object.keys(datum).length === 0 ? undefined : datum
 }
 
-const markNames: Record<string, string> = {
-  rect: "Bar",
-  symbol: "Point",
-  line: "Line",
-  area: "Area",
-  arc: "Slice",
-  rule: "Rule",
-  text: "Label",
-  trail: "Trail",
-  image: "Image"
+const markNames: Record<string, ChartMark> = {
+  rect: "bar",
+  symbol: "point",
+  line: "line",
+  area: "area",
+  arc: "slice",
+  rule: "rule",
+  text: "label",
+  trail: "trail",
+  image: "image"
 }
 
 const fieldsText = (datum: Datum): string =>
   Object.entries(datum).map(([field, value]) => `${field}=${String(value)}`).join(", ")
 
-interface VegaItem {
+const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1)
+
+/** What a thread card or the hover label calls a chart anchor: `Bar month=Mar, revenue=120`. */
+export const chartLabel = (anchor: Pick<ChartAnchor, "datum" | "mark">): string | undefined =>
+  anchor.datum === undefined ? undefined : `${capital(anchor.mark ?? "mark")} ${fieldsText(anchor.datum)}`
+
+/** A Vega scenegraph item, as vega-embed's events and its SVG elements' `__data__` carry it. */
+export interface VegaItem {
   readonly datum?: unknown
-  readonly mark?: { readonly marktype?: string }
+  readonly mark?: { readonly marktype?: string; readonly role?: string }
+}
+
+/** The chart anchor of a mark at `point`, and its label; undefined for an item with no datum of its own. */
+export const chartHit = (item: VegaItem, point: Point): { anchor: ChartAnchor; label: string } | undefined => {
+  const datum = datumOf(item.datum)
+  if (datum === undefined) return undefined
+  const anchor: ChartAnchor = { point, datum, mark: markNames[item.mark?.marktype ?? ""] ?? "mark" }
+  return { anchor, label: chartLabel(anchor)! }
 }
 
 export const RenderChart = Mount.makeStream(
@@ -67,9 +83,6 @@ export const RenderChart = Mount.makeStream(
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
       const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
-      const [{ default: embed }, { expressionInterpreter }] = yield* Effect.promise(() =>
-        Promise.all([import("vega-embed"), import("vega-interpreter")])
-      )
       const frame = figureFrame(node)
       let spec: string | undefined
       let dark: boolean | undefined
@@ -78,12 +91,10 @@ export const RenderChart = Mount.makeStream(
       let hovered: unknown
 
       const targetOf = (item: VegaItem, element: Element | null, event: MouseEvent): Target | undefined => {
-        const datum = datumOf(item.datum)
-        if (datum === undefined) return undefined
-        const anchor: ChartAnchor = { point: pointIn(frame.canvas.getBoundingClientRect(), event.clientX, event.clientY), datum }
-        const noun = markNames[item.mark?.marktype ?? ""] ?? "Mark"
+        const hit = chartHit(item, pointIn(frame.canvas.getBoundingClientRect(), event.clientX, event.clientY))
+        if (hit === undefined) return undefined
         const box = element?.getBoundingClientRect() ?? new DOMRect(event.clientX - 6, event.clientY - 6, 12, 12)
-        return { anchor: anchor as unknown as Anchor, label: `${noun} ${fieldsText(datum)}`, rect: frame.rectOf(box) }
+        return { anchor: hit.anchor as unknown as Anchor, label: hit.label, rect: frame.rectOf(box) }
       }
       const onClick = (event: MouseEvent) => {
         const pin = frame.pinClick(event)
@@ -102,19 +113,7 @@ export const RenderChart = Mount.makeStream(
           finalize?.()
           finalize = undefined
           try {
-            const result = await embed(frame.canvas, chartSpec(source), {
-              // Forced, whatever the spec says: Vega-Lite only, no actions menu, no loading.
-              mode: "vega-lite",
-              loader: denyLoader,
-              actions: false,
-              renderer: "svg",
-              ast: true,
-              expr: expressionInterpreter,
-              defaultStyle: false,
-              tooltip: false,
-              ...(darkTheme ? { theme: "dark" as const } : {}),
-              config: { background: "transparent" }
-            })
+            const result = await drawVegaLite(frame.canvas, chartSpec(source), darkTheme)
             finalize = result.finalize
             result.view.addEventListener("mouseover", (event, item) => {
               if (!commentMode) return

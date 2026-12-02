@@ -1,14 +1,21 @@
-// `doc`: Markdown in index.md, rendered in the browser. A comment anchors to a
-// text selection (W3C TextQuote plus the headings above it) or, in comment
-// mode, to a whole block: a paragraph, heading, list item, table, cell, code
-// block, image or quote.
+// `doc`: Markdown in index.md, rendered in the browser, with fenced
+// ```mermaid and ```vega-lite blocks drawn as figures (embeds.ts). A comment
+// anchors to a text selection (W3C TextQuote plus the headings above it) or,
+// in comment mode, to a whole block (a paragraph, heading, list item, table,
+// cell, code block, image, quote, diagram or chart) or to a spot inside an
+// embedded figure (a node, an edge, a group, a chart's mark).
 import {
   canonicalFile,
   DocAnchor,
   type DocElementAnchor,
+  type DocEmbedAnchor,
   type DocTextAnchor,
-  isElementAnchor
+  isElementAnchor,
+  isEmbedAnchor
 } from "../../../shared/src/Anchors.ts"
+import { chartPhrase, chartQuote } from "./chart.ts"
+import { diagramPhrase, diagramQuote } from "./diagram.ts"
+import { embedProblem } from "./embeds.ts"
 import { clip, type Kind, renameLone } from "./types.ts"
 
 const canonical = canonicalFile.doc
@@ -42,16 +49,38 @@ const describeElement = (anchor: DocElementAnchor): string => {
   return `the ${anchor.role}${where}${under}${text === "" ? "" : `: '${text}'`}`
 }
 
+/**
+ * `the node 'Auth service' in the diagram under 'Q3 plan › Architecture'`,
+ * `the bar month=Mar, revenue=120 in the chart under 'Q3 plan › Numbers'`.
+ */
+const describeEmbed = (anchor: DocEmbedAnchor): string => {
+  const headings = headingsOf(anchor.headingPath)
+  const under = headings.length === 0 ? "" : ` under '${headings.join(" › ")}'`
+  return anchor.embed === "mermaid"
+    ? `${diagramPhrase(anchor.inner)} in the diagram${under}`
+    : `${chartPhrase(anchor.inner)} in the chart${under}`
+}
+
 export const describeDocAnchor = (anchor: DocAnchor): string =>
-  isElementAnchor(anchor) ? describeElement(anchor) : describeText(anchor)
+  isElementAnchor(anchor) ? describeElement(anchor) : isEmbedAnchor(anchor) ? describeEmbed(anchor) : describeText(anchor)
+
+const quoteDocAnchor = (anchor: DocAnchor): string =>
+  isElementAnchor(anchor)
+    ? clip(anchor.text, 300)
+    : isEmbedAnchor(anchor)
+    ? anchor.embed === "mermaid" ? diagramQuote(anchor.inner) : chartQuote(anchor.inner)
+    : clip(anchor.exact, 300)
 
 export const doc: Kind<DocAnchor> = {
   name: "doc",
   canonical,
   anchor: DocAnchor,
   normalize: (files) => renameLone(files, canonical, [".md", ".markdown"]),
-  validate: (files) => (Object.hasOwn(files, canonical) ? undefined : `a doc needs ${canonical} (or a single .md file)`),
+  validate: (files) => {
+    const source = files[canonical]
+    return source === undefined ? `a doc needs ${canonical} (or a single .md file)` : embedProblem(source, canonical)
+  },
   read: (files) => files.get(canonical) ?? "",
   describe: describeDocAnchor,
-  quote: (anchor) => clip(isElementAnchor(anchor) ? anchor.text : anchor.exact, 300)
+  quote: quoteDocAnchor
 }

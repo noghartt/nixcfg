@@ -3,7 +3,7 @@
 import { Component, Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import { Effect, Schema, Stream } from "effect"
-import { renderMarkdown } from "../kinds/doc.ts"
+import { renderMarkdown } from "../kinds/markdown.ts"
 
 export const RenderProse = Mount.make(
   "RenderProse",
