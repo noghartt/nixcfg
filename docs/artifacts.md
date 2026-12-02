@@ -389,6 +389,37 @@ docs/artifacts.md                     this file
 
 The contract between the server, the web UI and the pi-durable bridge. All bodies are JSON.
 
+### Wire format
+
+- **Errors.** An error is a JSON object `{_tag, error}`: `_tag` names it (`BadRequest`,
+  `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`, `VersionConflict`) and `error` is a
+  human-readable message. The status codes are the ones in the tables below. A version conflict is
+  `409 {_tag: "VersionConflict", error, head}`. A request that fails to decode gets
+  `400 {_tag: "BadRequest", error}`. A Host mismatch gets `403 {error}`, and an unknown `/api`
+  path gets `404 {error}`. Request bodies are limited to 10 MiB.
+- **Empty bodies.** `POST /api/agents/:id/claims` and `POST /api/deliveries/:id/failed` accept an
+  empty body, or one sent without a JSON content type, and treat it as `{}`.
+  `POST /api/deliveries/:id/delivered` and `DELETE /api/agents/:id` read no body. Every other
+  request with a body needs `Content-Type: application/json`.
+- **SSE.**
+  - Each stream first sends `event: ready` with data `{}` once it is subscribed. Reload on it, which
+    also catches up after a reconnect.
+  - An event named `message` is sent with **no `event:` line**, because `message` is the SSE
+    default name. `EventSource` dispatches it as `message`; a hand-written parser must treat a
+    block without `event:` as `message`.
+  - Every other event has an `event:` line and one JSON `data:` line.
+  - A `: keepalive` comment line is sent every 15 s.
+
+  | Event | Stream | Data |
+  | --- | --- | --- |
+  | `version` | artifact | `{artifactId, version: {number, author, message, createdAt}}` |
+  | `thread` | artifact | `{thread}` (created, resolved or reopened) |
+  | `message` | artifact | `{threadId, message}` (a reply or a chat message) |
+  | `agent` | artifact | `{link}` (the linked session's status, or a new link) |
+  | `delivery` | artifact | `{delivery: {id, state, reason?, threadIds, messageIds}}` |
+  | `artifact` | global | `{artifact}` (published, new version, relinked) |
+  | `agent` | global | `{agent}` |
+
 ### Auth
 
 - **Agents** send `Authorization: Bearer <token>`. On first start the server writes a random token
@@ -409,9 +440,9 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
 | Request | Body | Response |
 | --- | --- | --- |
 | `POST /api/agents` | `{host, sessionId, sessionName?, cwd, harness}` | `200 {agentId}`; upserts on host + sessionId |
-| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}` | `200 {delivery}` or `204` after up to `wait` s (absent = 0, capped at 30); doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent: a claim while the agent still holds an unexpired lease returns that same delivery again with the lease renewed (a restarted bridge resumes at once; the `artifact:<deliveryId>` requestId dedups), and a newer claim from the same agent ends an older waiting one with `204`; unknown agent → `404` (re-register) |
+| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}`, or empty | `200 {delivery}` or `204` after up to `wait` s (absent = 0, capped at 30); doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent: a claim while the agent still holds an unexpired lease returns that same delivery again with the lease renewed (a restarted bridge resumes at once; the `artifact:<deliveryId>` requestId dedups), and a newer claim from the same agent ends an older waiting one with `204`; unknown agent → `404` (re-register) |
 | `POST /api/deliveries/:id/delivered` | `{}` | `204`; idempotent |
-| `POST /api/deliveries/:id/failed` | `{reason}` | `204`; items go back to the human as not delivered |
+| `POST /api/deliveries/:id/failed` | `{reason?}`, or empty | `204`; items go back to the human as not delivered; a failed delivery is never claimed again (sending the thread again queues a new one) |
 | `DELETE /api/agents/:id` | | `204`; marks offline on clean shutdown |
 
 A delivery:
@@ -427,6 +458,11 @@ A delivery:
     { "type": "chat", "messageId": "ms_…", "body": "make the intro shorter", "author": "owner",
       "where": "selection: the heading 'Intro'", "quote": "…" } ] }
 ```
+
+A comment item's `body` is the thread's human messages that were not delivered yet (or whose
+delivery failed), joined by blank lines; a human reply therefore makes a thread unsent again.
+Every artifact object also carries its `link`, and a message carries `context` (chat) and, for
+human messages, `delivery`.
 
 Versions are always numbers in responses (`artifact.head` is the head number). Every `:id` in an
 artifact path accepts the id or the slug. A thread's (and a chat message's) `delivery` is
@@ -446,21 +482,21 @@ session; the bridge does.
 | --- | --- | --- |
 | `GET /api/artifacts` | | `{artifacts: [...]}` |
 | `POST /api/artifacts` | `{kind, title, slug?, files: {path: text}, link?: {agentId, conversation}}` | `201 {artifact, version, url}`; a bearer publish without `link` stays unlinked |
-| `GET /api/artifacts/:idOrSlug` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, host, online, activity}} \| null}` |
+| `GET /api/artifacts/:idOrSlug?version=` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, host, online, activity}} \| null}` |
 | `POST /api/artifacts/:id/versions` | `{baseVersion, files, message?}` | `201 {version}` or `409 {head}` when `baseVersion` is not the head |
 | `GET /api/artifacts/:id/versions` | | `{versions: [{number, author, message, createdAt}]}` |
-| `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file |
+| `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file, with its media type, `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox` |
 | `GET /api/artifacts/:id/read?version=` | | `{version, text}`: the kind's agent projection |
-| `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}` |
+| `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}`; `agentId: null` unlinks; queued (unleased) deliveries move to the new agent |
 | `GET /api/agents` | | `{agents: [...]}` with `online`, `activity`, `sessionName`, `host` |
 | `GET /api/artifacts/:id/threads` | | `{threads: [{id, kind: "comment" \| "chat", version, anchor, where, state, delivery, messages: [{id, author, body, at}]}]}`; one `chat` thread per artifact |
-| `POST /api/artifacts/:id/threads` | `{version, anchor, body, send?: boolean}` | `201 {thread}`; `send` queues a delivery at once |
+| `POST /api/artifacts/:id/threads` | `{version, anchor, body, send?: boolean}` | `201 {thread}`; `send` queues a delivery at once (on an unlinked artifact the thread stays unsent, no 409) |
 | `POST /api/threads/:id/messages` | `{body}` | `201 {message}`; the author comes from auth (`owner` or `agent:<sessionName>`) |
 | `PATCH /api/threads/:id` | `{state: "open" \| "resolved"}` | `200 {thread}` |
 | `POST /api/artifacts/:id/send` | `{threadIds, note?, steer?}` | `201 {delivery}`; `409` when the artifact has no link |
 | `POST /api/artifacts/:id/chat` | `{body, steer?, context?: {version, anchor}}` | `201 {message, delivery?}`; from a human it also queues a delivery; from an agent it only posts |
-| `GET /api/artifacts/:id/events` | | SSE: `version`, `thread`, `message`, `agent`, `delivery`; heartbeat comment every 15 s |
-| `GET /api/events` | | SSE for the artifact list |
+| `GET /api/artifacts/:id/events` | | SSE: `ready`, then `version`, `thread`, `message`, `agent`, `delivery` (see Wire format); heartbeat comment every 15 s |
+| `GET /api/events` | | SSE for the artifact list: `ready`, then `artifact`, `agent` |
 
 ### Bridge behaviour (pi-durable)
 
@@ -540,45 +576,7 @@ Workarounds Effect UI and Effect forced:
 
 ### Wire details
 
-These are clarifications and additions to Protocol v0; nothing in the tables above changes.
-
-- **Errors.** Errors are JSON `{_tag, error}` with the status codes from the tables. A version
-  conflict (409) adds `head`. A request that fails to decode gets `400` with `_tag: "BadRequest"`.
-  A Host mismatch gets `403 {error}`, and an unknown `/api` path gets `404 {error}`. The body limit
-  is Effect's default of 10 MiB.
-- **Lenient bodies.** `POST /api/agents/:id/claims` and `POST /api/deliveries/:id/failed` accept an
-  empty body, or one sent without a JSON content type, and treat it as `{}`. Other bearer requests
-  with a body need JSON.
-- **SSE.**
-  - Every stream starts with `event: ready` (data `{}`) once it is subscribed. A client can treat
-    that event as "connected, reload".
-  - Effect's encoder writes no `event:` line for `message` events, because `message` is the SSE
-    default; `EventSource` listeners for `message` still receive them.
-  - The keep-alive is a `: keepalive` comment every 15 s.
-  - The data of each event:
-
-    | Event | Stream | Data |
-    | --- | --- | --- |
-    | `version` | artifact | `{artifactId, version: {number, author, message, createdAt}}` |
-    | `thread` | artifact | `{thread}` |
-    | `message` | artifact | `{threadId, message}` |
-    | `agent` | artifact | `{link}` |
-    | `delivery` | artifact | `{delivery: {id, state, reason?, threadIds, messageIds}}` |
-    | `artifact` | global | `{artifact}` |
-    | `agent` | global | `{agent}` |
-
-- **Additions.**
-  - Every artifact object carries `link`.
-  - Messages carry `context` (chat) and `delivery` (human messages only).
-  - `GET /api/artifacts/:id?version=n` shows the files of an older version.
-  - `PUT /link` with `agentId: null` unlinks. Relinking moves the artifact's queued (unleased)
-    deliveries to the new agent.
-- **Sending.**
-  - A comment item's `body` is the thread's human messages not delivered yet (or failed), joined
-    by blank lines, so a human reply makes the thread "unsent" again.
-  - `send: true` on an unlinked artifact creates the thread without a delivery (no 409). So does
-    human chat.
-  - A failed delivery is never claimed again; sending the thread again queues a new one.
-- **Raw files.** They are served with `Content-Security-Policy: default-src 'none'; sandbox` and
-  `nosniff`, so an agent's HTML never runs on the UI's origin before Phase 1 adds the content
-  origin.
+The wire format (error bodies, empty bodies, SSE events) and the additions the server made
+(`?version=`, unlinking, relinking moving queued work, unsent threads on unlinked artifacts, raw
+file headers) are part of Protocol v0 above; `tests/bridge-contract.test.ts` checks the bridge's
+side of it.
