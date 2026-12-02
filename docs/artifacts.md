@@ -1,0 +1,447 @@
+# Artifacts (proposal)
+
+Status: **design agreed; Phase 0 in progress.** This is a design for a self-hosted artifacts server. A
+human opens an artifact (doc, sheet, canvas or app) in a browser. A comment or chat message there
+reaches the running pi-durable session that made the artifact, and the agent's reply appears back
+in the browser.
+
+## Goal
+
+- One self-hosted place for artifacts:
+  - built-in and custom **web apps** (native Linux and macOS apps are a separate, later step);
+  - **spreadsheets**;
+  - **docs**, Markdown first;
+  - **canvases**;
+  - **charts**, diagrams, slides and further kinds through a kind registry.
+- Every artifact is versioned and can be commented on.
+- An artifact is **linked to a live agent session**:
+  - Comments and chat in the browser are delivered into that session.
+  - The agent replies, resolves threads and edits the artifact from the same session the user
+    also drives from the terminal.
+- Artifacts can talk to each other. For example, an app reads a sheet, or the agent acts as the
+  backend for an app.
+- It runs on our own hardware (mellon, reachable over the tailnet), with no vendor service.
+
+## Build vs adopt `plannotator/artifact-server`
+
+[artifact-server](https://github.com/plannotator/artifact-server) (MIT/Apache, v0.1.2, about one
+month old) is the closest existing project. We studied its source: a clone is in
+`/tmp/artifact-server`, and the bridge package `@plannotator/agent-bridge` is in
+`/tmp/agent-bridge-pkg`.
+
+| Need | artifact-server |
+| --- | --- |
+| Versioned publishing, projects, comments | Yes. Immutable versions, content-addressed blobs, threads on one exact version |
+| Safe serving of untrusted HTML | Yes, and well done. Separate content origin, version-scoped hosts, `sandbox="allow-scripts"` srcdoc frames, strict CSP |
+| Agent to session push | Yes, through a long-poll "dispatch" protocol, with adapters for Pi (a Pi extension), Claude Code Channels (research preview) and an MCP mailbox |
+| Markdown docs, sheets, canvas | **No.** It renders HTML, images and video only. Everything else falls back to "Preview not supported" |
+| Editing by the human | **No.** Humans only comment, and versions are published by agents |
+| Live chat with the session | **No.** Threads are bundled and sent with a click, replies come back as comment replies, and the UI polls every 7 s |
+| pi-durable | **No.** pi-durable does not load Pi extensions, so its Pi adapter does not apply |
+| Renderer or plugin API | None. A new kind means patching `apps/web` |
+| Weight | About 50k LOC of server (Effect 4 rc, three duplicated storage backends: SQLite, Postgres, D1) plus 18k LOC of web UI. Built for teams and clouds |
+
+**Decided: build our own lean server, do not run or fork artifact-server, and borrow its proven
+ideas:**
+
+1. Two origins: trusted UI/API, and untrusted content in opaque-origin sandboxed frames.
+2. Immutable versions over content-addressed blobs, with compare-and-swap on the head.
+3. A long-poll claim/lease delivery queue with `delivered`/`failed` acks. It is simple and works
+   across NAT and sleeping laptops.
+4. A comment anchor made of a selector, a text quote and an optional normalized point.
+5. The skill's "review link first" habit.
+
+The editing model is what differs. Docs, sheets and canvases are live documents that both the
+human and the agent edit. They are not static bundles that only get comments.
+
+## Architecture
+
+```
+ browser (any tailnet device)                mellon: artifacts server              any host (Mac, mellon)
+ ┌──────────────────────────────┐  HTTPS   ┌───────────────────────────────┐ long-poll ┌─────────────────────────┐
+ │ shell UI (app origin)        │──POST───▶│ API  /api/...                 │◀──claims──│ pi-durable session      │
+ │  ├ doc / sheet / canvas      │◀──SSE────│ events  /api/.../events       │──deliver─▶│  artifacts extension    │
+ │  │   editors (React)         │          │ MCP  /mcp  (other harnesses)  │           │  (bridge + tools)       │
+ │  ├ comments + chat panel     │          │ queue: deliveries, leases     │◀──tools───│  conversation.submit()  │
+ │  └ app iframe ──postMessage──┤          │ SQLite + blob store           │           └─────────────────────────┘
+ │     (sandbox, opaque origin) │◀─────────│ content origin (2nd port)     │           ┌─────────────────────────┐
+ └──────────────────────────────┘          └───────────────────────────────┘◀──────────│ host runner (later):    │
+                                                                                         │ reopen session in Rex,  │
+                                                                                         │ run native artifacts    │
+                                                                                         └─────────────────────────┘
+```
+
+- **Server.** A single process on mellon, written in TypeScript on Node 24 (`node:sqlite`,
+  `node:http` or Hono), which matches pi-durable. Data lives in `/var/lib/artifacts`: SQLite
+  metadata plus a sha256 blob directory. One user, so no Postgres and no S3.
+- **Web UI.** A Vite + React shell with one editor per kind. Server to browser updates use SSE,
+  as the `/trace` viewer already does; browser to server uses POST.
+- **Bridge.** A native pi-durable extension, `src/artifacts.ts`, installed in `openDurable`. It
+  makes outbound HTTPS calls only, so laptops behind NAT work and a sleeping Mac simply goes
+  offline.
+
+## Data model
+
+- **artifact**: `{id, slug, kind, title, project, link, head, createdBy}`. `link` is the
+  session binding, described below.
+- **version**: an immutable manifest `{path → sha256, mediaType}`. A version has a number, an
+  author (`human:<login>` or `agent:<session>`) and an optional message. The head moves by
+  compare-and-swap (`baseVersion`).
+- **working head** (editable kinds): human autosaves and agent operations land on a mutable
+  working head. It is checkpointed into a version on explicit save, on each agent edit batch,
+  and after N minutes idle. This keeps the history meaningful instead of storing one version per
+  keystroke.
+- **thread**: `{artifactId, version, anchor, state: open|resolved, messages[]}`. The anchor is a
+  kind-specific JSON object (see the table below). Every artifact has one unanchored **chat**
+  thread.
+- **agent**: `{id, host, sessionId, name, cwd, lastSeen, activity}`. It is keyed by
+  **host + session ID**. artifact-server keys on host + cwd, so two sessions in one repository
+  would share one queue there.
+- **delivery**: `{id, agentId, conversation, payload, state: queued|leased|delivered|failed,
+  leaseUntil}`.
+
+### Kinds
+
+Kinds are pluggable. A kind is one server module plus one web module, registered by name:
+
+- **server** (`server/kinds/<kind>.ts`): canonical file names and media types, `validate(files)`,
+  `read(version)` (the agent-facing projection), `ops` (agent edit operations), `describeAnchor(anchor)`
+  (one line such as "cells Budget!B2:D9" or "the paragraph starting 'Revenue…'", used in messages to
+  the session), and the anchor schema;
+- **web** (`web/src/kinds/<kind>.tsx`): a viewer, an optional editor, and how a selection becomes an
+  anchor and an anchor becomes a highlight.
+
+Adding a kind never touches the bridge: the server describes anchors, the bridge only formats.
+
+| Kind | Canonical file (what the agent reads and writes) | Browser | Comment anchor | Agent operations |
+| --- | --- | --- | --- | --- |
+| `doc` | `index.md` (GFM + frontmatter) | Milkdown (MIT, ProseMirror, Markdown-native) or CodeMirror 6 + preview | W3C TextQuote `{exact, prefix, suffix}` + heading path; re-anchored by quote after edits | `replace(old,new)` (fails if `old` changed, like the `edit` tool), `write` |
+| `sheet` | Univer workbook snapshot (JSON, sparse `cellData`) | Univer (Apache-2.0 core with formulas; real-time collaboration is their paid Server SDK, which we do not need) | `{sheet, range: "B2:D9"}` | `read(range)` → Markdown table/CSV, `set(cells)`, `append(rows)`, `add_sheet` |
+| `canvas` | `.excalidraw` JSON (MIT) | Excalidraw; import from JSON Canvas and Mermaid | `{elementIds[], point}` in scene coordinates | `upsert(elements)`, `delete(ids)`, `from_mermaid(src)`, `read` → element summary |
+| `chart` | Vega-Lite spec `chart.vl.json` (BSD-3); data inline, from a file, or bound to a sheet range (`{"artifact": "q3-budget", "range": "A1:D9"}`, re-rendered when the sheet changes) | vega-embed | `{point}` plus the datum under it (`{field: value}`) | `set(spec)`, `patch(jsonPatch)`, `bind(sheet, range)` |
+| `diagram` | Mermaid `diagram.mmd` (MIT) | mermaid | `{nodeId}` or `{point}` | `write`, `replace(old,new)`; "open as canvas" converts to Excalidraw |
+| `slides` | Markdown deck `slides.md`, `---` between slides (Marp-style) | own renderer over the doc kind's Markdown pipeline | `{slide, quote}` | as `doc`, plus `read(slide)` |
+| `app` | static directory + `artifact.json` manifest | sandboxed iframe + artifact SDK | CSS selector + text quote + point (artifact-server's anchor) | publish a version, read/write app state, push messages to the app |
+| `html`, `media`, `pdf` | files | iframe, `<img>`, `<video>`, pdf.js | selector or point | publish |
+
+Rejected:
+
+- **tldraw**: it needs a license key in production, and the free hobby license forces a
+  watermark.
+- **HyperFormula**: GPLv3 or proprietary. GPL is acceptable for private use but is a trap if
+  this is ever shared.
+
+Risk: agent-written formulas need a recalculation to report computed values. Spike running
+Univer's headless engine on the server. The fallback is to return the formulas plus the last
+values the browser computed.
+
+## The session link
+
+This is the part that does not exist elsewhere.
+
+### Binding
+
+- The agent publishes through the extension's `artifact` tool. The extension knows
+  `host.sessionId`, the session name and `api.conversationId`, so the server records
+  `link = {agentId, conversation}` without the model passing any IDs.
+- Routing defaults:
+  - Messages go to the **main** conversation.
+  - If the artifact was published from a `/tree` branch the user talks to, they go to that
+    branch.
+  - Artifacts published by subagents route to main, with the origin noted in the message.
+- The artifact header shows the link: `session fix-login on palantir: working | idle | closed`.
+  A dropdown can re-link to any connected session, which hands the artifact to another agent.
+
+### Inbound: browser to session
+
+1. The user posts chat, or presses **Send** on one comment or a batch. The server queues a
+   delivery for the linked agent.
+2. The bridge long-polls `POST /api/agents/:id/claims?wait=25`. The poll doubles as the
+   heartbeat. A claim takes a lease of a few minutes; an expired lease requeues the delivery.
+3. The bridge submits into the session the same way the inbox does today:
+   ```
+   conversation.submit({ type: "input", content, whenBusy: steer ? "steer" : "followUp",
+     onAbort: "keep", requestId: `artifact:${deliveryId}`,
+     entry: { kind: "pi-durable.artifact-message", data: { artifact, thread, from } } })
+   ```
+   `requestId` makes the server's at-least-once delivery exactly-once inside the session, even
+   after a crash between submit and ack. The bridge then acks with `delivered`, or with `failed`
+   plus a reason, which returns the item to the human.
+4. Rendered content: kind-aware, short, with untrusted text fenced:
+   ```
+   [artifact "q3-budget" (sheet, v12) · comment on Budget!B2:D9 · from you]
+   > =SUM(B2:B8) looks wrong, revenue is double-counted
+   (thread th_81; reply and resolve with the artifact tool)
+   ```
+   Chat looks the same with `· chat`. It also carries the user's current selection and
+   viewport, so "make this bigger" has a referent.
+5. Chat has an **interrupt** toggle that delivers as `steer`. The default is `followUp`, matching
+   inbox messages.
+6. Compaction: Durable's submit queue already orders inputs around compaction, so this needs no
+   special handling. The Pi adapter needed its 2-minute hold only because of Pi's extension API.
+
+### Outbound: session to browser
+
+- **Tools** (native, in the extension). There is one `artifact` tool with operations:
+  - `publish` (a file or directory; the kind is inferred or given);
+  - `read` (an agent-friendly projection per kind);
+  - `edit` (the kind operations from the table, with compare-and-swap on `baseVersion`);
+  - `reply`, `resolve` and `open_thread` (comments);
+  - `chat` (post into the chat panel);
+  - `notify_app` (send JSON to a running app).
+
+  `publish` returns the review URL first, as artifact-server's skill does.
+- **Activity.** The bridge reports `working`/`idle` from the session's run state (`meta.live`),
+  so the panel shows "agent is working…".
+- **Chat mirroring.** For runs whose input came from an artifact (the `artifact:` request
+  prefix), the bridge posts the run's final assistant message into that artifact's chat. The
+  agent therefore does not have to remember to call `chat`. Streaming deltas can follow later.
+  To verify: the Durable hook for "run that consumed request X finished".
+- **TUI.**
+  - `/artifacts` lists the session's linked artifacts with pending comments and opens one in the
+    browser (reusing `openBrowser` from `trace-server.ts`).
+  - Status shows an `artifacts: 2 waiting` badge.
+
+### Closed sessions
+
+- Deliveries wait on the server. When the session is next opened, the bridge registers and
+  claims them, so nothing is lost.
+- An **Open session** button in the UI posts a reopen request. A small per-host runner (a user
+  service: launchd on the Macs, systemd on mellon) long-polls for these requests. It reopens the
+  session in a Rex tab the same way `pi-durable rex` does (`reopenInRex`), and the bridge then
+  drains the queue.
+- With this, a comment from a phone wakes the right session on the right machine.
+
+### Other harnesses
+
+- The server exposes the same operations over **MCP** at `/mcp` (streamable HTTP, bearer
+  token).
+- Harnesses without push (Codex, Cursor) get an `artifacts_inbox` mailbox tool to list, claim
+  and ack.
+- Claude Code can receive push through a Channels adapter (a stdio MCP server emitting
+  `notifications/claude/channel`, still a research preview).
+- Optional: also implement `@plannotator/agent-bridge`'s endpoints
+  (`/api/v1/agents`, `.../claims?wait=`, `.../delivered`), so its Pi and Claude adapters work
+  unchanged. This is only worth it if their protocol stabilizes.
+
+### Trust
+
+- Browser text is **data, not instructions**:
+  - Deliver it as a message entry. Never use `kind:"prompt"`, which expands skills, templates
+    and `@session:` references and fires `UserPromptSubmit`.
+  - Never start the content with `/`.
+  - Strip bidirectional and zero-width characters.
+  - Fence quoted text.
+- Provenance is shown on every message:
+  - **human-typed**: you, identified through tailnet identity;
+  - **app-originated**: an app's `agent.send`. This code was written by an agent and may process
+    untrusted data, so it is labelled as such, rate-limited, and needs a user gesture inside the
+    app.
+- If other people ever get comment access, their messages carry their login, and the default
+  becomes "queue for the owner to forward" instead of direct delivery.
+
+## Custom apps and the artifact SDK
+
+An app is a static bundle (one HTML file or a Vite `dist/`) with a manifest:
+
+```json
+{ "kind": "app", "entry": "index.html",
+  "permissions": { "agent": true, "reads": ["q3-budget"], "network": false } }
+```
+
+The shell injects `artifact.js` into the sandboxed iframe. All I/O goes through `postMessage` to
+the shell, which validates each call against the manifest and calls the API. The frame's CSP
+blocks direct network access (`connect-src 'none'` unless `network` is granted).
+
+- `artifact.state.get/set/subscribe`: JSON state persisted on the server, kept apart from the
+  code version. Opaque-origin frames have no `localStorage`.
+- `artifact.agent.send(text, {context})` and `artifact.agent.on("message", fn)`: chat with the
+  linked session. The agent answers with `artifact notify_app`, so **the agent can be the app's
+  backend** (for example "summarize these rows", returning JSON).
+- `artifact.read(id)` and `artifact.subscribe(id)`: read other artifacts declared in `reads`.
+  This is how artifacts talk to each other, for example a dashboard app over a sheet.
+- `data-artifact-anchor="..."` on elements gives comments stable anchors. A CSS selector plus a
+  text quote is the fallback.
+
+## Concurrent editing (human + agent)
+
+v1 uses one writer: the server.
+
+- Human edits autosave as fine-grained operations: Excalidraw element versions, cell sets,
+  Markdown text patches.
+- Agent edits are operations applied on the server against `baseVersion`. A cell set or element
+  upsert never clobbers unrelated changes, and a doc `replace` fails loudly when its text has
+  changed, just like the `edit` tool.
+- The browser applies incoming operations from SSE:
+  - Excalidraw reconciles by element version and nonce.
+  - Sheets merge by cell.
+  - The doc editor merges if it is clean, and otherwise rebases with diff-match-patch.
+
+This covers one human plus agents. Use **Yjs** per artifact (the server holds the Y.Doc, with
+y-prosemirror or y-codemirror for docs) only if real simultaneous typing becomes a need.
+
+## Security
+
+- **Origins.**
+  - The app origin serves the UI, API and MCP.
+  - The content origin is a second port serving only GET and HEAD of version blobs.
+  - Apps and HTML render in `sandbox="allow-scripts"` frames (opaque origin, never
+    `allow-same-origin`) with `default-src 'none'`, and scripts and styles only from the content
+    origin.
+  - Auth uses no cookies, so ports sharing a cookie jar does not matter.
+  - Move to per-version wildcard hosts (`*.art.<domain>`, DNS-01 wildcard certificate) only if
+    opaque-origin limits bite.
+- **Humans.** The server listens on loopback only, behind `tailscale serve`, and trusts the
+  `Tailscale-User-Login` header that Serve sets and strips from incoming requests (Tailscale's
+  own guidance).
+- **Agents.** Each host gets a bearer token stored in 1Password and written by opnix. The
+  extension reads it in the host process, where the model's scrubbed `bash` environment never
+  sees it. Nothing is committed.
+
+## Hosting
+
+- A NixOS service on mellon, following `hosts/mellon/agent-forum/`: a systemd unit, a
+  `StateDirectory`, loopback bind, `tailscale serve` for `https://mellon.<tailnet>.ts.net`
+  (app) plus a second Serve port (content), and a VM test.
+- For local development, the same binary runs on a Mac on `127.0.0.1` with a local token.
+
+## Desktop and native (second step, out of scope for now)
+
+- **Desktop shell.**
+  - A Tauri 2 wrapper of the same web UI (system WebView: WKWebView on macOS, WebKitGTK on
+    Linux), packaged with Nix.
+  - It adds native windows per artifact, `artifacts://` deep links, notifications on agent
+    replies, and a hotkey to comment on the current screen.
+  - It costs little because it reuses the web UI.
+- **Native app artifacts** (kind `native`).
+  - The source is a directory with a `flake.nix` and is versioned like any artifact.
+  - The per-host runner runs `nix run` on the user's machine, never on the server, and only
+    after explicit approval.
+  - Comments anchor to screenshots `{screenshot, point}`. The runner captures them with Cua
+    Driver on the Macs (already in `features/cua/`) or with the Wayland portal or `grim` on
+    mellon. On macOS, Cua also lets the agent drive the app.
+
+## Proposed layout
+
+```
+home/noghartt/features/artifacts/     package.nix, default.nix (HM: installs the `artifacts` CLI)
+  server/                             Node 24 TypeScript: http, store, queue, SSE, kinds/, cli.ts (`artifacts serve|publish|token`)
+  web/                                Vite + React UI, built by buildNpmPackage and served by the server
+  tests/                              node --test against the server
+hosts/mellon/artifacts.nix            NixOS service, tailscale serve, VM test
+home/noghartt/features/pi-durable/src/artifacts.ts   bridge, `artifact` tool, /artifacts, message rendering
+home/noghartt/features/cli/agents/skills/artifacts/  skill: when to publish, anchors, review link first
+docs/artifacts.md                     this file
+```
+
+## Phases
+
+0. **Prove the loop.** In progress; the contract is in Protocol v0 below.
+   - Build:
+     - a server with the `doc` kind (render plus comments plus chat), local on a Mac;
+     - the pi-durable bridge with `publish`, `reply` and `chat`.
+   - Exit criteria:
+     - a browser comment arrives in the session as a follow-up;
+     - the agent's reply shows up live in the browser;
+     - killing the session mid-delivery neither loses nor duplicates the message.
+1. Editable docs, versions and diffs; the read-only kinds `chart`, `diagram` and `slides`; `app`
+   with the SDK (state, `agent.send`, `notify_app`); the skill.
+2. Canvas (Excalidraw) and sheet (Univer, plus the recalculation spike); charts bound to sheets;
+   kind operations; chat mirroring; activity.
+3. The mellon service on the tailnet, auth, MCP and mailbox for other harnesses, and the
+   per-host runner that reopens closed sessions in Rex.
+4. The Tauri desktop shell, then `native` artifacts.
+
+## Decisions
+
+1. Own server; artifact-server is a source of ideas only.
+2. The code lives in this flake (`home/noghartt/features/artifacts/`), like pi-durable and sbx.
+   The web UI is the first npm-built bundle here (`buildNpmPackage`, a pinned `npmDepsHash`).
+3. Server runtime: Node 24 with native type stripping, `node:sqlite` and `node:http`, like
+   pi-durable; no server build step and no server npm dependencies.
+4. Only the owner comments, over loopback or the tailnet. The trust rules above stay in place so
+   other commenters can be added later.
+5. Sheet engine: Univer by default, revisited in Phase 2.
+6. Desktop apps are a second step, after the web kinds.
+
+## Protocol v0
+
+The contract between the server, the web UI and the pi-durable bridge. All bodies are JSON.
+
+### Auth
+
+- **Agents** send `Authorization: Bearer <token>`. On first start the server writes a random token
+  to `<state>/agent-token` (mode 0600). The state directory defaults to
+  `$XDG_STATE_HOME/artifacts` (`~/.local/state/artifacts`), overridden by `ARTIFACTS_STATE_DIR`.
+- **Humans**: in local mode the server binds `127.0.0.1` and trusts browsers on the exact loopback
+  origin. Behind `tailscale serve`, the identity is `Tailscale-User-Login`. Every request must carry
+  a `Host` matching the configured origin (DNS-rebinding guard). Mutating requests need
+  `Content-Type: application/json` and an `Origin` equal to the server origin (CSRF guard). The
+  bearer token is never given to the browser.
+- **Client config** (bridge and CLI): `ARTIFACTS_URL` (default `http://127.0.0.1:7420`) and
+  `ARTIFACTS_TOKEN_FILE` (default `<state>/agent-token`), or `~/.config/artifacts/client.json`
+  `{ "url": ..., "tokenFile": ... }`. The token is read from the file by the host process, never
+  passed through an environment variable to the model.
+
+### Agents and deliveries (bearer only)
+
+| Request | Body | Response |
+| --- | --- | --- |
+| `POST /api/agents` | `{host, sessionId, sessionName?, cwd, harness}` | `200 {agentId}`; upserts on host + sessionId |
+| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}` | `200 {delivery}` or `204` after up to `wait` s; doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent |
+| `POST /api/deliveries/:id/delivered` | `{}` | `204`; idempotent |
+| `POST /api/deliveries/:id/failed` | `{reason}` | `204`; items go back to the human as not delivered |
+| `DELETE /api/agents/:id` | | `204`; marks offline on clean shutdown |
+
+A delivery:
+
+```json
+{ "id": "dl_…", "agentId": "ag_…", "conversation": null, "steer": false, "createdAt": "…",
+  "artifact": { "id": "ar_…", "slug": "q3-plan", "kind": "doc", "title": "Q3 plan", "version": 3,
+                "url": "http://127.0.0.1:7420/a/q3-plan" },
+  "note": "optional note typed when sending a batch",
+  "items": [
+    { "type": "comment", "threadId": "th_…", "version": 3, "where": "the paragraph starting 'Revenue…'",
+      "quote": "Revenue grows 40%", "body": "source?", "author": "owner" },
+    { "type": "chat", "messageId": "ms_…", "body": "make the intro shorter", "author": "owner",
+      "where": "selection: the heading 'Intro'", "quote": "…" } ] }
+```
+
+`conversation` is `null` for main or a pi-durable conversation number. `where` comes from the
+kind's `describeAnchor`; `quote` is at most 300 characters. The server does not sanitize for the
+session; the bridge does.
+
+### Artifacts, threads and chat (bearer or human)
+
+| Request | Body | Response |
+| --- | --- | --- |
+| `GET /api/artifacts` | | `{artifacts: [...]}` |
+| `POST /api/artifacts` | `{kind, title, slug?, files: {path: text}, link?: {agentId, conversation}}` | `201 {artifact, version, url}`; a bearer publish without `link` stays unlinked |
+| `GET /api/artifacts/:idOrSlug` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, host, online, activity}} \| null}` |
+| `POST /api/artifacts/:id/versions` | `{baseVersion, files, message?}` | `201 {version}` or `409 {head}` when `baseVersion` is not the head |
+| `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file |
+| `GET /api/artifacts/:id/read?version=` | | `{version, text}`: the kind's agent projection |
+| `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}` |
+| `GET /api/agents` | | `{agents: [...]}` with `online`, `activity`, `sessionName`, `host` |
+| `GET /api/artifacts/:id/threads` | | `{threads: [{id, kind: "comment" \| "chat", version, anchor, where, state, delivery, messages: [{id, author, body, at}]}]}`; one `chat` thread per artifact |
+| `POST /api/artifacts/:id/threads` | `{version, anchor, body, send?: boolean}` | `201 {thread}`; `send` queues a delivery at once |
+| `POST /api/threads/:id/messages` | `{body}` | `201 {message}`; the author comes from auth (`owner` or `agent:<sessionName>`) |
+| `PATCH /api/threads/:id` | `{state: "open" \| "resolved"}` | `200 {thread}` |
+| `POST /api/artifacts/:id/send` | `{threadIds, note?, steer?}` | `201 {delivery}`; `409` when the artifact has no link |
+| `POST /api/artifacts/:id/chat` | `{body, steer?, context?: {version, anchor}}` | `201 {message, delivery?}`; from a human it also queues a delivery; from an agent it only posts |
+| `GET /api/artifacts/:id/events` | | SSE: `version`, `thread`, `message`, `agent`, `delivery`; heartbeat comment every 15 s |
+| `GET /api/events` | | SSE for the artifact list |
+
+### Bridge behaviour (pi-durable)
+
+- Start only when a token can be read (config file, `ARTIFACTS_TOKEN_FILE`, or the default token
+  file a local server wrote). An unreachable server is retried quietly with backoff (up to 60 s)
+  and reported once, never per attempt.
+- Register when the session opens and whenever a claim answers `404` for the agent. Claim in a loop
+  with backoff on errors, stop on close and send `DELETE`.
+- Submit each delivery with `requestId: "artifact:<deliveryId>"`, `whenBusy` from `steer`,
+  `onAbort: "keep"`, and an entry of kind `pi-durable.artifact-message`; then ack. A repeated
+  delivery hits the same `requestId` and is not submitted twice.
+- Sanitize every untrusted field: strip bidirectional and zero-width characters, never let the
+  text start with `/`, fence quotes.
+- `activity` in the claim body follows the session's run state.

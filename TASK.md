@@ -179,6 +179,17 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Measure exe.dev usage for a few weeks before deciding on standalone (metered) VMs
 - [ ] Mellon provider: self-hosted runner implementing the `sbx` provider interface (passes `tests/contract.ts`)
 
+## Artifacts
+
+Self-hosted artifacts (docs, sheets, canvases, charts, apps) linked to live pi-durable sessions; design and Protocol v0 in `docs/artifacts.md`.
+
+- [x] Design: own server (ideas from plannotator/artifact-server, not the code), kind registry, session bridge, Protocol v0
+- [ ] Phase 0: server (Node 24, node:sqlite) with the `doc` kind, comments and chat, SSE; web UI (Vite + React); pi-durable bridge + `artifact` tool; end-to-end: browser comment lands in the session, agent reply shows live, no loss or duplicate across a crash
+- [ ] Phase 1: editable docs, versions and diffs; `chart` (Vega-Lite), `diagram` (Mermaid), `slides`; `app` kind with the SDK and sandboxed content origin; the `artifacts` skill
+- [ ] Phase 2: `canvas` (Excalidraw), `sheet` (Univer + headless recalculation spike), charts bound to sheet ranges, chat mirroring, activity
+- [ ] Phase 3: mellon NixOS service behind `tailscale serve` (identity headers, opnix agent tokens, VM test), MCP + mailbox for other harnesses, per-host runner that reopens closed sessions in Rex
+- [ ] Phase 4 (second step): Tauri desktop shell, `native` artifacts run by the host runner
+
 ## Tooling / CI
 
 - [x] Allow direct-checkout work in this repository and ignore `.worktrees/`
