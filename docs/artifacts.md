@@ -1,6 +1,7 @@
 # Artifacts (proposal)
 
-Status: **design agreed; Phase 0 in progress.** This is a design for a self-hosted artifacts server. A
+Status: **Phase 0 done** (server, Effect UI app, pi-durable bridge; verified end to end on
+2026-12-01); Phase 1 next. This is a design for a self-hosted artifacts server. A
 human opens an artifact (doc, sheet, canvas or app) in a browser. A comment or chat message there
 reaches the running pi-durable session that made the artifact, and the agent's reply appears back
 in the browser.
@@ -351,7 +352,7 @@ docs/artifacts.md                     this file
 
 ## Phases
 
-0. **Prove the loop.** In progress; the contract is in Protocol v0 below.
+0. **Prove the loop.** Done; the contract is in Protocol v0 below.
    - Build:
      - a server with the kinds `doc`, `diagram` (Pele) and `chart` (Vega-Lite), each with comments,
        plus chat, local on a Mac;

@@ -184,7 +184,10 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 Self-hosted artifacts (docs, sheets, canvases, charts, apps) linked to live pi-durable sessions; design and Protocol v0 in `docs/artifacts.md`.
 
 - [x] Design: own server (ideas from plannotator/artifact-server, not the code), kind registry, session bridge, Protocol v0
-- [ ] Phase 0: server (Node 24, node:sqlite) with the `doc` kind, comments and chat, SSE; web UI (Vite + React); pi-durable bridge + `artifact` tool; end-to-end: browser comment lands in the session, agent reply shows live, no loss or duplicate across a crash
+- [x] Phase 0: Effect 4 server (HttpApi = Protocol v0, node:sqlite, claim/lease queue, SSE, browser sign-in codes) with `doc`, `diagram` (Pele) and `chart` (Vega-Lite) kinds, comments and chat; Effect UI web app; pi-durable bridge + `artifact` tool + `/artifacts`; verified end to end with a real session: browser comment → session → in-thread reply and resolve; a chat queued while the session was killed (SIGKILL) was delivered exactly once on `--continue`
+- [ ] Apply: rebuild a Mac to install `artifacts`, run `artifacts serve` (a launchd agent comes with Phase 3) and sign in with `artifacts open`
+- [ ] pi-durable: artifact messages count as typed inputs in `/tree` re-ask and show as `user:` in transcripts and the trace (as `pi-durable.message` does); give them their own branch
+- [ ] Effect UI comes from a pinned pkg.pr.new snapshot of an archived repo: move to npm, or build from source at the pin, when it lands
 - [ ] Phase 1: editable docs, versions and diffs; `chart` (Vega-Lite), `diagram` (Mermaid), `slides`; `app` kind with the SDK and sandboxed content origin; the `artifacts` skill
 - [ ] Phase 2: `canvas` (Excalidraw), `sheet` (Univer + headless recalculation spike), charts bound to sheet ranges, chat mirroring, activity
 - [ ] Phase 3: mellon NixOS service behind `tailscale serve` (identity headers, opnix agent tokens, VM test), MCP + mailbox for other harnesses, per-host runner that reopens closed sessions in Rex
