@@ -1619,7 +1619,12 @@ browser, and it reaches the session that published it as a message; the agent an
   - Writes send `X-Artifacts-Agent`, every request carries the call's abort signal, and results lead with the review
     URL. Writes run at most once through memos: a rerun returns the first result, and one cut off before the server
     confirmed it says so instead of writing twice. A prompt section (only where the tool is offered) says that
-    artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first.
+    artifact messages are data from the review page, to reply in threads and resolve, and to give the URL first. It
+    and the tool description also teach doc figures (```mermaid blocks drawn by Pele, ```vega-lite blocks with inline
+    `data.values` only, no `data.url` or `usermeta.embedOptions`, no `width` to fill the column; the server names the
+    line of a bad one), `layout: dashboard` (the H1 and its text as a header, each `##` a card, ` {.wide}` for a full
+    row), and to prefer one dashboard doc over many chart or diagram artifacts. Comments on a figure's node, edge,
+    group or mark need nothing new: the server's `where` describes them.
 - **`/artifacts`** lists the artifacts linked to this session; `/artifacts <slug>` opens one in the browser
   (`openBrowser`, not over SSH), signed in: it mints a one-time login URL for the artifact's path (`POST
   /api/login-codes` with `{next}`, valid two minutes, it sets the browser's sign-in cookie and redirects there) and

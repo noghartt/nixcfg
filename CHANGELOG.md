@@ -10,6 +10,10 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: the `artifact` tool and its prompt section know doc figures and dashboards: ```mermaid
+  and ```vega-lite blocks (inline `data.values` only, no `data.url` or embed options, no `width` to fill),
+  `layout: dashboard` with `##` cards and ` {.wide}`, and to present results in one dashboard doc rather than many
+  chart or diagram artifacts (`docs/pi-durable.md` Artifacts).
 - **home/noghartt/artifacts**: docs that mix text, diagrams and charts. A doc's fenced ```mermaid blocks are drawn by
   Pele and its ```vega-lite blocks by vega-embed, in place of their code, at full width, under a caption bar with a
   "View source" toggle; a block that cannot be drawn shows its parser message in an error box. Charts without a width

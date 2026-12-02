@@ -816,7 +816,11 @@ test("publish sends a doc as index.md linked to this session and leads with its 
 		assert.match(results[7]!, /"flow" is a diagram; a new version keeps its kind/u);
 		const recorded = (await s.harness.snapshot(ArtifactsDoc, context))!.artifacts.ar_1;
 		assert.deepEqual(recorded, { slug: "q3-plan", title: "Q3 plan", kind: "doc", url: `${server.url}/a/q3-plan`, conversation: null });
-		assert.match(s.requests[0]!.map((message) => JSON.stringify(message)).join("\n"), /give the user its review URL first/u, "the prompt section");
+		const prompt = s.requests[0]!.map((message) => JSON.stringify(message)).join("\n");
+		assert.match(prompt, /give the user its review URL first/u, "the prompt section");
+		assert.match(prompt, /```vega-lite \(a Vega-Lite JSON spec with inline data only: data\.values, no data\.url/u, "doc figures");
+		assert.match(prompt, /Frontmatter layout: dashboard renders a doc as a dashboard/u, "dashboards");
+		assert.match(prompt, /prefer one such doc over many chart or diagram artifacts/u, "the tool description");
 	} finally {
 		await s.close();
 		await server.close();
