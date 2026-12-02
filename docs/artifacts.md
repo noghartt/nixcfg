@@ -71,11 +71,15 @@ human and the agent edit. They are not static bundles that only get comments.
                                                                                          └─────────────────────────┘
 ```
 
-- **Server.** A single process on mellon, written in TypeScript on Node 24 (`node:sqlite`,
-  `node:http` or Hono), which matches pi-durable. Data lives in `/var/lib/artifacts`: SQLite
+- **Server.** A single process on mellon, written in TypeScript with **Effect 4** on Node 24
+  (`@effect/platform-node`, the API declared once as an Effect `HttpApi` with Schemas in
+  `shared/`, `node:sqlite` behind an Effect service). Data lives in `/var/lib/artifacts`: SQLite
   metadata plus a sha256 blob directory. One user, so no Postgres and no S3.
-- **Web UI.** A Vite + React shell with one editor per kind. Server to browser updates use SSE,
-  as the `/trace` viewer already does; browser to server uses POST.
+- **Web UI.** **Effect UI** (Elm-architecture components on Effect) with one view per kind; it
+  calls the server through a client derived from the same `HttpApi`. Third-party widgets
+  (vega-embed, Pele's SVG, later Excalidraw and Univer) mount as islands through Effect UI's DOM
+  mount or custom elements. Server to browser updates use SSE, as the `/trace` viewer already
+  does; browser to server uses POST.
 - **Bridge.** A native pi-durable extension, `src/artifacts.ts`, installed in `openDurable`. It
   makes outbound HTTPS calls only, so laptops behind NAT work and a sleeping Mac simply goes
   offline.
@@ -119,7 +123,7 @@ Adding a kind never touches the bridge: the server describes anchors, the bridge
 | `sheet` | Univer workbook snapshot (JSON, sparse `cellData`) | Univer (Apache-2.0 core with formulas; real-time collaboration is their paid Server SDK, which we do not need) | `{sheet, range: "B2:D9"}` | `read(range)` → Markdown table/CSV, `set(cells)`, `append(rows)`, `add_sheet` |
 | `canvas` | `.excalidraw` JSON (MIT) | Excalidraw; import from JSON Canvas and Mermaid | `{elementIds[], point}` in scene coordinates | `upsert(elements)`, `delete(ids)`, `from_mermaid(src)`, `read` → element summary |
 | `chart` | Vega-Lite spec `chart.vl.json` (BSD-3); data inline, from a file, or bound to a sheet range (`{"artifact": "q3-budget", "range": "A1:D9"}`, re-rendered when the sheet changes) | vega-embed | `{point}` plus the datum under it (`{field: value}`) | `set(spec)`, `patch(jsonPatch)`, `bind(sheet, range)` |
-| `diagram` | Mermaid `diagram.mmd` (MIT) | mermaid | `{nodeId}` or `{point}` | `write`, `replace(old,new)`; "open as canvas" converts to Excalidraw |
+| `diagram` | Mermaid syntax `diagram.mmd` | [Pele](https://pele.run) (Obsidian, MIT): renders Mermaid to SVG themed with CSS variables, synchronous, no runtime dependencies, every Mermaid 12.1 diagram type | `{nodeId?, label?, point}` (the SVG node under the click when Pele exposes one, else a normalized point) | `write`, `replace(old,new)`; "open as canvas" converts to Excalidraw |
 | `slides` | Markdown deck `slides.md`, `---` between slides (Marp-style) | own renderer over the doc kind's Markdown pipeline | `{slide, quote}` | as `doc`, plus `read(slide)` |
 | `app` | static directory + `artifact.json` manifest | sandboxed iframe + artifact SDK | CSS selector + text quote + point (artifact-server's anchor) | publish a version, read/write app state, push messages to the app |
 | `html`, `media`, `pdf` | files | iframe, `<img>`, `<video>`, pdf.js | selector or point | publish |
@@ -325,9 +329,11 @@ y-prosemirror or y-codemirror for docs) only if real simultaneous typing becomes
 
 ```
 home/noghartt/features/artifacts/     package.nix, default.nix (HM: installs the `artifacts` CLI)
-  server/                             Node 24 TypeScript: http, store, queue, SSE, kinds/, cli.ts (`artifacts serve|publish|token`)
-  web/                                Vite + React UI, built by buildNpmPackage and served by the server
-  tests/                              node --test against the server
+  package.json, package-lock.json     one npm workspace (shared, server, web), built by buildNpmPackage
+  shared/                             the HttpApi definition and Schemas (Protocol v0), kinds' anchor schemas
+  server/                             Effect 4 on Node 24: store, queue, SSE, kinds/, cli.ts (`artifacts serve|publish|token|open`)
+  web/                                Effect UI app (Vite), one view per kind, served by the server
+  tests/ (or *.test.ts beside code)   vitest + @effect/vitest, including the bridge contract test
 hosts/mellon/artifacts.nix            NixOS service, tailscale serve, VM test
 home/noghartt/features/pi-durable/src/artifacts.ts   bridge, `artifact` tool, /artifacts, message rendering
 home/noghartt/features/cli/agents/skills/artifacts/  skill: when to publish, anchors, review link first
@@ -338,13 +344,14 @@ docs/artifacts.md                     this file
 
 0. **Prove the loop.** In progress; the contract is in Protocol v0 below.
    - Build:
-     - a server with the `doc` kind (render plus comments plus chat), local on a Mac;
+     - a server with the kinds `doc`, `diagram` (Pele) and `chart` (Vega-Lite), each with comments,
+       plus chat, local on a Mac;
      - the pi-durable bridge with `publish`, `reply` and `chat`.
    - Exit criteria:
      - a browser comment arrives in the session as a follow-up;
      - the agent's reply shows up live in the browser;
      - killing the session mid-delivery neither loses nor duplicates the message.
-1. Editable docs, versions and diffs; the read-only kinds `chart`, `diagram` and `slides`; `app`
+1. Editable docs, versions and diffs; `slides`; `app`
    with the SDK (state, `agent.send`, `notify_app`); the skill.
 2. Canvas (Excalidraw) and sheet (Univer, plus the recalculation spike); charts bound to sheets;
    kind operations; chat mirroring; activity.
@@ -357,8 +364,22 @@ docs/artifacts.md                     this file
 1. Own server; artifact-server is a source of ideas only.
 2. The code lives in this flake (`home/noghartt/features/artifacts/`), like pi-durable and sbx.
    The web UI is the first npm-built bundle here (`buildNpmPackage`, a pinned `npmDepsHash`).
-3. Server runtime: Node 24 with native type stripping, `node:sqlite` and `node:http`, like
-   pi-durable; no server build step and no server npm dependencies.
+3. Stack: Effect everywhere it runs on the web side.
+   - **Server**: Node 24 (native type stripping, no server build step) with `effect` 4.x and
+     `@effect/platform-node`. The protocol is one `HttpApi` definition with Schemas in `shared/`,
+     implemented by the server and turned into a typed client for the UI. SQLite is `node:sqlite`
+     wrapped in an Effect service, so there are no native npm modules to build.
+   - **Web**: Effect UI (`@effect/ui`, `@effect/ui-kit`) built with Vite. It is in public preview
+     and not on npm: the packages come from a pkg.pr.new snapshot pinned to one commit SHA, and the
+     npm lock pins their tarball hashes. Its GitHub repository shows as archived, so a pinned
+     snapshot is the only supply; revisit when it lands on npm or moves.
+   - **Tests**: vitest with `@effect/vitest` (server and UI stories/scenes on happy-dom), run in
+     the Nix build.
+   - The pi-durable bridge cannot import these packages (pi-durable has no npm dependencies of its
+     own), so it follows this document, and the server's tests include a contract test that plays
+     the bridge's side.
+   - Charts: Vega-Lite (declarative JSON that models write well, datum-level selections for
+     anchors). Diagrams: Pele.
 4. Only the owner comments, over loopback or the tailnet. The trust rules above stay in place so
    other commenters can be added later.
 5. Sheet engine: Univer by default, revisited in Phase 2.
@@ -388,7 +409,7 @@ The contract between the server, the web UI and the pi-durable bridge. All bodie
 | Request | Body | Response |
 | --- | --- | --- |
 | `POST /api/agents` | `{host, sessionId, sessionName?, cwd, harness}` | `200 {agentId}`; upserts on host + sessionId |
-| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}` | `200 {delivery}` or `204` after up to `wait` s; doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent |
+| `POST /api/agents/:id/claims?wait=25` | `{activity?: "working" \| "idle"}` | `200 {delivery}` or `204` after up to `wait` s (absent = 0, capped at 30); doubles as heartbeat (online if seen in the last 60 s); claiming leases the delivery for 120 s, an expired lease requeues it; one active lease per agent: a claim while the agent still holds an unexpired lease returns that same delivery again with the lease renewed (a restarted bridge resumes at once; the `artifact:<deliveryId>` requestId dedups), and a newer claim from the same agent ends an older waiting one with `204`; unknown agent → `404` (re-register) |
 | `POST /api/deliveries/:id/delivered` | `{}` | `204`; idempotent |
 | `POST /api/deliveries/:id/failed` | `{reason}` | `204`; items go back to the human as not delivered |
 | `DELETE /api/agents/:id` | | `204`; marks offline on clean shutdown |
@@ -407,6 +428,14 @@ A delivery:
       "where": "selection: the heading 'Intro'", "quote": "…" } ] }
 ```
 
+Versions are always numbers in responses (`artifact.head` is the head number). Every `:id` in an
+artifact path accepts the id or the slug. A thread's (and a chat message's) `delivery` is
+`{id, state: "queued" | "leased" | "delivered" | "failed", reason?, at}`, or `null` when never sent.
+
+**Agent authorship.** The bearer token is per host, not per session, so bearer requests that
+write (publish, versions, chat, messages, thread state) send `X-Artifacts-Agent: <agentId>`.
+Without it the author falls back to the artifact's linked agent.
+
 `conversation` is `null` for main or a pi-durable conversation number. `where` comes from the
 kind's `describeAnchor`; `quote` is at most 300 characters. The server does not sanitize for the
 session; the bridge does.
@@ -419,6 +448,7 @@ session; the bridge does.
 | `POST /api/artifacts` | `{kind, title, slug?, files: {path: text}, link?: {agentId, conversation}}` | `201 {artifact, version, url}`; a bearer publish without `link` stays unlinked |
 | `GET /api/artifacts/:idOrSlug` | | `{artifact, version, files: [{path, mediaType, size, sha256}], link: {agentId, conversation, agent: {sessionName, host, online, activity}} \| null}` |
 | `POST /api/artifacts/:id/versions` | `{baseVersion, files, message?}` | `201 {version}` or `409 {head}` when `baseVersion` is not the head |
+| `GET /api/artifacts/:id/versions` | | `{versions: [{number, author, message, createdAt}]}` |
 | `GET /api/artifacts/:id/versions/:n/files/*path` | | the raw file |
 | `GET /api/artifacts/:id/read?version=` | | `{version, text}`: the kind's agent projection |
 | `PUT /api/artifacts/:id/link` | `{agentId, conversation}` | `200 {link}` |
