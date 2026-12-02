@@ -22,6 +22,7 @@ import { type Mark, Target, type ViewEvent } from "../../domain/Selection.ts"
 import { Float, Rect } from "../../float/Float.ts"
 import { anchorLabel, KindView } from "../../kinds/index.ts"
 import { ArtifactState, type ArtifactView, FileText, fileUrl } from "../../queries/Artifacts.ts"
+import { Theme } from "../../theme.ts"
 
 export const Layout = Schema.Literals(["wide", "medium", "narrow"])
 export type Layout = typeof Layout.Type
@@ -354,7 +355,8 @@ const fromView = (event: ViewEvent): ArtifactPageMessage => {
 
 const ArtifactPageDef = Html.component({
   name: "ArtifactPage",
-  props: Schema.Struct({ slug: Schema.String }),
+  /** `theme`: the resolved colour theme, from the app's preference (charts draw with it). */
+  props: Schema.Struct({ slug: Schema.String, theme: Theme }),
   model: ArtifactPageModel,
   message: ArtifactPageMessage,
   queries: {
@@ -680,7 +682,8 @@ const workspace = ArtifactPageDef.fragment((h, model: ArtifactPageModel, state: 
                   text: value,
                   marks,
                   active: model.hot ?? model.active,
-                  commentMode: model.commentMode
+                  commentMode: model.commentMode,
+                  dark: h.props.theme === "dark"
                 }, fromView)
             })
           )

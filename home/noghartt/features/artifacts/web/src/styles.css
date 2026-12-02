@@ -1,7 +1,8 @@
 /*
  * Artifacts UI, close to Claude's look without its assets: warm neutrals,
  * terracotta accent, system sans for the interface and a system serif for
- * prose (agent messages, doc bodies). Light and dark from the OS.
+ * prose (agent messages, doc bodies). Light by default; dark by choice, or
+ * the OS's when the preference is "system" (data-theme on <html>, theme.ts).
  * Breakpoints: wide >= 1100 px (conversation beside the artifact), medium
  * 700-1099 px (conversation in a drawer), narrow < 700 px (one pane at a time).
  */
@@ -42,8 +43,33 @@
   --pele-font: var(--sans);
 }
 
+/* Dark, by choice, or by the OS when the choice is "system". Nothing else reads the OS setting. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #262624;
+  --panel: #30302e;
+  --raised: #3a3a37;
+  --line: #3e3e38;
+  --line-strong: #52524b;
+  --fg: #f5f4ef;
+  --muted: #a6a39a;
+  --accent: #d97757;
+  --accent-fg: #1b1b19;
+  --accent-soft: rgba(217, 119, 87, 0.18);
+  --mark: rgba(217, 119, 87, 0.24);
+  --mark-active: rgba(217, 119, 87, 0.48);
+  --ok: #7cc48a;
+  --warn: #e8b85a;
+  --bad: #f28b82;
+  --focus: #d97757;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.45);
+  --pele-surface: #3a3a37;
+  --pele-surface-alt: #44443f;
+  --pele-border: #5c5c55;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root[data-theme="system"] {
     color-scheme: dark;
     --bg: #262624;
     --panel: #30302e;
@@ -133,6 +159,9 @@ textarea, input[type="text"] {
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 650; text-decoration: none; color: var(--fg); letter-spacing: -0.01em; }
+.top { justify-content: space-between; gap: 1rem; }
+.theme-button { border-color: transparent; background: transparent; color: var(--muted); }
+.theme-button:hover:not(:disabled) { color: var(--fg); }
 
 /* ---------------------------------------------------------------- home */
 

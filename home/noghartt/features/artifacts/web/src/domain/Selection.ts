@@ -38,4 +38,6 @@ export interface KindViewProps {
   /** The thread to show as active (picked, or hovered in the stream). */
   readonly active: string | null
   readonly commentMode: boolean
+  /** The resolved colour theme, for what CSS cannot restyle (charts). */
+  readonly dark: boolean
 }

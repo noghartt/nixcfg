@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import type { Artifact, Thread } from "../../../../shared/src/Domain.ts"
 import type { Target } from "../../domain/Selection.ts"
 import { Float } from "../../float/Float.ts"
+import { RenderChart } from "../../kinds/chart.ts"
 import { RenderDoc } from "../../kinds/doc.ts"
 import type { ArtifactView } from "../../queries/Artifacts.ts"
 import {
@@ -87,7 +88,7 @@ const doc = (commentMode: boolean) => RenderDoc({ markdown, marks: [], active: n
 
 /** The page loaded on the head version, its mounts acknowledged. */
 const loaded = Effect.gen(function*() {
-  const s = yield* HtmlScene.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+  const s = yield* HtmlScene.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
   s.loaded("state", view)
     .loaded("file", markdown)
     .mounted(WatchLayout, "wide")
@@ -138,7 +139,7 @@ describe("ArtifactPage", () => {
 
   it.effect("story: Ask puts the selection in a quote chip on the chat; sending carries it as context", () =>
     Effect.gen(function*() {
-      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
       s.loaded("state", view)
         .loaded("file", markdown)
         .send(ArtifactPageMessage.MeasuredLayout({ layout: "narrow" }))
@@ -159,7 +160,7 @@ describe("ArtifactPage", () => {
 
   it.effect("story: the quote chip can be removed; Escape closes floats, then comment mode", () =>
     Effect.gen(function*() {
-      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
       s.loaded("state", view)
         .loaded("file", markdown)
         .send(ArtifactPageMessage.SelectedText({ target: selection }))
@@ -180,7 +181,7 @@ describe("ArtifactPage", () => {
 
   it.effect("story: the conversation column collapses and opens again, remembered; [ does the same", () =>
     Effect.gen(function*() {
-      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
       s.loaded("state", view).loaded("file", markdown)
       assert.isFalse(s.model.collapsed)
       s.send(ArtifactPageMessage.ClickedSidebar())
@@ -204,7 +205,7 @@ describe("ArtifactPage", () => {
 
   it.effect("story: Ask and Reply in the conversation open a collapsed column; a new agent message does not", () =>
     Effect.gen(function*() {
-      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
       s.loaded("state", view)
         .loaded("file", markdown)
         .send(ArtifactPageMessage.RestoredSidebar({ collapsed: true }))
@@ -233,9 +234,27 @@ describe("ArtifactPage", () => {
       assert.isFalse(s.model.collapsed)
     }))
 
+  it.effect("scene: a chart is drawn again when the theme changes", () =>
+    Effect.gen(function*() {
+      const spec = JSON.stringify({ data: { values: [{ month: "Mar", revenue: 120 }] }, mark: "bar" })
+      const chart: ArtifactView = { ...view, artifact: { ...artifact, kind: "chart", slug: "revenue" } }
+      const drawn = (dark: boolean) => RenderChart({ spec, marks: [], active: null, commentMode: false, dark })
+      const s = yield* HtmlScene.make(ArtifactPageNoDeps, { slug: "revenue", theme: "light" })
+      s.loaded("state", chart)
+        .loaded("file", spec)
+        .mounted(WatchLayout, "wide")
+        .mounted(RestoreSidebar, false)
+        .expectMount(ResizeColumn())
+        .expectMount(drawn(false))
+        .props({ slug: "revenue", theme: "dark" })
+        .expectMount(drawn(true))
+        .props({ slug: "revenue", theme: "light" })
+        .expectMount(drawn(false))
+    }))
+
   it.effect("story: versions step back and forward, and the latest follows the head", () =>
     Effect.gen(function*() {
-      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan" })
+      const s = yield* Story.make(ArtifactPageNoDeps, { slug: "q3-plan", theme: "light" })
       s.loaded("state", view).loaded("file", markdown).send(ArtifactPageMessage.ClickedPreviousVersion())
       assert.strictEqual(s.model.version, 1)
       s.loaded("file", "# v1\n").send(ArtifactPageMessage.ClickedNextVersion())

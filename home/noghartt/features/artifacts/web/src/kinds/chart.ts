@@ -54,7 +54,16 @@ interface VegaItem {
 
 export const RenderChart = Mount.makeStream(
   "RenderChart",
-  { args: { spec: Schema.String, marks: Schema.Array(Mark), active: Schema.NullOr(Schema.String), commentMode: Schema.Boolean } },
+  {
+    args: {
+      spec: Schema.String,
+      marks: Schema.Array(Mark),
+      active: Schema.NullOr(Schema.String),
+      commentMode: Schema.Boolean,
+      /** The chosen theme (not the OS's): a change draws the chart again. */
+      dark: Schema.Boolean
+    }
+  },
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
       const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
@@ -63,6 +72,7 @@ export const RenderChart = Mount.makeStream(
       )
       const frame = figureFrame(node)
       let spec: string | undefined
+      let dark: boolean | undefined
       let commentMode = false
       let finalize: (() => void) | undefined
       let hovered: unknown
@@ -87,12 +97,11 @@ export const RenderChart = Mount.makeStream(
             finalize?.()
           })
       )
-      const draw = (source: string) =>
+      const draw = (source: string, darkTheme: boolean) =>
         Effect.promise(async () => {
           finalize?.()
           finalize = undefined
           try {
-            const dark = globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches === true
             const result = await embed(frame.canvas, chartSpec(source), {
               // Forced, whatever the spec says: Vega-Lite only, no actions menu, no loading.
               mode: "vega-lite",
@@ -103,7 +112,7 @@ export const RenderChart = Mount.makeStream(
               expr: expressionInterpreter,
               defaultStyle: false,
               tooltip: false,
-              ...(dark ? { theme: "dark" as const } : {}),
+              ...(darkTheme ? { theme: "dark" as const } : {}),
               config: { background: "transparent" }
             })
             finalize = result.finalize
@@ -136,9 +145,10 @@ export const RenderChart = Mount.makeStream(
         })
       yield* Stream.runForEach(changes, (args) =>
         Effect.gen(function*() {
-          if (args.spec !== spec) {
+          if (args.spec !== spec || args.dark !== dark) {
             spec = args.spec
-            yield* draw(args.spec)
+            dark = args.dark
+            yield* draw(args.spec, args.dark)
           }
           if (commentMode !== args.commentMode) {
             commentMode = args.commentMode
@@ -155,6 +165,12 @@ export const ChartView = <M>(h: Html.H<M>, props: KindViewProps, toMessage: (eve
     .class("figure", "chart")
     .attr("aria-label", "Chart")
     .onMount(
-      RenderChart({ spec: props.text, marks: props.marks, active: props.active, commentMode: props.commentMode })
+      RenderChart({
+        spec: props.text,
+        marks: props.marks,
+        active: props.active,
+        commentMode: props.commentMode,
+        dark: props.dark
+      })
         .pipe(Mount.map(toMessage))
     )

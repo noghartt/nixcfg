@@ -91,15 +91,17 @@ buildNpmPackage {
     runHook preInstallCheck
     export HOME="$TMPDIR/home" ARTIFACTS_STATE_DIR="$TMPDIR/state" XDG_CONFIG_HOME="$TMPDIR/config"
     "$out/bin/artifacts" --help | grep -q '^usage: artifacts'
-    port=$((20000 + RANDOM % 20000))
-    base="http://127.0.0.1:$port"
     # A subshell, so its EXIT trap stops the server whatever fails, without
-    # replacing stdenv's own EXIT handler.
+    # replacing stdenv's own EXIT handler. Port 0: the system picks a free one
+    # (a random port can be taken where the build shares the host's network),
+    # and the banner says which.
     (
-      "$out/bin/artifacts" serve --port "$port" &
+      "$out/bin/artifacts" serve --port 0 >"$TMPDIR/serve.log" &
       server=$!
       trap 'kill $server 2>/dev/null' EXIT
-      for _ in $(seq 50); do curl -sf "$base/" >/dev/null && break; sleep 0.2; done
+      for _ in $(seq 50); do grep -q '^artifacts: serving ' "$TMPDIR/serve.log" && break; sleep 0.2; done
+      base=$(sed -n 's/^artifacts: serving //p' "$TMPDIR/serve.log")
+      curl -sf "$base/" >/dev/null
       curl -sf -D "$TMPDIR/headers" "$base/a/anything" | grep -q '<div id="app">'
       grep -qi '^content-security-policy:.*frame-ancestors' "$TMPDIR/headers"
       # No session, no API; the one-time link from `artifacts open` (no browser over "SSH") signs in.

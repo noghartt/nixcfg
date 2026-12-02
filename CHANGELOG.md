@@ -259,6 +259,11 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/artifacts**: the web UI is light by default whatever the OS asks for. Dark is a choice, and "system"
+  follows the OS. An icon button at the right of the top bar cycles Light → Dark → System on every page; the choice is
+  kept in localStorage (`artifacts.theme`) and applied as `data-theme` on `<html>`. The served page starts light
+  (no inline script), and only `system` reads `prefers-color-scheme`. Charts are drawn again when the theme changes;
+  diagrams, highlights, code, the sign-in and home pages follow through CSS (`docs/artifacts.md` Web UI).
 - **home/noghartt/artifacts**: on wide screens the conversation column collapses, so the artifact takes the full width.
   The header's sidebar button (`aria-expanded`, an unread badge while hidden) or `[` toggles it, and the collapse is
   remembered in localStorage next to the column width. Ask and "Reply in the conversation" re-open it; a new agent

@@ -7,10 +7,19 @@ import { FetchHttpClient } from "effect/http"
 import { closeStreamsOnBackForwardCache, trackedFetch } from "./api/streams.ts"
 import { App } from "./App.ts"
 import { AppRoute } from "./routes.ts"
+import { applyToDocument, storedPreference } from "./theme.ts"
 
 closeStreamsOnBackForwardCache()
 
-const Main = BrowserHost.mount(App, Router.props(AppRoute), document.getElementById("app")!).pipe(
+// index.html ships data-theme="light"; a stored choice replaces it before anything is drawn.
+const initialTheme = storedPreference()
+applyToDocument(initialTheme)
+
+const Main = BrowserHost.mount(
+  App,
+  Effect.map(Router.props(AppRoute), (props) => ({ ...props, initialTheme })),
+  document.getElementById("app")!
+).pipe(
   Layer.provide([
     BrowserRouter.layer({ routes: AppRoute }),
     FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, trackedFetch)))

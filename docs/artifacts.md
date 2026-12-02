@@ -589,9 +589,24 @@ The server, the `doc`, `diagram` and `chart` kinds and the web UI live in
 ### Web UI
 
 The UI follows claude.ai with an artifact open. It uses warm neutrals and a terracotta accent,
-system sans for the interface and a system serif for prose, with no webfonts. Light and dark
-follow `prefers-color-scheme`.
+system sans for the interface and a system serif for prose, with no webfonts.
 
+- **Theme.**
+  - The UI is light by default, whatever the OS asks for. Dark is a choice, and "system" follows
+    the OS.
+  - The preference (`light`, `dark` or `system`) is kept in localStorage as `artifacts.theme`
+    and applied as `data-theme` on `<html>`.
+  - The served `index.html` already carries `data-theme="light"`, so the first paint is light
+    without an inline script. `main.ts` applies a stored choice before mounting.
+  - The stylesheet's base palette is light. The dark one applies under `[data-theme="dark"]`, or
+    under `[data-theme="system"]` when `prefers-color-scheme: dark`; that query is the only place
+    the OS setting is read, and `color-scheme` follows the theme.
+  - Pele diagrams, highlights, code blocks, the sign-in page and the home page all draw from those
+    CSS variables.
+  - Charts are drawn again with the resolved theme when it changes. The app passes it down;
+    vega-embed's dark theme is used for dark.
+  - The control is an icon button at the right of the top bar on every page. It cycles
+    Light → Dark → System, and its tooltip and label name the current choice.
 - **Layout.**
 
   | Width | Layout |
