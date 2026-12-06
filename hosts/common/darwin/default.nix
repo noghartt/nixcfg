@@ -18,6 +18,7 @@
 
   nixpkgs.config.allowUnfree = true;
   nixpkgs.overlays = [
+    flake.outputs.overlays.agents
     flake.outputs.overlays.codex
     flake.outputs.overlays.ghostty
     flake.outputs.overlays.opencode

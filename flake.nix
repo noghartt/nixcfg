@@ -104,6 +104,7 @@
       );
     in
     {
+      overlays.agents = import ./overlays/agents.nix self.inputs.nixpkgs-darwin;
       overlays.codex = import ./overlays/codex.nix;
       overlays.ghostty = import ./overlays/ghostty.nix;
       overlays.opencode = import ./overlays/opencode.nix;

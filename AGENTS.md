@@ -92,8 +92,12 @@ docs/                        per-feature design notes (read the matching doc bef
   past its `verifiedPiVersion` (see `docs/pi-durable.md`).
   `overlays/ghostty.nix` (Darwin only) keeps `ghostty-bin` at a release newer than the
   locked `nixpkgs-darwin` and steps aside once the lock reaches that version.
-  `overlays/opencode.nix` (Darwin only) replaces opencode 2.2.5's stale `node_modules` hash
-  (NixOS/nixpkgs#582673) and steps aside once nixpkgs changes it.
+  `overlays/agents.nix` takes the agent harnesses every host runs (Pi, OpenCode) from
+  `nixpkgs-darwin` on all hosts, so Mellon's separate `nixos-unstable` lock cannot leave
+  them on a different version than the Macs; tools pinned in the repo (OmO, Claude Code,
+  Codex, Herdr) already match. `overlays/opencode.nix` replaces opencode 2.2.5's stale
+  `node_modules` hash per platform (NixOS/nixpkgs#582673) and steps aside once nixpkgs
+  changes it.
   `overlays/grok-bot.nix` (NixOS only) repackages Cursor's Grok Bot Electron app from the
   vendor's .deb (autoPatchelf + Wayland wrapper); Mellon installs it through Home Manager.
   `overlays/claude-desktop.nix` (NixOS only) does the same for Anthropic's Claude Desktop
