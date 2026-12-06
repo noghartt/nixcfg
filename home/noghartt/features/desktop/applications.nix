@@ -4,6 +4,5 @@
     discord
     slack
     spotify
-    zotero
   ];
 }

@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `/login [provider]`, pi's `/login`. Bare, it opens pi's provider list with every
+  provider's account (OAuth) and API-key sign-in and whether it is configured; an exact provider id signs in at once,
+  asking for the method when it has both. Sign-in runs in pi's login dialog beside the agent and is saved to the
+  agent dir's `auth.json`. The catalog is refreshed, and a conversation without a usable model gets the provider's
+  default. API keys no longer need `pi auth login` (`docs/pi-durable.md` Accounts).
 - **home/noghartt/pi-durable**: background tasks like Claude Code's background shells, on `watch`: a hidden command
   watcher keeps its whole output in a log file (named in the tool result and exit report), and `conversations read
   <name>` shows a command watcher's output so far (the log's tail, or its Rex pane). The prompt steers servers such as
@@ -252,9 +257,20 @@ whenever it feels like a checkpoint.
   `PI_DURABLE_ENV_KEEP` / `PI_DURABLE_ENV_EXCLUDE` (globs) and `PI_DURABLE_ENV_SCRUB=0` adjust it, and the bash
   guidelines tell the model to ask for a key instead of hunting for one. pi-durable itself and hooks keep the full
   environment; sandboxes never received local variables (`docs/pi-durable.md` Secrets in commands).
+- **mellon**: The ultrawide runs at 2560x1080@55 behind the ITE HDMI box instead of 1920x1080.
+  The box hides the monitor's EDID and carries about 165 MHz, so `ultrawide-edid.nix` loads an
+  override EDID at boot; 60/75 Hz needs the box out of the path. Niri matches monitors by name,
+  not connector, since connector names shift with GPU driver load order.
+- **overlays**: Pi and OpenCode now run the same version on every host. Mellon took them from
+  its own `nixos-unstable` lock, which had drifted from the Macs' `nixpkgs-unstable`
+  (Pi 1.4.0 vs 1.5.0, OpenCode 2.2.1 vs 2.2.5); `overlays/agents.nix` now builds both from
+  `nixpkgs-darwin` everywhere. OpenCode's node_modules hash fix now covers Linux too.
 
 ### Removed
 
+- **home/noghartt/desktop**: Zotero. nixpkgs' zotero 10.0.9 is not in the binary cache, and building it
+  needs `firefox-onecrl`, whose only source is a web.archive.org snapshot that is unreachable, so it blocked
+  every Mellon rebuild.
 - **home/noghartt/pi-durable**: the Antigravity (`agy`) integration, as Google bans accounts used through
   third-party harnesses: the `antigravity` tool, `runner: antigravity` agents (`gemini`, `gemini-worker`, and the
   tools-only `antigravity-subagent`), and Antigravity swarm members. Agent files that set `runner` other than `pi`
