@@ -1061,11 +1061,20 @@ on the next one, and requests go back to the first account once its window reset
     of the editor (method list, URL, opened in the browser, pasted code), `/accounts login <provider>`
     signs the agent dir in to any provider whose pi auth has OAuth (`getProviders()`; exact ids only,
     since it replaces that provider's login), refreshes its catalog and puts its models in `/model`.
-    API-key logins stay with `pi auth login`. Both run beside the agent, not queued behind commands;
+    API keys go through `/login`. Both run beside the agent, not queued behind commands;
     inside Rex the tab shows them as waiting on the user. The dialog and its method list are view
     layers (`TuiView.layer`), as is an approval: one asked during a sign-in shows over the dialog and
     gives it back when answered, and whichever finishes first leaves the other on screen.
   - `/accounts remove <name>` asks first, then deletes the account; `main` is never removed.
+- `/login [provider]` is pi's `/login` on the agent dir's `auth.json`. Bare, it opens pi's
+  `OAuthSelectorComponent` over every provider's sign-ins (`loginOptions()`: an account through OAuth and an API key
+  where the provider has them, with whether it is configured), filtered as you type; this skips pi's first "account or
+  API key" step, since each row says which it is. An exact provider id (any case) signs in at once, or asks for the
+  method when the provider has both; anything else opens the list with it as the search. The sign-in is the same
+  dialog and `controller.login` as `/accounts login`, with the method (`modelRuntime.login(id, "oauth" | "api_key")`);
+  an API key a provider takes only from outside pi (environment, AWS profile, `models.json`) ends in a notice. As
+  after pi's `/login`, the catalog is refreshed and a conversation without a usable model gets the provider's default
+  (`defaultModelPerProvider`). `tests/accounts.test.ts` covers the matching and completions.
   - Subcommands, provider IDs and account names complete. Sign-in (`loginAccount`), the order and
     removal (`recordLogin`, `removeAccount`) are the same functions `pi-durable accounts` runs; a
     cancelled first sign-in leaves no account directory.
@@ -1260,8 +1269,8 @@ Not carried over from agy:
 - multi-machine swarms;
 - copying uncommitted changes into worktrees, which are cut from HEAD as for `worker` subagents.
 
-Not there: Pi extensions (Durable has its own extension model, see below), `/login` (`/accounts
-login <provider>` covers OAuth; API keys go through `pi auth login`), `/settings`, `/export`, `/share`, images.
+Not there: Pi extensions (Durable has its own extension model, see below), `/logout` (`pi auth logout`),
+`/settings`, `/export`, `/share`, images. `/login` is there (Accounts).
 
 ## Tools
 

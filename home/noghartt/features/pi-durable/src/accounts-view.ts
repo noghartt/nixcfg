@@ -4,6 +4,7 @@
 import type { AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { LoginDialogComponent } from "#pi/index.js";
+import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { theme } from "#pi/modes/interactive/theme/theme.js";
 import { type AccountRow, accountsOverview, blockText, MAIN_ACCOUNT, type OverviewInput, type ProviderAccounts } from "./accounts.ts";
 import { authFileEmails } from "./limits.ts";
@@ -116,6 +117,26 @@ export function accountsCompletions(argument: string, sources: CompletionSources
 			}));
 	}
 	return [];
+}
+
+/** `/login <provider>`: the sign-ins of the provider with exactly that id (any case), in the order they are listed. */
+export function loginMatches(options: readonly AuthSelectorProvider[], ref: string): AuthSelectorProvider[] {
+	const id = ref.trim().toLowerCase();
+	return options.filter((option) => option.id.toLowerCase() === id);
+}
+
+/** Completions for the text after `/login `: each provider once, with the ways it signs in. */
+export function loginCompletions(prefix: string, options: readonly AuthSelectorProvider[]): AutocompleteItem[] {
+	const providers = new Map<string, { name: string; ways: string[] }>();
+	for (const option of options) {
+		const provider = providers.get(option.id) ?? { name: option.name, ways: [] };
+		provider.ways.push(option.authType === "oauth" ? "account" : "API key");
+		providers.set(option.id, provider);
+	}
+	const query = prefix.trim().toLowerCase();
+	return [...providers]
+		.filter(([id]) => id.toLowerCase().startsWith(query))
+		.map(([id, { name, ways }]) => ({ value: id, label: id, description: `${name} (${ways.join(", ")})` }));
 }
 
 /** What `/accounts <args>` asks for. */

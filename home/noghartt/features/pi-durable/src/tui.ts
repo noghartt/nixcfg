@@ -44,8 +44,10 @@ import {
 	initTheme,
 	keyText,
 	LoginDialogComponent,
+	OAuthSelectorComponent,
 	SessionSelectorComponent,
 } from "#pi/index.js";
+import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { branchTree } from "./branches.ts";
 import { KeybindingsManager } from "#pi/core/keybindings.js";
 import { editInExternalEditor } from "#pi/modes/interactive/external-editor.js";
@@ -80,6 +82,8 @@ import {
 	accountsCompletions,
 	accountsLines,
 	dialogInteraction,
+	loginCompletions,
+	loginMatches,
 	parseAccountsCommand,
 } from "./accounts-view.ts";
 import { SwarmBoardComponent } from "./swarm-board.ts";
@@ -1353,10 +1357,10 @@ export async function runDurableTui(
 				if (provider === undefined) {
 					return controller.notify(
 						"error",
-						`No provider "${command.provider}" to sign in to (API keys: pi auth login <provider> --api-key). Providers: ${providers.map((candidate) => candidate.id).join(", ")}`,
+						`No provider "${command.provider}" to sign in to (API keys: /login <provider>). Providers: ${providers.map((candidate) => candidate.id).join(", ")}`,
 					);
 				}
-				return signIn({ kind: "provider", id: provider.id }, provider.id, provider.name, `Login to ${provider.name}`);
+				return signIn({ kind: "provider", id: provider.id, method: "oauth" }, provider.id, provider.name, `Login to ${provider.name}`);
 			}
 			case "remove": {
 				const name = command.name;
@@ -1379,6 +1383,63 @@ export async function runDurableTui(
 				);
 			}
 		}
+	};
+
+	/** pi's /login on one provider's sign-in: its dialog, or a notice when the provider is set up outside pi. */
+	const startLogin = (option: AuthSelectorProvider): void => {
+		if (option.authType === "api_key" && !(option.method !== undefined && "login" in option.method && option.method.login)) {
+			return controller.notify(
+				"info",
+				`${option.name}: ${option.method?.name ?? "its credentials"} are configured outside pi (environment or models.json)`,
+			);
+		}
+		signIn({ kind: "provider", id: option.id, method: option.authType }, option.id, option.name, `Login to ${option.name}`);
+	};
+
+	/** pi's provider list: every provider's account and API-key sign-in with its status, filtered as you type. */
+	const showLoginProviders = (search?: string): void => {
+		const options = [...controller.loginOptions()];
+		if (options.length === 0) return controller.notify("info", "No login providers available.");
+		view.mount(
+			new OAuthSelectorComponent(
+				"login",
+				options,
+				(id, authType) => {
+					view.restoreEditor();
+					const option = options.find((candidate) => candidate.id === id && candidate.authType === authType);
+					if (option !== undefined) startLogin(option);
+				},
+				() => view.restoreEditor(),
+				search,
+				view.ui,
+			),
+		);
+	};
+
+	/** `/login [provider]`: bare, the provider list; an exact id signs in, asking how when it has both ways. */
+	const loginCommand = (args: string): void => {
+		const ref = args.trim();
+		if (ref === "") return showLoginProviders();
+		const matches = loginMatches(controller.loginOptions(), ref);
+		if (matches.length === 0) return showLoginProviders(ref);
+		if (matches.length === 1) return startLogin(matches[0]!);
+		const label = (option: AuthSelectorProvider): string =>
+			option.authType === "api_key"
+				? "Sign in with an API key"
+				: ((option.method !== undefined && "loginLabel" in option.method ? option.method.loginLabel : undefined) ??
+					"Sign in with an account");
+		view.mount(
+			new ListSelector(
+				`Select authentication method for ${matches[0]!.name}:`,
+				matches.map((option) => ({ value: option.authType, label: label(option) })),
+				(value) => {
+					view.restoreEditor();
+					const option = matches.find((candidate) => candidate.authType === value);
+					if (option !== undefined) startLogin(option);
+				},
+				() => view.restoreEditor(),
+			),
+		);
 	};
 
 	const showSessions = (): void => {
@@ -1522,6 +1583,12 @@ export async function runDurableTui(
 			name: "artifacts",
 			description: "Artifacts linked to this session on the artifacts server; a slug opens one in the browser",
 			argumentHint: "[slug]",
+		},
+		{
+			name: "login",
+			description: "Sign in to a provider with an account or an API key, as pi's /login",
+			argumentHint: "[provider]",
+			getArgumentCompletions: (prefix) => loginCompletions(prefix, controller.loginOptions()),
 		},
 		{
 			name: "accounts",
@@ -1672,6 +1739,8 @@ export async function runDurableTui(
 					.catch((error: unknown) => controller.notify("error", `Trace failed: ${error instanceof Error ? error.message : String(error)}`));
 			case "artifacts":
 				return void controller.artifacts(args);
+			case "login":
+				return loginCommand(args);
 			case "accounts":
 				return accountsCommand(args);
 			case "mcp":

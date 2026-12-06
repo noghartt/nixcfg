@@ -30,7 +30,14 @@ import {
 	recordLogin,
 	removeAccount,
 } from "./accounts.ts";
-import { accountsCompletions, accountsLines, loadAccounts, parseAccountsCommand } from "./accounts-view.ts";
+import {
+	accountsCompletions,
+	accountsLines,
+	loadAccounts,
+	loginCompletions,
+	loginMatches,
+	parseAccountsCommand,
+} from "./accounts-view.ts";
 import { authFileEmails } from "./limits.ts";
 
 initTheme();
@@ -153,6 +160,34 @@ test("/accounts completes subcommands, providers and account names", () => {
 		["remove work", "remove spare"],
 	);
 	assert.deepEqual(accountsCompletions("nope x", sources), []);
+});
+
+test("/login matches a provider's sign-ins by exact id and completes each provider once", () => {
+	const options = [
+		{ id: "anthropic", name: "Anthropic", authType: "oauth" as const },
+		{ id: "anthropic", name: "Anthropic", authType: "api_key" as const },
+		{ id: "openai", name: "OpenAI", authType: "api_key" as const },
+		{ id: "openai-codex", name: "ChatGPT", authType: "oauth" as const },
+	];
+	assert.deepEqual(
+		loginMatches(options, " Anthropic ").map((option) => option.authType),
+		["oauth", "api_key"],
+	);
+	// A prefix is not a match: the provider list opens with it as the search instead.
+	assert.deepEqual(
+		loginMatches(options, "openai").map((option) => option.id),
+		["openai"],
+	);
+	assert.deepEqual(loginMatches(options, "open"), []);
+	assert.deepEqual(loginCompletions("", options), [
+		{ value: "anthropic", label: "anthropic", description: "Anthropic (account, API key)" },
+		{ value: "openai", label: "openai", description: "OpenAI (API key)" },
+		{ value: "openai-codex", label: "openai-codex", description: "ChatGPT (account)" },
+	]);
+	assert.deepEqual(
+		loginCompletions("OPENAI-", options).map((item) => item.value),
+		["openai-codex"],
+	);
 });
 
 test("loadAccounts adds each signed-in login's email; the panel shows emails, the active account and blocks", async () => {

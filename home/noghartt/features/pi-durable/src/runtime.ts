@@ -126,7 +126,9 @@ import {
 	Schedules,
 	SessionSandbox,
 } from "./state.ts";
-import { resolveCliModel } from "#pi/core/model-resolver.js";
+import { defaultModelPerProvider, resolveCliModel } from "#pi/core/model-resolver.js";
+import { compareProviders } from "#pi/core/preferred-providers.js";
+import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
@@ -320,9 +322,12 @@ export interface DurableController {
 	accountNames(): readonly string[];
 	/** The providers pi signs in to through OAuth, for `/accounts login`. */
 	loginProviders(): readonly LoginProvider[];
+	/** Every provider's account (OAuth) and API-key sign-in with whether it is configured, as pi's /login lists them. */
+	loginOptions(): readonly AuthSelectorProvider[];
 	/**
 	 * Sign in through `interaction` (pi's login dialog): an extra Claude account, which joins the fallback at once, or
-	 * the agent dir to a provider, whose models join /model. Failures and cancels end as notices.
+	 * the agent dir to a provider by account or API key, whose models join /model; a conversation without a usable
+	 * model gets the provider's default, as after pi's /login. Failures and cancels end as notices.
 	 */
 	login(target: LoginTarget, interaction: AuthInteraction): Promise<void>;
 	/** Delete an extra Claude account and stop falling back to it. */
@@ -368,7 +373,7 @@ export interface DurableController {
 
 export type LoginTarget =
 	| { readonly kind: "account"; readonly name: string }
-	| { readonly kind: "provider"; readonly id: string };
+	| { readonly kind: "provider"; readonly id: string; readonly method: "oauth" | "api_key" };
 
 export interface OpenDurableOptions {
 	readonly cwd?: string;
@@ -1703,6 +1708,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			},
 			accountNames: () => extraAccountNames(),
 			loginProviders: () => loginProviders(modelRuntime),
+			loginOptions: () => loginOptions(modelRuntime),
 			// Not queued behind commands: the dialog waits on the user while the agent keeps working.
 			login: async (target, interaction) => {
 				const getDeviceId = () => resources.settings.getOrCreateDeviceId();
@@ -1717,11 +1723,16 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						notice("info", `Signed ${what} in; Claude requests fall back to it from now on (${accounts.pool.size} accounts).`);
 						return;
 					}
-					const provider = loginProviders(modelRuntime).find((candidate) => candidate.id === target.id);
-					if (provider === undefined) throw new Error(`${target.id} has no account sign-in; use pi auth login ${target.id}`);
+					const provider = loginOptions(modelRuntime).find(
+						(candidate) => candidate.id === target.id && candidate.authType === target.method,
+					);
+					if (provider === undefined) {
+						throw new Error(`${target.id} has no ${target.method === "oauth" ? "account" : "API key"} sign-in`);
+					}
+					const done = target.method === "oauth" ? `Logged in to ${provider.name}` : `Saved API key for ${provider.name}`;
 					let lagged: string | undefined;
 					try {
-						await modelRuntime.login(provider.id, "oauth", interaction, { getDeviceId });
+						await modelRuntime.login(provider.id, target.method, interaction, { getDeviceId });
 					} catch (error) {
 						// As pi's /login: the login is stored, only the local model state could not follow it.
 						if (!(error instanceof CredentialSynchronizationError)) throw error;
@@ -1733,10 +1744,25 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						.refresh({ providers: [provider.id], signal: AbortSignal.timeout(15_000) })
 						.catch(() => undefined);
 					update({ models: models() });
-					const count = modelRuntime.getAvailableSnapshot().filter((model) => model.provider === provider.id).length;
+					const available = modelRuntime.getAvailableSnapshot().filter((model) => model.provider === provider.id);
+					// As pi's /login: a conversation with no usable model gets the provider's default one.
+					const ref = agentOf(state.conversation).model;
+					const usable = ref !== undefined && modelRuntime.getModel(ref.provider, ref.modelId) !== undefined;
+					const defaultId = defaultModelPerProvider[provider.id as keyof typeof defaultModelPerProvider];
+					const fallback = usable ? undefined : available.find((model) => model.id === defaultId);
+					if (fallback !== undefined) {
+						const thinking: ModelThinkingLevel = agentOf(state.conversation).thinkingLevel ?? "off";
+						await command(async () => {
+							await current.configure(
+								{ model: { provider: fallback.provider, modelId: fallback.id }, thinkingLevel: clampThinkingLevel(fallback, thinking) },
+								context,
+							);
+						});
+					}
+					const selected = fallback === undefined ? "" : ` Selected ${fallback.provider}/${fallback.id}.`;
 					if (lagged !== undefined) {
-						notice("warning", `Logged in to ${provider.name}, but local model state could not be synchronized: ${lagged}`);
-					} else notice("info", `Logged in to ${provider.name}; ${count} of its models are in /model.`);
+						notice("warning", `${done}, but local model state could not be synchronized: ${lagged}`);
+					} else notice("info", `${done}; ${available.length} of its models are in /model.${selected}`);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					if (interaction.signal?.aborted === true || message === "Login cancelled") notice("info", "Login cancelled.");
@@ -2089,6 +2115,31 @@ function loginProviders(runtime: ModelRuntime): LoginProvider[] {
 		.filter((provider) => provider.auth.oauth !== undefined)
 		.map((provider) => ({ id: provider.id, name: provider.name }))
 		.sort((left, right) => left.id.localeCompare(right.id));
+}
+
+/** Every way pi signs in to a provider, as its /login lists them: an account (OAuth), an API key, and whether one is set. */
+function loginOptions(runtime: ModelRuntime): AuthSelectorProvider[] {
+	const options: AuthSelectorProvider[] = [];
+	for (const provider of runtime.getProviders()) {
+		const auth = runtime.getProviderAuthStatus(provider.id);
+		const source = auth.label ?? auth.source;
+		const status = auth.configured
+			? {
+					type: runtime.isUsingOAuth(provider.id) ? ("oauth" as const) : ("api_key" as const),
+					...(source === undefined ? {} : { source }),
+				}
+			: undefined;
+		const common = {
+			id: provider.id,
+			name: provider.name,
+			subscription: provider.auth.oauth?.isSubscription === true,
+			...(status === undefined ? {} : { status }),
+		};
+		if (provider.auth.oauth) options.push({ ...common, authType: "oauth", method: provider.auth.oauth });
+		if (provider.auth.apiKey) options.push({ ...common, authType: "api_key", method: provider.auth.apiKey });
+	}
+	// Stable, so a provider's account sign-in stays above its API key.
+	return options.sort(compareProviders);
 }
 
 /** References (`@session:`, `@agent:`, `@label:`) are expanded only when an input may hold one. */
