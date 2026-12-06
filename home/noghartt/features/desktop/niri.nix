@@ -90,9 +90,17 @@ in
         focus-follows-mouse
     }
 
-    // Without a refresh rate niri takes the highest one at that resolution (75 Hz).
-    output "HDMI-A-2" {
+    // Matched by name: connector names shift with GPU driver load order.
+    // The LG plugged in directly; without a refresh rate niri takes the
+    // highest one at that resolution (75 Hz).
+    output "LG Electronics LG HDR WFHD 0x01010101" {
         mode "2560x1080"
+        scale 1
+    }
+    // The same LG behind the ITE HDMI box, which caps it at 55 Hz
+    // (hosts/mellon/ultrawide-edid.nix).
+    output "Integrated Tech Express Inc ITE HDMI Unknown" {
+        mode "2560x1080@55.001"
         scale 1
     }
 

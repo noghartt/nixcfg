@@ -14,6 +14,7 @@
     ./disk.nix
     ./boot.nix
     ./nvidia.nix
+    ./ultrawide-edid.nix
     ./desktop.nix
     ./mouse.nix
     ./audio.nix
