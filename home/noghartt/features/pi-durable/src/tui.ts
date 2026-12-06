@@ -1,4 +1,7 @@
-import { rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ModelThinkingLevel, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
@@ -50,6 +53,8 @@ import {
 import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { branchTree } from "./branches.ts";
 import { KeybindingsManager } from "#pi/core/keybindings.js";
+import { readClipboardFilePaths, readClipboardText } from "#pi/utils/clipboard.js";
+import { extensionForImageMimeType, readClipboardImage } from "#pi/utils/clipboard-image.js";
 import { editInExternalEditor } from "#pi/modes/interactive/external-editor.js";
 import { formatTokens } from "#pi/modes/interactive/components/footer.js";
 import { type StatusIndicator, WorkingStatusIndicator } from "#pi/modes/interactive/components/status-indicator.js";
@@ -317,6 +322,7 @@ export class DurableTui {
 			this.#ui.requestRender();
 		});
 		this.#editor.onAction("app.editor.external", () => void this.#editExternally(handlers));
+		this.#editor.onPasteImage = () => void this.#pasteClipboard(handlers);
 		this.#editor.onAction("app.message.followUp", () => {
 			const text = this.#editor.getText().trim();
 			if (!text) return;
@@ -373,6 +379,35 @@ export class DurableTui {
 	}
 
 	/** pi's app.editor.external: hand the terminal to the editor on the prompt, and take its text back on a clean exit. */
+	/**
+	 * Ctrl+V, as Pi does: copied files paste their paths, an image is saved to a temp file whose path is pasted (the
+	 * read tool attaches it), and text is the fallback. Terminals carry text only, so the image never arrives as input.
+	 */
+	async #pasteClipboard(handlers: Handlers): Promise<void> {
+		try {
+			const insert = (text: string): void => {
+				this.#editor.insertTextAtCursor(text);
+				this.#ui.requestRender();
+			};
+			const files = await readClipboardFilePaths();
+			if (files) {
+				if (files.some((file) => /\p{Cc}/u.test(file))) throw new Error("a copied file path holds control characters");
+				return insert(files.join("\n"));
+			}
+			const image = await readClipboardImage();
+			if (image) {
+				const ext = extensionForImageMimeType(image.mimeType) ?? "png";
+				const file = join(tmpdir(), `pi-durable-clipboard-${randomUUID()}.${ext}`);
+				await writeFile(file, image.bytes);
+				return insert(file);
+			}
+			const text = await readClipboardText();
+			if (text) insert(text);
+		} catch (error) {
+			handlers.warn(`Pasting from the clipboard failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	async #editExternally(handlers: Handlers): Promise<void> {
 		const content = this.#editor.getExpandedText();
 		this.#ui.stop();

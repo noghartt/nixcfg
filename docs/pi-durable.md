@@ -1270,7 +1270,9 @@ Not carried over from agy:
 - copying uncommitted changes into worktrees, which are cut from HEAD as for `worker` subagents.
 
 Not there: Pi extensions (Durable has its own extension model, see below), `/logout` (`pi auth logout`),
-`/settings`, `/export`, `/share`, images. `/login` is there (Accounts).
+`/settings`, `/export`, `/share`, image attachments. `/login` is there (Accounts). Ctrl+V pastes as in Pi: copied
+files paste their paths, a clipboard image is saved to `$TMPDIR/pi-durable-clipboard-<uuid>.<ext>` and its path pasted
+(the agent reads it with `read`), text is the fallback (`#pasteClipboard` in `src/tui.ts`).
 
 ## Tools
 

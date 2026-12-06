@@ -10,6 +10,8 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: Ctrl+V pastes from the clipboard as Pi does: copied files as paths, an image as the
+  path of a temp file holding it, else text. It did nothing before, so images could not be pasted.
 - **home/noghartt/pi-durable**: `/login [provider]`, pi's `/login`. Bare, it opens pi's provider list with every
   provider's account (OAuth) and API-key sign-in and whether it is configured; an exact provider id signs in at once,
   asking for the method when it has both. Sign-in runs in pi's login dialog beside the agent and is saved to the
