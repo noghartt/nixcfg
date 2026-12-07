@@ -447,7 +447,7 @@ export class Sandboxes {
 				? "Ports are not reachable from outside the sandbox."
 				: `A server listening on a port is reachable at ${url} (that one is port 8000; change the port, within the provider's allowed range). The URL is private to the user's account.`,
 			comesBack,
-			"watch commands and the research tools run on the user's machine, not in the sandbox.",
+			"watch commands, antigravity and the research tools run on the user's machine, not in the sandbox.",
 		]
 			.filter(Boolean)
 			.join("\n");

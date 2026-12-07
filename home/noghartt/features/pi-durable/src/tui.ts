@@ -1855,7 +1855,7 @@ export async function runDurableTui(
 	});
 	view.setCommands(commands(), references);
 
-	// Tools that must ask the user get a list in place of the editor: yes/no, or a restore's choices (/rewind).
+	// Tools that must ask the user (antigravity's allowWrites) get a list in place of the editor: yes/no, or a restore's choices (/rewind).
 	const ask = (
 		title: string,
 		heading: string,

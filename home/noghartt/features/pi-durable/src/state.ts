@@ -170,9 +170,28 @@ export const Labels = defineDoc<LabelsState>({
 	checkpointWhen: () => false,
 });
 
+/**
+ * An Antigravity member: no conversation, but one agy conversation continued across runs. A post that mentions it is
+ * queued, and a run (a `pi-durable.swarm-agy` task) gives agy every post it has not seen and posts agy's answer.
+ */
+export type SwarmAgyMember = {
+	model: string;
+	cwd: string;
+	allowWrites: boolean;
+	/** The profile's instructions, as they were when it joined. */
+	instructions?: string;
+	/** agy's conversation ID, once the first run started it. */
+	conversation?: string;
+	/** The live run; absent while it waits on the board. */
+	run?: TaskId;
+	/** Posts that mention it and that no run has answered yet. */
+	queue: number[];
+};
+
 export type SwarmMember = {
-	/** Absent only in swarms recorded when Antigravity members (since removed) had none. */
+	/** Absent for an Antigravity member, which has none. */
 	conversationId?: ConversationId;
+	agy?: SwarmAgyMember;
 	profile: string;
 	/** The `swarm add` call that made it, so a rerun after a crash finds it. */
 	createdBy: TaskId;
@@ -189,8 +208,10 @@ export type SwarmPost = {
 	from: string;
 	text: string;
 	time: number;
-	/** The `post_message` call that wrote it, so a rerun does not post twice. */
+	/** The `post_message` call (or Antigravity run) that wrote it, so a rerun does not post twice. */
 	by?: TaskId;
+	/** Which of its run's rounds an Antigravity member's post answers. */
+	round?: number;
 };
 
 export type SwarmThread = { title: string; members: string[] };

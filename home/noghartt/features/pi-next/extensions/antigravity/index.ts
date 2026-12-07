@@ -88,8 +88,8 @@ export default function (pi: ExtensionAPI) {
 			"with its own tools (file reading, search, shell, web search, browser) on Google's Antigravity models. " +
 			"Returns its final answer and a log of the tools it used. By default it cannot write files. " +
 			`Model IDs (default ${DEFAULT_MODEL}): gemini-4-{neon,hydrogen}-{low,medium,high,xhigh}, ` +
-			"gemini-4-{carbon,argon}-{low,medium,high}, gemini-3.8-flash-{low,medium,high}, " +
-			"claude-opus-5-5-{low,medium,high}, claude-sonnet-5-5-{low,medium,high}, gpt-oss-120b-medium. " +
+			"gemini-4-carbon-{low,medium,high}, " +
+			"claude-opus-5-5-{low,medium,high}, claude-sonnet-5-5-{low,medium,high}. " +
 			"The agent starts with no knowledge of this conversation: give it full context in `task`. " +
 			"Pass `conversationId` from a previous result to continue that agy conversation.",
 		promptSnippet: "Delegate a self-contained task to an Antigravity (agy) sub-agent on Gemini/Claude models",

@@ -158,8 +158,8 @@ async function callerName(read: DocumentReader, id: ConversationId, parent: Task
  * Selected everywhere: the switch task, the `afterRun` hook that applies a switch waiting for the run's end, and the
  * hook that refuses a call the profile does not allow: a model's, and a nested one (a code mode script's, a tool's), so
  * a tool installed a moment ago (a server that just connected, `sandbox_run` after `/sandbox`) is refused before the
- * filter catches up. A tools-only tool (code mode's internals) runs only under the tool that owns it, whatever the
- * profile.
+ * filter catches up. A tools-only tool (a subagent's agy run, code mode's internals) runs only under the tool that owns it, whatever the
+ * profile: from a code mode script it could write without the approval `antigravity` asks for.
  */
 export function createCapabilities(registry: RegistryReader, profiles?: Profiles): Extension {
 	holder.registry = registry;

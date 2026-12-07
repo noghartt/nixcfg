@@ -53,7 +53,7 @@ function threadState(members: readonly SwarmBoardMember[]): string {
 
 /**
  * The swarm's board, refreshed while shown: an overview of the goal and threads, then the roster and the posts (newest
- * first) in one filterable list. Enter on a member opens its conversation (one without, from an older swarm, shows its latest post); on a post, shows
+ * first) in one filterable list. Enter on a member opens its conversation (an Antigravity member, which has none, shows its latest post); on a post, shows
  * it in full below.
  */
 export class SwarmBoardComponent extends Container implements Focusable {
@@ -216,7 +216,7 @@ export class SwarmBoardComponent extends Container implements Focusable {
 				member.branch ?? "main checkout",
 				`read #${member.lastRead}`,
 			].filter(Boolean);
-			// A member of an older swarm may have no conversation to open: Enter shows its latest post.
+			// An Antigravity member has no conversation to open: Enter shows its latest post.
 			const value = member.conversationId === undefined ? `a:${member.name}` : `m:${member.conversationId}`;
 			this.#search.set(value, `${member.name} ${traits.join(" ")}`);
 			items.push({ value, label: `${icon(member)} ${member.name}`, description: traits.join(" · ") });

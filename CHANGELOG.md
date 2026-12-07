@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: the Antigravity (`agy`) integration is back (the `antigravity` tool, `runner:
+  antigravity` agents `gemini` and `gemini-worker`, Antigravity swarm members). Google's 2026-12-01 terms allow
+  calling the unmodified agy CLI as a subagent or headless from another harness; only reusing its OAuth tokens or
+  using agy as a raw model proxy stays banned. The agy model list drops the departing Gemini 3.8 Flash, Argon and
+  gpt-oss (also in bare `pi`'s extension).
 - **home/noghartt/pi-durable**: Ctrl+V pastes from the clipboard as Pi does: copied files as paths, an image as the
   path of a temp file holding it, else text. It did nothing before, so images could not be pasted.
 - **home/noghartt/pi-durable**: `/login [provider]`, pi's `/login`. Bare, it opens pi's provider list with every
@@ -277,10 +282,6 @@ whenever it feels like a checkpoint.
 - **home/noghartt/desktop**: Zotero. nixpkgs' zotero 10.0.9 is not in the binary cache, and building it
   needs `firefox-onecrl`, whose only source is a web.archive.org snapshot that is unreachable, so it blocked
   every Mellon rebuild.
-- **home/noghartt/pi-durable**: the Antigravity (`agy`) integration, as Google bans accounts used through
-  third-party harnesses: the `antigravity` tool, `runner: antigravity` agents (`gemini`, `gemini-worker`, and the
-  tools-only `antigravity-subagent`), and Antigravity swarm members. Agent files that set `runner` other than `pi`
-  now fail to load. Bare `pi`'s `antigravity` extension is untouched.
 - **mellon**: agentbox (systemd-nspawn sandboxes, root daemon, net profiles, `sandbox.internal` DNS
   and tailnet route, opnix sandbox env catalog) and its `checks.x86_64-linux.agentbox` VM test.
 - **home/noghartt**: exebox (exe.dev sandboxes) on Palantir and Mithril, replaced by `sbx`.

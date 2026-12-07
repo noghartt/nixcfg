@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from "@earendil-works/chord/context";
 import {
 	AgentDoc,
 	type AgentState,
@@ -16,14 +16,16 @@ import {
 	type TaskId,
 	type ToolExecutionApi,
 	type ToolRegistration,
+	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { type AgyOutcome, DEFAULT_MODEL as AGY_DEFAULT_MODEL, execAgy } from "./antigravity.ts";
 import { type Host, oneLine } from "./host.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { AgentDefinition } from "./agents.ts";
 import { Identity, MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
 import { Anchor, type ChildSpec, createChild, parentOf, prepareChild, wrapUp } from "./subagent.ts";
-import { summarizeWorktree } from "./worktrees.ts";
+import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 import { rootOf, TodoDoc, type TodoItem, todoSummary } from "./todo.ts";
 
 /** Who wrote a post: a member's name, or the coordinator. */
@@ -37,6 +39,13 @@ const MONITOR_SECONDS = Number(process.env.PI_DURABLE_SWARM_MONITOR_SECONDS) || 
 const READ_LIMIT = 50;
 /** Workers one add call may start. */
 const MAX_ADD = 12;
+/** How often a running Antigravity member checks whether it was killed. */
+const AGY_KILL_POLL_MS = 2000;
+/** Posts one Antigravity run is given at most, how much of each, and how long its answer may be as a post. */
+const AGY_POSTS = 40;
+const AGY_POST_CHARS = 4000;
+const AGY_ANSWER_CHARS = 8000;
+
 const text = (value: string) => ({ output: [{ type: "text" as const, text: value }] });
 
 const COORDINATOR_GUIDE = `You coordinate a swarm: worker agents, each its own conversation, that collaborate through one shared message board. The user talks to you and to nobody else; the workers talk to you and to each other on the board.
@@ -56,8 +65,9 @@ Start it:
 Pick each member's model:
 - Every member runs on its agent's model; the agents list names them. general copies your own model, the dearest choice when you run on a large one: give it only parts that need your level of judgment.
 - Match the model to the part: a fast, cheap implementer for well-specified, mechanical edits, tests and small fixes; a strong one for design, tricky bugs and anything that needs judgment; a read-only scout for searching code and answering questions. A swarm of cheap workers judged by you is the point.
-- Set thinking per member when the agent's level does not fit the part: low or minimal for mechanical edits and lookups, high or xhigh for hard reasoning and reviews.
+- Set thinking per member when the agent's level does not fit the part: low or minimal for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -low, -medium or -high variant.
 - Mix model families. A verifier on another family than the author it checks catches more (an OpenAI reviewer for a Claude author, and the other way round). When the right approach is unclear, let two families attempt it side by side and keep the better result.
+- Antigravity agents (Gemini through agy) join as members too. They have no conversation: a post that mentions one runs agy with every post it has not seen, and agy's answer is posted as its reply, so brief them self-contained. Read-only ones suit second opinions and web or browser research; writing ones work only in their own worktree.
 
 Keep it going:
 - You are woken by posts that mention you; while you sleep the swarm costs you nothing. Read the rest with read_board.
@@ -80,8 +90,65 @@ const WORKER_GUIDE = `You are a member of a swarm: worker agents, each its own c
 - The swarm shares one todo list with the coordinator. Claim the items that are yours (todo update, status in_progress) when you start them, mark each done with a note on how you checked it, or blocked with what you need. Leave other members' items alone; add an item for work you find that nobody owns yet.
 - When your part is finished (committed, if you have a worktree), post "@coordinator [done] <what you did, where, how you checked it>". When blocked, post "@coordinator [blocked] <what you need>".
 - Change only the files your brief gives you.
-- Members may run on other models.
+- Members may run on other models. Antigravity members (Gemini through agy) cannot read the board: a post that mentions one hands it every post since its last reply, and its answer comes back as its post.
 - Waiting costs nothing: end your turn by passing wait: true to your last post_message, or by calling swarm_wait alone. A post that mentions you wakes you.`;
+
+/** The first message of an Antigravity member's agy conversation, before the posts it has not seen. */
+function agyGuide(name: string, member: Readonly<SwarmMember>): string {
+	const agy = member.agy!;
+	const workspace =
+		member.worktree !== undefined && agy.allowWrites
+			? `You work in your own git worktree at ${member.worktree.path}, on branch ${member.worktree.branch}; others work in the ` +
+				"main checkout and their own worktrees at the same time. Change files only inside it, and commit your work on " +
+				"that branch before you report it done: the coordinator reviews and merges it."
+			: "You are read-only: do not change files, report what you find.";
+	return [
+		`You are "${name}", a member of a swarm: agents, each on its own model, that collaborate through one shared message ` +
+			"board with a coordinator, who talks to the user. You cannot read or post on the board yourself: each message " +
+			"you get carries the board posts you have not seen, and your final answer is posted on the board as your reply, " +
+			"verbatim.",
+		[
+			"- The posts that mention you (@" + name + ") are your work; the first is your brief. Start on it right away.",
+			"- Make your final answer the post itself: short and concrete, no greetings. Refer to earlier posts as #seq.",
+			"- @name wakes that member, @coordinator the coordinator, @all everyone; mention only who must act. A reply that " +
+				"mentions nobody goes to whoever mentioned you.",
+			"- When your part is finished, answer \"@coordinator [done] <what you did, where, how you checked it>\"; when " +
+				"blocked, \"@coordinator [blocked] <what you need>\".",
+			"- Change only the files your brief gives you.",
+		].join("\n"),
+		workspace,
+		agy.instructions || undefined,
+	]
+		.filter(Boolean)
+		.join("\n\n");
+}
+
+/** What one round of an Antigravity member asks agy: the posts it has not seen, and who to answer when it mentions nobody. */
+type AgyAsk = { prompt: string; newest: number; askers: string[] };
+
+function agyAsk(swarm: Readonly<SwarmState>, name: string, member: Readonly<SwarmMember>): AgyAsk {
+	const unread = swarm.posts.filter((post) => post.seq > member.lastRead && post.from !== name);
+	const shown = unread.slice(-AGY_POSTS);
+	const omitted = unread.length - shown.length;
+	const posts = shown.map((post) => {
+		const body = post.text.length > AGY_POST_CHARS ? `${post.text.slice(0, AGY_POST_CHARS)}… (cut)` : post.text;
+		return `#${post.seq} ${post.from}: ${body}`;
+	});
+	const askers = [
+		...new Set(unread.filter((post) => mentioned(swarm, post.text, post.from).includes(name)).map((post) => post.from)),
+	];
+	const first = member.agy?.conversation === undefined;
+	const prompt = [
+		first ? agyGuide(name, member) : undefined,
+		`${first ? "Board posts you have not seen" : "Board posts since your last reply"}, oldest first` +
+			`${omitted > 0 ? ` (${omitted} older ones left out)` : ""}:`,
+		posts.join("\n\n"),
+		first ? undefined : "Your final answer is your next post.",
+	]
+		.filter(Boolean)
+		.join("\n\n");
+	return { prompt, newest: swarm.posts.at(-1)?.seq ?? member.lastRead, askers: askers.length > 0 ? askers : [COORDINATOR] };
+}
 
 // ─── Board ───────────────────────────────────────────────────────────────────
 
@@ -159,8 +226,9 @@ function formatPost(post: SwarmPost): string {
 	return `#${post.seq} ${post.from} (${new Date(post.time).toISOString().slice(11, 19)}): ${post.text}`;
 }
 
-/** Whether a member is at work: its conversation has a live run. */
+/** Whether a member is at work: its conversation has a live run, or its Antigravity run is live. */
 async function isWorking(reader: DocumentReader, member: Readonly<SwarmMember>, context: Context): Promise<boolean> {
+	if (member.agy !== undefined) return member.agy.run !== undefined;
 	if (member.conversationId === undefined) return false;
 	return (await reader.snapshot(LiveDoc, member.conversationId, context))?.run !== undefined;
 }
@@ -178,10 +246,25 @@ async function modelOf(reader: DocumentReader, id: ConversationId, context: Cont
 	return `${agent.model.provider}/${agent.model.modelId}${agent.thinkingLevel === undefined ? "" : `:${agent.thinkingLevel}`}`;
 }
 
+const AGY_LEVEL = /-(low|medium|high|xhigh)$/u;
+
+/**
+ * The agy model for a thinking level: agy has no thinking setting, but most of its models come in -low, -medium, -high
+ * (and for Gemini 4 Neon and Hydrogen -xhigh) variants. Other models (gpt-oss comes in -medium only) are kept.
+ */
+export function agyModelFor(model: string, thinking: ModelThinkingLevel | undefined): string {
+	if (thinking === undefined || !/^(gemini|claude)-/u.test(model) || !AGY_LEVEL.test(model)) return model;
+	const xhigh = /^gemini-4-(neon|hydrogen)-/u.test(model);
+	const level = thinking === "off" || thinking === "minimal" ? "low" : thinking === "xhigh" && !xhigh ? "high" : thinking;
+	return model.replace(AGY_LEVEL, `-${level}`);
+}
+
 async function memberModel(reader: DocumentReader, member: Readonly<SwarmMember>, context: Context): Promise<string | undefined> {
+	if (member.agy !== undefined) return `antigravity/${member.agy.model}`;
 	return member.conversationId === undefined ? undefined : modelOf(reader, member.conversationId, context);
 }
 
+/** How to reach a member outside the board: its conversation, or its agy conversation. */
 /** A member's own branch, local or in the session's sandbox, and where it is. */
 function memberBranch(member: Readonly<SwarmMember>): { branch: string; at: string } | undefined {
 	if (member.worktree !== undefined) return { branch: member.worktree.branch, at: member.worktree.path };
@@ -192,7 +275,8 @@ function memberBranch(member: Readonly<SwarmMember>): { branch: string; at: stri
 }
 
 function memberWhere(member: Readonly<SwarmMember>): string {
-	return `conversation #${member.conversationId}`;
+	if (member.agy === undefined) return `conversation #${member.conversationId}`;
+	return `Antigravity${member.agy.conversation === undefined ? "" : `, agy conversation ${member.agy.conversation}`}`;
 }
 
 async function statusText(reader: DocumentReader, swarm: Readonly<SwarmState>, context: Context): Promise<string> {
@@ -262,7 +346,7 @@ export const SwarmMonitor = defineTask<null, MonitorState, null>({
 				const last = swarm.posts.at(-1);
 				const idle = members.map(([name, member]) => {
 					const unread = swarm.posts.filter((p) => p.seq > member.lastRead && p.from !== name).length;
-					return `${name} #${member.conversationId} (read through #${member.lastRead}${unread > 0 ? `, ${unread} unread` : ""})`;
+					return `${name} ${member.agy === undefined ? `#${member.conversationId}` : "(Antigravity)"} (read through #${member.lastRead}${unread > 0 ? `, ${unread} unread` : ""})`;
 				});
 				const report =
 					"Stall: nobody in the swarm is working, and it is not done. " +
@@ -292,6 +376,166 @@ export const SwarmMonitor = defineTask<null, MonitorState, null>({
 	},
 	abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
+
+// ─── Antigravity members ─────────────────────────────────────────────────────
+
+type AgyRunInput = { name: string; started: number };
+type AgyRunState = { phase: "run"; round: number } | { phase: "deliver"; round: number };
+
+const completed = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
+
+/**
+ * Inside a commit: queue `seq` for the Antigravity members among `names`, and start a run for each that has none. Runs
+ * belong to the coordinator's conversation, in the background, so they outlive whoever posted.
+ */
+async function queueAgy(tx: Tx, doc: SwarmState, names: readonly string[], seq: number): Promise<void> {
+	for (const name of names) {
+		const member = doc.members[name];
+		if (member?.agy === undefined || member.killed === true || doc.coordinator === undefined) continue;
+		if (!member.agy.queue.includes(seq)) member.agy.queue.push(seq);
+		member.agy.run ??= await tx.createTask(
+			SwarmAgyRun,
+			{ name, started: doc.started ?? 0 },
+			{ ownership: { kind: "conversation" }, conversationId: doc.coordinator, background: true },
+		);
+	}
+}
+
+/**
+ * An Antigravity member at work: round after round, it gives agy every post the member has not seen (continuing one agy
+ * conversation), posts agy's answer as the member, and wakes who that post mentions, until no post that mentions the
+ * member is left. Each round's question is a memo and each post records its round, so a rerun after a crash asks agy
+ * the same and posts once; an agy run a crash cut off runs again.
+ */
+export const SwarmAgyRun = defineTask<AgyRunInput, AgyRunState, null>({
+	name: "pi-durable.swarm-agy",
+	version: 1,
+	initial: () => ({ phase: "run", round: 1 }),
+	phases: {
+		run: async (task, runtime, context) => {
+			const { name, started } = task.input;
+			const round = task.state.checkpoint.round;
+			const swarm = await runtime.snapshot(Swarm, context);
+			const member = swarm?.members[name];
+			const gone = (doc: Readonly<SwarmState> | undefined) =>
+				doc === undefined || (doc.started ?? 0) !== started || doc.members[name]?.agy === undefined || doc.members[name]!.killed === true;
+			if (gone(swarm)) return settle(runtime, name, started, context);
+			const agy = member!.agy!;
+			const ask = await runtime.memo<AgyAsk>(`ask-${round}`, agyAsk(swarm!, name, member!), context);
+
+			// Killing the member (or ending the swarm) stops agy; closing the Harness stops it too, and it runs again later.
+			const killed = new AbortController();
+			const poll = setInterval(() => {
+				void runtime
+					.snapshot(Swarm, context)
+					.then((doc) => gone(doc) && killed.abort())
+					.catch(() => {});
+			}, AGY_KILL_POLL_MS);
+			let outcome: AgyOutcome | undefined;
+			let failure: string | undefined;
+			try {
+				outcome = await execAgy(
+					{
+						task: ask.prompt,
+						model: agy.model,
+						cwd: agy.cwd,
+						allowWrites: agy.allowWrites,
+						...(agy.conversation === undefined ? {} : { conversationId: agy.conversation }),
+					},
+					{ output: () => {}, details: async () => {} },
+					withAbortSignal(killed.signal, withAbortSignal(runtime.signal, context)),
+				);
+			} catch (error) {
+				if (runtime.signal.aborted) throw error;
+				if (killed.signal.aborted) return settle(runtime, name, started, context);
+				failure = error instanceof Error ? error.message : String(error);
+			} finally {
+				clearInterval(poll);
+			}
+
+			let body = outcome?.answer ?? "";
+			if (body.length > AGY_ANSWER_CHARS) body = `${body.slice(0, AGY_ANSWER_CHARS)}… (cut)`;
+			if (!body) {
+				const why = failure ?? `status ${outcome?.details.status ?? `exit ${outcome?.exitCode}`}${outcome?.details.notes.length ? `: ${oneLine(outcome.details.notes.join(" "), 300)}` : ""}`;
+				body = `@coordinator [blocked] agy (${agy.model}) gave no answer (${why}).`;
+			} else if (outcome?.failed === true) {
+				body += `\n\n(agy ended with status ${outcome.details.status ?? `exit ${outcome.exitCode}`})`;
+			}
+			if (mentioned(swarm!, body, name).length === 0) body = `${ask.askers.map((asker) => `@${asker}`).join(" ")} ${body}`;
+			const conversation = outcome?.details.conversationId;
+
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(Swarm);
+				const self = doc.members[name];
+				if ((doc.started ?? 0) !== started || self?.agy === undefined) return completed;
+				if (conversation !== undefined) self.agy.conversation = conversation;
+				self.lastRead = Math.max(self.lastRead, ask.newest);
+				self.agy.queue = self.agy.queue.filter((seq) => seq > ask.newest);
+				const posted = doc.posts.some((post) => post.by === runtime.taskId && post.round === round);
+				// After [done] the board takes no posts, as for every member.
+				if (!posted && doc.active && self.killed !== true) {
+					const post: SwarmPost = { seq: doc.next, from: name, text: body, time: runtime.now(), by: runtime.taskId, round };
+					const readers = mentioned(doc, body, name);
+					const sent = wakes(doc, post, readers.filter((reader) => readerConversation(doc, reader) !== undefined));
+					const unread = doc.posts.some((p) => p.seq > self.lastRead && p.from !== name);
+					doc.next++;
+					doc.posts.push(post);
+					if (!unread) self.lastRead = post.seq;
+					for (const { reader, caughtUp } of sent) if (caughtUp) setLastRead(doc, reader, post.seq);
+					await queueAgy(tx, doc, readers, post.seq);
+				}
+				return { status: "running", checkpoint: { phase: "deliver", round } };
+			}, context);
+		},
+		// A phase of its own, so a crash between the post and its wakes still sends them; request IDs keep each to one.
+		deliver: async (task, runtime, context) => {
+			const { name, started } = task.input;
+			const round = task.state.checkpoint.round;
+			const swarm = await runtime.snapshot(Swarm, context);
+			const post = swarm?.posts.find((p) => p.by === runtime.taskId && p.round === round);
+			if (swarm !== undefined && post !== undefined && (swarm.started ?? 0) === started) {
+				const readers = mentioned(swarm, post.text, name).filter((reader) => readerConversation(swarm, reader) !== undefined);
+				for (const { reader, draft } of wakes(swarm, post, readers)) {
+					await (await runtime.conversation(readerConversation(swarm, reader)!, context))?.submit(draft, context);
+				}
+			}
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(Swarm);
+				const self = doc.members[name];
+				if ((doc.started ?? 0) !== started || self?.agy === undefined) return completed;
+				// Mentioned again while agy worked: another round.
+				if (self.agy.queue.length > 0 && self.killed !== true) return { status: "running", checkpoint: { phase: "run", round: round + 1 } };
+				if (self.agy.run === runtime.taskId) delete self.agy.run;
+				return completed;
+			}, context);
+		},
+	},
+	abort: (task, runtime, context) =>
+		runtime.commit(async (tx) => {
+			const doc = await tx.doc(Swarm);
+			const self = doc.members[task.input.name];
+			if ((doc.started ?? 0) === task.input.started && self?.agy?.run === runtime.taskId) delete self.agy.run;
+			return { status: "terminal", outcome: { status: "aborted" } };
+		}, context),
+});
+
+/** Ends a run that has nothing left to do: its member was killed, or its swarm is gone. */
+function settle(
+	runtime: { readonly taskId: TaskId; commit: (change: (tx: Tx) => Promise<typeof completed>, context: Context) => Promise<void> },
+	name: string,
+	started: number,
+	context: Context,
+): Promise<void> {
+	return runtime.commit(async (tx) => {
+		const doc = await tx.doc(Swarm);
+		const self = doc.members[name];
+		if ((doc.started ?? 0) === started && self?.agy !== undefined) {
+			self.agy.queue = [];
+			if (self.agy.run === runtime.taskId) delete self.agy.run;
+		}
+		return completed;
+	}, context);
+}
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
 
@@ -410,11 +654,13 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				const record = doc.members[member];
 				if (record === undefined) continue;
 				record.killed = true;
+				if (record.agy !== undefined) record.agy.queue = [];
 			}
 		}, context);
 		const lines: string[] = [];
 		for (const member of names) {
 			const record = swarm.members[member]!;
+			// An Antigravity member's run sees the mark and stops agy.
 			if (record.conversationId !== undefined) await (await api.conversation(record.conversationId, context))?.abort(context);
 			// A member in a sandboxed session works in a worktree inside the sandbox; that one is wrapped up there.
 			const identity = record.conversationId === undefined ? undefined : await api.snapshot(Identity, record.conversationId, context);
@@ -482,6 +728,8 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 			);
 		}
 		const profile = host.agents.get(args.agent.trim());
+		const agy = profile.runner === "antigravity";
+		const agyModel = agyModelFor(profile.model ?? AGY_DEFAULT_MODEL, args.thinking);
 		// Members hand work over through local branches the coordinator merges, so a sandbox agent joins in a worktree.
 		const isolation =
 			args.workspace === "worktree" || (args.workspace === undefined && profile.isolation.startsWith("sandbox"))
@@ -489,15 +737,22 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				: args.workspace === "inherit"
 					? "none"
 					: undefined;
+		const cwd = (await api.agent(context)).cwd ?? host.cwd;
 		type Prepared = {
 			name: string;
 			worktree?: WorktreeInfo;
-			child: Awaited<ReturnType<typeof prepareChild>>;
+			child?: Awaited<ReturnType<typeof prepareChild>>;
+			cwd: string;
 		};
 		const prepared: Prepared[] = [];
 		for (const [index, name] of names.entries()) {
 			// Keyed by the call and position, so a rerun reuses the worktree.
 			const key = `sw${api.taskId}-${index}`;
+			if (agy) {
+				if ((isolation ?? profile.isolation) !== "worktree") prepared.push({ name, cwd });
+				else prepared.push({ name, ...(await ensureWorktree(cwd, host.sessionDir, host.sessionId, key)) });
+				continue;
+			}
 			const spec: ChildSpec = {
 				name,
 				agent: profile.name,
@@ -508,7 +763,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				...(args.thinking === undefined ? {} : { thinking: args.thinking }),
 			};
 			const child = await prepareChild(host, orchestration, await parentOf(api, context), spec, key, context);
-			prepared.push({ name, child, ...(child.identity.worktree === undefined ? {} : { worktree: child.identity.worktree }) });
+			prepared.push({ name, child, cwd: child.change.cwd ?? cwd, ...(child.identity.worktree === undefined ? {} : { worktree: child.identity.worktree }) });
 		}
 		const brief = args.brief.trim();
 		const started = await api
@@ -541,7 +796,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 						profile: profile.name,
 						createdBy: api.taskId,
 						...(item.worktree === undefined ? {} : { worktree: item.worktree }),
-						...(item.child.identity.sandbox?.worktreeOf === undefined
+						...(item.child?.identity.sandbox?.worktreeOf === undefined
 							? {}
 							: {
 									sandboxWorktree: {
@@ -552,6 +807,24 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 									},
 								}),
 					};
+					if (item.child === undefined) {
+						// Its first run is given the posts after lastRead: the brief onwards.
+						doc.members[item.name] = {
+							...common,
+							lastRead: post.seq - 1,
+							agy: {
+								model: agyModel,
+								cwd: item.cwd,
+								// Writes only ever land in its own worktree.
+								allowWrites: profile.allowWrites === true && item.worktree !== undefined,
+								...(profile.instructions ? { instructions: profile.instructions } : {}),
+								queue: [],
+							},
+						};
+						await queueAgy(tx, doc, [item.name], post.seq);
+						result.push({ name: item.name, post });
+						continue;
+					}
 					// The member hangs off a background anchor of the coordinator: Esc there leaves it working.
 					const anchor = await tx.createTask(Anchor, null, { ownership: { kind: "conversation" }, background: true });
 					const id = await createChild(tx, anchor, item.child.change, item.child.identity, item.child.profile);
@@ -570,12 +843,13 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				for (const item of prepared) {
 					if (known[item.name]?.createdBy === api.taskId) continue;
 					if (item.worktree !== undefined) await summarizeWorktree(item.worktree, true);
-					else if (item.child.identity.sandbox !== undefined) await wrapUp(host.sandboxes, item.child.identity, true);
+					else if (item.child?.identity.sandbox !== undefined) await wrapUp(host.sandboxes, item.child.identity, true);
 				}
 				throw error;
 			});
 		const latest = await api.snapshot(Swarm, context);
-		// The brief is each member's first input; request IDs keep a rerun from sending it twice.
+		// The brief is each member's first input; request IDs keep a rerun from sending it twice. Antigravity members
+		// got theirs as a queued run.
 		for (const member of started) {
 			if (member.conversationId === undefined) continue;
 			await (await api.conversation(member.conversationId, context))?.submit(
@@ -583,13 +857,14 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				context,
 			);
 		}
-		const model = await modelOfProfile(api, profile, args.thinking, context);
+		const model = agy ? `antigravity/${agyModel}` : await modelOfProfile(api, profile, args.thinking, context);
 		const lines = started.map((member) => {
 			const record = latest?.members[member.name];
 			const own = record === undefined ? undefined : memberBranch(record);
 			const where = own === undefined ? "main checkout" : `branch ${own.branch}`;
 			const who = record === undefined ? "" : `${memberWhere(record)}, `;
-			return `- ${member.name} (${who}${profile.name} on ${model}, ${where}), briefed in #${member.post.seq}`;
+			const access = agy ? (record?.agy?.allowWrites === true ? ", may write" : ", read-only") : "";
+			return `- ${member.name} (${who}${profile.name} on ${model}${access}, ${where}), briefed in #${member.post.seq}`;
 		});
 		return text(
 			`Added ${started.length} worker${started.length === 1 ? "" : "s"}; each works from its brief and posts to the board:\n${lines.join("\n")}\n\n` +
@@ -621,6 +896,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				const handle = id === undefined ? undefined : await api.conversation(id, context);
 				if (handle !== undefined) handles.set(reader, handle);
 			}
+			const agyReaders = readers.filter((reader) => swarm.members[reader]?.agy !== undefined);
 			const closes = from === COORDINATOR && /^\s*\[done\]/iu.test(body);
 			const { post, sent } = await api.commit(async (tx) => {
 				const doc = await tx.doc(Swarm);
@@ -637,6 +913,8 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 					doc.posts.push(post);
 					if (!unread) setLastRead(doc, from, post.seq);
 					for (const { reader, caughtUp } of sent) if (caughtUp) setLastRead(doc, reader, post.seq);
+					// Antigravity members are handed the post by a run, which posts their answer.
+					if (!closes) await queueAgy(tx, doc, agyReaders, post.seq);
 					if (closes) {
 						doc.active = false;
 						doc.done = true;
@@ -647,7 +925,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				return { post, sent };
 			}, context);
 			for (const { reader, draft } of sent) await handles.get(reader)!.submit(draft, context);
-			const woken = sent.map(({ reader }) => reader);
+			const woken = [...sent.map(({ reader }) => reader), ...(closes ? [] : agyReaders)];
 			const result = [
 				`Posted #${post.seq}.`,
 				woken.length > 0 ? `Woke ${woken.join(", ")}.` : "Nobody was mentioned, so nobody was woken.",
@@ -704,7 +982,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 	const extension = defineExtension({
 		name: "pi-durable-swarm",
 		tools: memberTools,
-		tasks: [SwarmMonitor],
+		tasks: [SwarmMonitor, SwarmAgyRun],
 		sections: [
 			section("swarm", async (input, context) => {
 				const swarm = await input.read.snapshot(Swarm, context);
@@ -790,11 +1068,13 @@ export async function endSwarm(harness: Harness): Promise<string> {
 			const member = doc.members[name];
 			if (member === undefined) continue;
 			member.killed = true;
+			if (member.agy !== undefined) member.agy.queue = [];
 		}
 	}, context);
 	const stopped: string[] = [];
 	for (const [name, member] of live) {
 		if (member.conversationId !== undefined) await (await harness.conversation(member.conversationId, context))?.abort(context);
+		if (member.agy?.run !== undefined) await harness.abortTask(member.agy.run, context).catch(() => {});
 		stopped.push(name);
 	}
 	if (swarm.monitor !== undefined) await harness.abortTask(swarm.monitor as TaskId, context).catch(() => {});
@@ -808,7 +1088,7 @@ export async function endSwarm(harness: Harness): Promise<string> {
 
 export interface SwarmBoardMember {
 	readonly name: string;
-	/** Absent only for members of swarms recorded before every member had one. */
+	/** Absent for an Antigravity member. */
 	readonly conversationId?: ConversationId;
 	readonly profile: string;
 	readonly state: string;

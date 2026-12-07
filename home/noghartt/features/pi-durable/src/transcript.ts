@@ -116,6 +116,7 @@ function progressText(details: unknown, output: string | undefined): string | un
 				conversationId?: number;
 				name?: string;
 				background?: boolean;
+				runner?: string;
 				parallel?: Array<{ name: string; agent: string; status: string; conversationId?: number }>;
 		  }
 		| undefined;
@@ -131,6 +132,7 @@ function progressText(details: unknown, output: string | undefined): string | un
 		].join("\n");
 	}
 	if (output !== undefined) return output;
+	if (value?.runner === "antigravity") return `Antigravity subagent ${value.name ?? ""} is working (agy).`;
 	if (value?.conversationId !== undefined) {
 		return `Subagent ${value.name ?? ""} #${value.conversationId} is working. /switch shows it.`;
 	}

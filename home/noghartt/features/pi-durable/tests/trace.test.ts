@@ -33,7 +33,7 @@ async function session(script: { main: Step[]; child: Step[] }) {
 	const faux = fauxProvider();
 	const models = createModels();
 	models.setProvider(faux.provider);
-	const profile = { name: "general", description: "", narrowing: {}, isolation: "none", instructions: "", source: "built-in" };
+	const profile = { name: "general", description: "", narrowing: {}, isolation: "none", runner: "pi", instructions: "", source: "built-in" };
 	const host: Host = {
 		sessionId: "1795802865031-trace",
 		sessionDir: directory,

@@ -39,6 +39,7 @@ let
     "watch"
     "messaging"
     "artifacts"
+    "antigravity"
     "approvals"
     "prompt"
     "harness-setup"

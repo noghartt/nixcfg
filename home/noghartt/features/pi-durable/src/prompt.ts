@@ -5,6 +5,7 @@ import { bashToolSystemPromptContribution } from "#pi/core/tools/bash.js";
 import { editToolSystemPromptContribution } from "#pi/core/tools/edit.js";
 import { readToolSystemPromptContribution } from "#pi/core/tools/read.js";
 import { writeToolSystemPromptContribution } from "#pi/core/tools/write.js";
+import { antigravitySystemPromptContribution } from "./antigravity.ts";
 import { profileOf } from "./capabilities.ts";
 import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
@@ -32,6 +33,7 @@ const CONTRIBUTIONS = {
 	},
 	edit: editToolSystemPromptContribution,
 	write: writeToolSystemPromptContribution,
+	antigravity: antigravitySystemPromptContribution,
 	subagent: {
 		snippet: "Delegate a self-contained task to a subagent (an agent's model and instructions), waiting or in the background",
 		guidelines: [

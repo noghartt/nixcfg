@@ -991,14 +991,15 @@ A web view of how a session is going (`src/trace.ts`, `src/trace-entries.ts`, `s
 **What it shows.** A snapshot is built from Durable, nothing pi-durable records for it:
 
 - Agents: every conversation (main, branches with their fork point, subagents with their Identity, swarm
-  members and coordinator from `pi-durable.swarm`). Each has a parent (Identity's, the owning call's conversation, the fork's source, or the
+  members and coordinator from `pi-durable.swarm`) and the Antigravity members, which have no
+  conversation. Each has a parent (Identity's, the owning call's conversation, the fork's source, or the
   coordinator), a status (working, waiting on a tool, idle, done, failed, stopped, interrupted) from
   `pi.live` and the last answer, its model, and cost and tokens from `pi.usage`. While a model request
   streams, its newest text.
 - Spans, one per task, from `startedAt`/`endedAt` (Durable stamps both): model requests (`pi.generation`;
   the request itself solid, then its wait on the round's tools faded), tool calls (`pi.tool`, model-issued or
   nested, with arguments and the running output), subagent calls and reporters, watchers, the swarm
-  monitor and compactions. Background anchors are left out: they last as long as their
+  monitor, Antigravity runs and compactions. Background anchors are left out: they last as long as their
   subagent's row does. Status from the task state and outcome; a tool whose result is an error is failed.
 - Interactions, drawn as arrows between rows: a spawn (the owning call's start), a foreground subagent's
   answer (the call's end), a fork, reports and `conversations send` messages (the entry's `conversationId`, or
@@ -1208,12 +1209,16 @@ guide says how to pick one:
 - Model families are mixed: a verifier runs on a different family from the author it checks, and an
   unclear approach can be tried on two families side by side.
 - `add`'s `thinking` replaces the agent's thinking level for those members: low for mechanical
-  parts, high or xhigh for reasoning and reviews.
+  parts, high or xhigh for reasoning and reviews. agy has no thinking setting, so on an Antigravity
+  member it picks the model's `-low`/`-medium`/`-high` variant. Off and minimal map to `-low`, and
+  `-xhigh` applies only to Gemini 4 Neon and Hydrogen. Models without variants, such as gpt-oss,
+  are left unchanged.
 
 Models show as `provider/model:thinking` in `add`'s result, `swarm status`, the board and the
 coordinator's guide.
 
-A Fable coordinator can therefore run Sonnet and Codex authors and Opus and Codex reviewers.
+A Fable coordinator can therefore run Sonnet and Codex authors, Opus and Codex reviewers, and Gemini
+members.
 
 The swarm's tools are deferred: only the coordinator (configured by `/swarm`) and the members (when
 added) are offered them, so a model never starts a swarm on its own.
@@ -1232,6 +1237,31 @@ added) are offered them, so a model never starts a swarm on its own.
 - `swarm_wait`: ends the turn with no further model request (`control.terminate`).
 
 Members have no subagent tools, so they cannot spawn their own workers.
+
+**Antigravity members.** An agent with `runner: antigravity` joins without a conversation. Its
+record holds:
+
+- the agy model, cwd and write permission: writes only in its own worktree, and only for an
+  `allowWrites` agent;
+- the agy conversation ID, continued across runs;
+- a queue of the posts that mention it;
+- the live run, if any.
+
+A post that mentions it queues the post and, if no run is live, starts a `pi-durable.swarm-agy`
+task in the coordinator's conversation, in the background. Each round of the run does this:
+
+1. It gives agy every post the member has not seen (the last 40, each cut at 4000 characters). The
+   first round also gets a guide: the final answer is posted verbatim, so mention who must act and
+   report `@coordinator [done]`.
+2. It posts agy's answer as the member. An answer that mentions nobody is addressed to whoever
+   mentioned it.
+3. It wakes those the answer mentions.
+4. It loops while new mentions are queued.
+
+Each round's question is a memo and each post records its round, so a reopen posts once; an agy
+run cut off by a close runs again. `kill` (and `/swarm end`) marks it, and the run, which checks the
+mark every 2 seconds, stops agy. On the board, Enter on an Antigravity member shows its latest post.
+`PI_DURABLE_AGY` points the runs and the `antigravity` tool at a stand-in agy for scripted tests.
 
 State lives in the session document `pi-durable.swarm`: the coordinator, the members, the posts and
 each reader's mark. One swarm runs per session at a time. A post and its wakes are replay-safe:
@@ -1276,7 +1306,8 @@ files paste their paths, a clipboard image is saved to `$TMPDIR/pi-durable-clipb
 
 ## Tools
 
-Durable's coding tools (read, write, edit, bash) and the agent tools below. Durable tools get no UI, so a tool that must
+Durable's coding tools (read, write, edit, bash), `antigravity` (`src/antigravity.ts`, see
+`docs/extensions.md`), and the agent tools below. Durable tools get no UI, so a tool that must
 ask the user goes through `src/approvals.ts`: the TUI shows a yes/no list in place of the
 editor, under the request's message in full (`MessageBody` in `src/tui.ts`: wrapped, never cut, its own escape
 sequences dropped; ten lines at a time, pgup/pgdn scroll, the expand key makes it most of the screen), and with no
@@ -1434,19 +1465,26 @@ readonly`), `worker` (own worktree). The prompt's `agents` section lists them fo
   back as a report and it shows in the agents panel and `/switch` like any background subagent.
 - `pi-durable --agent <name>` makes main that agent: its instructions, model and thinking go into
   main's agent, `maxTurns` too, and main gets its profile (inside `--profile` when both are given).
-  Its isolation is not applied to main.
+  Its isolation is not applied to main, and an Antigravity agent is refused.
 - `/reload` re-reads them; a conversation already running keeps what it was made with.
 
-Every agent runs as a Pi conversation. The Antigravity runner (`runner: antigravity`, agy runs as
-subagents and swarm members) was removed: an agent file that still sets `runner` to anything but
-`pi` fails to load. A swarm recorded before then may hold a member without a conversation; the
-board shows its posts, and its leftover `pi-durable.swarm-agy` task no longer has a definition.
+`runner: antigravity` runs an agent on the Antigravity CLI instead of a Pi conversation: the
+subagent tool makes one nested call to the tools-only `antigravity-subagent` tool (same agy run
+as `antigravity`), with the agent's body and the worktree note prepended to the task. `model`
+is then an agy model ID; profiles, `thinking` and `maxTurns` do not apply (agy has its own tools),
+only the persona and isolation (so a read-only main profile must also deny `subagent`, `parallel` and the
+`swarm` command to stay read-only: an Antigravity agent, or swarm member, writes what its `allowWrites` lets
+it). `allowWrites: true`
+(only with `isolation: worktree`) runs agy with `--dangerously-skip-permissions` without asking:
+the agent is the user's consent, and a per-call `isolation: none` makes it read-only again.
+Such a subagent has no conversation (nothing for `/switch`, `conversations send` or `read`) and no
+background mode (nor `/agents spawn`); `parallel` runs it like any other.
 
 The feature ships its own agents (`features/pi-durable/agents/*.md`, one link per file into
 `<agent dir>/agents/`): Anthropic first for implementation (`opus-worker`, the default;
 `sonnet-worker` for contained edits; `scout` and `opus-reviewer` read-only), Codex for second
 opinions and alternative attempts (`codex-reviewer` on GPT-6.2 Astra, `codex-worker` on GPT-5.6
-Sol). `researcher`
+Sol), and Antigravity on Gemini 4 Neon (`gemini` read-only, `gemini-worker` writing). `researcher`
 (Sonnet) and `research-critic` (Codex) serve `/research`. The read-only ones and the researchers
 set `mcp: readonly` and list `codemode, tool_search` among their tools, which is how they reach servers whose
 tools are not `direct`.
@@ -1492,8 +1530,10 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   its other tools too (see Code mode), and a script calls only the tools its conversation has;
   `conversations`, `sessions`, `todo` and the swarm's tools are always kept: they coordinate, they give no
   capability, so a read-only reviewer or scout still claims and closes its verification items. Tools only other tools call are
-  owned by one: code mode's internal `pi.codemode.*` by `codemode`; they are not filtered, but the
-  hook refuses them under any other caller, whatever the profile. A tools-only tool nobody owns follows the `tools` rule. A
+  owned by one: `antigravity-subagent` by `subagent` (also under `parallel`), code mode's internal
+  `pi.codemode.*` by `codemode`; they are not filtered, but the hook refuses them under any other
+  caller, whatever the profile, so a code mode script never runs agy (which would write without the
+  approval `antigravity` asks for). A tools-only tool nobody owns follows the `tools` rule. A
   `beforeTool` hook refuses every call the profile denies, a model's or a nested one (a code mode
   script's), so a tool the filter does not leave out yet (a server that connected a moment ago,
   `sandbox_run` after `/sandbox`) is refused until the filter catches up.
@@ -1836,7 +1876,7 @@ sandbox-isolated subagent), none for a worktree-isolated one, else the session's
 the local directory. The agent's `cwd` stays local; the environment maps a directory below the
 seeding repository to the same place in the sandbox's checkout (else the checkout, else its
 home), so detaching needs no change to the conversation. Tools that run local programs (`watch`,
-the research tools) use the local cwd. While a conversation works in a sandbox,
+`antigravity`, the research tools) use the local cwd. While a conversation works in a sandbox,
 pi-durable records use (`touch`) at most hourly, since sbx's reaper does not count commands.
 
 **Prompt.** A `sandbox` section tells such a conversation that its tools run on another machine,
@@ -1879,7 +1919,8 @@ which tools still run locally.
   closes, idle background subagents' sandboxes go the same way, all at once within 60 s, skipping
   those already wrapped up (one still at work keeps it, as its run resumes on the next open); any
   that could not be removed are named on stderr.
-- Isolation strings are checked before anything starts, for `subagent` and for each `parallel` task.
+- Antigravity agents cannot use sandbox isolation (agy runs locally). Isolation strings are
+  checked before anything starts, for `subagent` and for each `parallel` task.
 - The sandbox is also in `pi-durable.sandbox-binding`, a conversation document that forks keep
   (Identity does not), so a `/tree` branch of a sandbox subagent keeps working in its sandbox.
 
@@ -1982,7 +2023,10 @@ run a subagent, a `parallel` fan-out, a background subagent with a reply, watche
 worktree worker, and a close and reopen while they work. For a swarm, script a coordinator that
 adds two members and waits, members that hand off with mentions and `wait: true`, a `[done]` that
 closes it, and a silent worktree member that the monitor reports
-(`PI_DURABLE_SWARM_MONITOR_SECONDS=1`) across a reopen. A faux tool-call message needs
+(`PI_DURABLE_SWARM_MONITOR_SECONDS=1`) across a reopen. For Antigravity members, point
+`PI_DURABLE_AGY` at a script that prints agy's `init` and `result` stream-json lines, and check a
+reply addressed to the asker, a second round that continues the agy conversation, a kill mid-run,
+and a reopen mid-run that posts once. A faux tool-call message needs
 `stopReason: "toolUse"`. For accounts, give an `AccountPool` one `createModels()` with a faux
 `anthropic` provider per account (and a fake clock), script a 429 error message before content, and
 check the switch, a block expiring, all accounts limited, an error after content, two pools on one
