@@ -231,6 +231,10 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt**: Guitarix on Mellon finds its own LV2 plugins (the wrapper sets `LV2_PATH`), so the OC-2
+  octaver shows up in its plugin manager. Octave-down presets used the built-in Detune instead, an FFT pitch shifter
+  whose frames shrink with the buffer: at the 128-frame quantum its "realtime" mode analyses 32 points at 12 kHz
+  (375 Hz bins), below every low guitar fundamental, so it warbled and lost the pitch.
 - **home/noghartt/pi-durable**: closing a session no longer hangs for seconds (up to a minute) on macOS. The
   session inbox watched its directory with `fs.watch`, an FSEvents stream whose close blocks the whole process until
   fseventsd answers; the inbox now polls every 250 ms instead. This also fixes the intermittent install-check failure

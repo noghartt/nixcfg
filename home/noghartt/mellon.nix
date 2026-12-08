@@ -26,6 +26,10 @@
     # NixOS reaches PipeWire's libjack through the session's LD_LIBRARY_PATH, which
     # a launcher holding a capability (Hyprland's CAP_SYS_NICE did) makes glibc drop;
     # Guitarix then fell back to JACK2's libjack with no server. Pin PipeWire's directly.
+    # lilv only searches LV2_PATH (unset here) or FHS dirs, so Guitarix's LV2-only
+    # plugins (the OC-2 octaver, a zero-latency octave down) never reached its plugin
+    # manager; the built-in FFT Detune is the only other octave and is unusable at
+    # the 128-frame quantum (32-point frames, 375 Hz bins).
     (symlinkJoin {
       name = "guitarix-pipewire";
       paths = [ guitarix ];
@@ -33,7 +37,8 @@
       postBuild = ''
         rm $out/bin/guitarix
         makeWrapper ${guitarix}/bin/guitarix $out/bin/guitarix \
-          --prefix LD_LIBRARY_PATH : ${osConfig.services.pipewire.package.jack}/lib
+          --prefix LD_LIBRARY_PATH : ${osConfig.services.pipewire.package.jack}/lib \
+          --suffix LV2_PATH : ${guitarix}/lib/lv2
       '';
     })
     qpwgraph
