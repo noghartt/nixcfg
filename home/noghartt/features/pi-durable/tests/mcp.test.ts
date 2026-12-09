@@ -21,6 +21,7 @@ import { McpOAuthCredentialStore } from "#pi/extensions/mcp/runtime.js";
 import type { McpUi } from "#pi/extensions/mcp/ui.js";
 import { SessionCodemode } from "./codemode.ts";
 import { McpServers, serverExtensionName } from "./mcp.ts";
+import { MCP_TOOLS } from "./profiles.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -285,6 +286,11 @@ async function directAndCodemode(s: ReturnType<typeof setup>): Promise<void> {
 	assert.equal(echo.callers, undefined);
 	assert.equal(echo.deferred, undefined);
 	assert.equal(echo.replay, "safe", "readOnlyHint makes a call safe to rerun");
+	assert.deepEqual(
+		MCP_TOOLS.get("mcp__plain__add"),
+		{ server: "plain", tool: "add", readOnly: false },
+		"a server that annotates some tools is taken at its word for the rest",
+	);
 	assert.equal(s.tool("mcp__plain__secret"), undefined, "hidden tools are not registered");
 	// As pi's toToolExposure: codemode tools are deferred, so scripts and tool_search both reach them.
 	assert.equal(s.tool("mcp__code__add")!.deferred, true);

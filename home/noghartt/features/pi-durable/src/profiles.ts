@@ -16,7 +16,8 @@ import { parse } from "yaml";
  *   commands: [research, btw]                       # feature commands, prompt templates, skill:<name>
  *   tools: [read, bash, web_*]                      # coding and agent tools (not MCP tools)
  *
- * `mcp` also takes `"*"` (every server), `none`, or `readonly` (every server, only tools marked `readOnlyHint`).
+ * `mcp` also takes `"*"` (every server), `none`, or `readonly` (every server, only tools marked `readOnlyHint`, and
+ * every tool of a server that marks none of its tools either way).
  */
 
 /** Names kept by `allow` (every name when absent), minus those matching `deny`. Globs: `*` any run, `?` one character. */
@@ -121,7 +122,18 @@ export function toolsOnlyOwners(name: string): readonly string[] | undefined {
 }
 
 /** An MCP tool as `src/mcp.ts` registered it, by its Durable tool name. */
-export type McpToolInfo = { readonly server: string; readonly tool: string; readonly readOnly: boolean };
+export type McpToolInfo = {
+	readonly server: string;
+	readonly tool: string;
+	readonly readOnly: boolean;
+	/**
+	 * Its server marks none of its tools `readOnlyHint` or `destructiveHint` (a gateway such as LiteLLM that drops
+	 * annotations, or a server that never sets them). Such a server says nothing about which tools change things, so
+	 * `readonly` keeps them rather than leaving read-only agents with none of the server; a server that annotates some
+	 * tools is taken at its word for the rest.
+	 */
+	readonly unannotated?: boolean;
+};
 
 /** Filled by `src/mcp.ts` as servers' tools are registered, so filters match the server's own tool names. */
 export const MCP_TOOLS = new Map<string, McpToolInfo>();
@@ -165,7 +177,7 @@ export function allowsMcpTool(profile: ResolvedProfile, info: McpToolInfo): bool
 	return profile.layers.every((layer) => {
 		const mcp = layer.mcp;
 		if (mcp === undefined) return true;
-		if (mcp.readOnly === true && !info.readOnly) return false;
+		if (mcp.readOnly === true && !info.readOnly && info.unannotated !== true) return false;
 		if (mcp.servers === undefined) return true;
 		return Object.entries(mcp.servers).some(
 			([server, tools]) => globMatch(server, info.server) && tools.some((glob) => globMatch(glob, info.tool)),

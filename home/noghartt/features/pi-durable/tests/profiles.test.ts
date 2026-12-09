@@ -129,6 +129,9 @@ test("profiles: globs, filters, MCP rules and the session command exemption", ()
 	const readonly = { name: "r", layers: [parseCapabilities({ mcp: "readonly" })] };
 	assert.ok(allowsMcpTool(readonly, linear));
 	assert.ok(!allowsMcpTool(readonly, github));
+	const gateway = { server: "gateway", tool: "start_incident", readOnly: false, unannotated: true };
+	assert.ok(allowsMcpTool(readonly, gateway), "a server that marks no tool says nothing: readonly keeps its tools");
+	assert.ok(!allowsMcpTool({ name: "g", layers: [parseCapabilities({ mcp: { linear: ["*"] } })] }, gateway));
 	assert.ok(allowsMcpTool(UNRESTRICTED, github));
 	assert.throws(() => parseCapabilities({ mcp: 3 }), /mcp must be/u);
 	assert.deepEqual(parseCapabilities({ tools: "read, bash" }), { tools: { allow: ["read", "bash"] } });

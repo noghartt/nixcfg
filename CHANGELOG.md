@@ -236,6 +236,11 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable**: read-only subagents (`explore`, `reviewer`, `scout`, the reviewers, the research
+  agents) got no MCP tools from servers that annotate none of their tools, such as one behind a LiteLLM gateway:
+  `mcp: readonly` kept only `readOnlyHint` tools, so they saw the server in their prompt but could call nothing of it.
+  A server that marks no tool `readOnlyHint` or `destructiveHint` says nothing either way, so `readonly` now keeps
+  its tools; a server that annotates some is still taken at its word for the rest.
 - **home/noghartt**: Guitarix on Mellon finds its own LV2 plugins (the wrapper sets `LV2_PATH`), so the OC-2
   octaver shows up in its plugin manager. Octave-down presets used the built-in Detune instead, an FFT pitch shifter
   whose frames shrink with the buffer: at the 128-frame quantum its "realtime" mode analyses 32 points at 12 kHz

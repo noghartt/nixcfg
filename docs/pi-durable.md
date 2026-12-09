@@ -1506,7 +1506,8 @@ tools: [read, bash, web_*]                      # every other tool (not MCP tool
 ```
 
 `mcp` also takes `"*"`, `none` and `readonly` (every server, only tools a server marks
-`readOnlyHint`); a field takes `"*"` (everything) and `none` too. Built in: `main`, everything,
+`readOnlyHint`; a server that marks none of its tools `readOnlyHint` or `destructiveHint`, as one behind a
+LiteLLM gateway that drops annotations, says nothing either way, so all its tools are kept rather than none); a field takes `"*"` (everything) and `none` too. Built in: `main`, everything,
 today's behaviour; a file named `main` replaces it, and everything extending it inherits from it.
 Unknown fields, unknown `extends`, loops and malformed values (a list member that is not a string, a
 number where a list goes, a non-string `name`) are warnings, and the profile is left out; nothing is
@@ -1811,7 +1812,8 @@ compile its schema (else its text); a `structuredContent` that breaks the server
 out rather than failing the call, since pi never checks it. Calls with `readOnlyHint` replay safely after a crash; others are reported
 interrupted. Servers run on this machine, like the research tools, also when the session's tools are in a
 sandbox. Which servers and tools a conversation gets is its profile's `mcp` (see Profiles), never its `tools`;
-the read-only agents get only tools marked `readOnlyHint` (`mcp: readonly`).
+the read-only agents get only tools marked `readOnlyHint` (`mcp: readonly`), or every tool of a server that
+annotates none (see Profiles).
 
 **Startup.** Servers connect in the background as the session opens. pi's MCP runtime is loaded only once a server is
 enabled, after the first frame. The first prompt waits up to 10 s for the first attempts of servers with tools

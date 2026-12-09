@@ -598,6 +598,10 @@ export class McpServers {
 		const current = new Set<string>();
 		// As pi and Codex: every tool whose name sanitizes to a shared one gets the hash suffix, whatever the order.
 		const plain = [...new Set(offered.map((tool) => tool.name))].map((tool) => createMcpToolName(name, tool));
+		// A server that marks no tool either way gives `mcp: readonly` nothing to go on (`McpToolInfo.unannotated`).
+		const unannotated = !offered.some(
+			(tool) => tool.annotations?.readOnlyHint !== undefined || tool.annotations?.destructiveHint !== undefined,
+		);
 		for (const tool of offered) {
 			const owner = `${name}\0${tool.name}`;
 			const toolName = createMcpToolName(name, tool.name, (candidate) => {
@@ -628,7 +632,7 @@ export class McpServers {
 			}
 			const readOnly = tool.annotations?.readOnlyHint === true;
 			// Profiles filter by the server's own tool name and its read-only hint, not the sanitized Durable name.
-			MCP_TOOLS.set(toolName, { server: name, tool: tool.name, readOnly });
+			MCP_TOOLS.set(toolName, { server: name, tool: tool.name, readOnly, ...(unannotated ? { unannotated } : {}) });
 			tools.push(durableTool(definition, exposure, readOnly));
 		}
 		return { name: serverExtensionName(name), namespace, tools };
