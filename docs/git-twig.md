@@ -13,7 +13,20 @@ It is built from source at a release tag (`package.nix`). Five upstream tests ar
 because they call macOS-only tools that the sandbox's coreutils replace, and two because they
 expect `unlinkat`'s `AT_NODELETEBUSY` (macOS 26+), which macOS 15 builders reject with
 `EINVAL`; there compaction refuses at its capability probe. Two more are skipped on
-Linux, where the build sandbox refuses setgid bits and has no `/bin/cat`. The bundled skill
+Linux, where the build sandbox refuses setgid bits and has no `/bin/cat`.
+
+`partial-clone-local-blobs.patch` keeps blobless partial clones on the CoW path. Upstream sends
+a partial clone to stock Git as soon as Git must write a single path (a dirty donor file, an
+`eol=crlf` file), even when that blob is already in the local object store; only an absent blob
+needs Git's batched fetch, so the patch checks presence with `GIT_NO_LAZY_FETCH=1` and bails
+only then. Drop it once upstream does the same. On a blobless checkout of a large monorepo this
+took a worktree from ~1.9 GB of real disk to ~50 MB.
+
+Twig also delegates on any `filter` attribute, even one whose driver is not configured (Git then
+passes files through). A repository whose `.gitattributes` names `filter=lfs` on a machine without
+`git lfs install` can opt in locally with `* !filter` in `.git/info/attributes`: a no-op for Git
+there, but it must go if LFS is ever installed. Twig's skill tells agents not to do this on
+their own; it is the owner's call per checkout. The bundled skill
 (`git twig skill`) is linked into Claude Code, Codex and Pi's agent dir, which pi-durable shares.
 
 ## Who creates worktrees through it

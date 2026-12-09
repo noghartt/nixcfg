@@ -300,6 +300,12 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/git-twig**: 0.6.0 → 0.8.0 (native creation beside large untracked trees takes seconds, not
+  minutes), patched so a blobless partial clone keeps copy-on-write when Git must write paths whose blobs are
+  already local; upstream fell back to a full stock checkout (~1.9 GB per pi-durable subagent worktree in a large
+  monorepo, ~50 MB with the patch). `docs/git-twig.md` covers the patch and the local `!filter` opt-in for LFS
+  attributes without LFS installed.
+
 - **home/noghartt/artifacts**: the web UI is light by default whatever the OS asks for. Dark is a choice, and "system"
   follows the OS. An icon button at the right of the top bar cycles Light → Dark → System on every page; the choice is
   kept in localStorage (`artifacts.theme`) and applied as `data-theme` on `<html>`. The served page starts light

@@ -9,16 +9,22 @@
 }:
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "git-twig";
-  version = "0.6.0";
+  version = "0.8.0";
 
   src = fetchFromGitHub {
     owner = "leostera";
     repo = "git-twig";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-5S8GKjyvskp/UXn7sHE6oM0YPcA/VCyr6YM/0f2j6Hg=";
+    hash = "sha256-S2TJ4WOH2Fd4efXzhbdoMWQI/RIN6xUfdUAr3PdBR/Y=";
   };
 
-  cargoHash = "sha256-0xfBc0LUaaBwnVVzkFd25B4uRdv6XsmGEKjzIVWCK3I=";
+  # Upstream sends every partial clone to stock Git as soon as Git must write
+  # one path (a dirty donor file, an eol=crlf file), even when that blob is
+  # already local; blobless monobloco then never gets CoW worktrees. Only a
+  # blob missing locally needs Git's batched fetch.
+  patches = [ ./partial-clone-local-blobs.patch ];
+
+  cargoHash = "sha256-6LmEPcjx3IPbExot3vJQOjePOwVI8tAuElstMJv/9eY=";
   cargoBuildFlags = [
     "--package"
     "git-twig"
