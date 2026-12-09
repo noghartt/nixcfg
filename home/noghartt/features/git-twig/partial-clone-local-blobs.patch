@@ -1,0 +1,81 @@
+diff --git i/crates/git-twig/src/checkout.rs w/crates/git-twig/src/checkout.rs
+index 658d08c..3938466 100644
+--- i/crates/git-twig/src/checkout.rs
++++ w/crates/git-twig/src/checkout.rs
+@@ -262,6 +262,7 @@ impl<'a> Checkout<'a> {
+         let mut files = Vec::new();
+         let mut certified = Vec::with_capacity(entries.len());
+         let mut verified = 0;
++        let mut must_write: Vec<&Entry> = Vec::new();
+         for (entry, action) in entries.iter().zip(&policy.actions) {
+             let mut certificate = None;
+             let retain = match (*action, entry.kind) {
+@@ -318,13 +319,9 @@ impl<'a> Checkout<'a> {
+                 }
+                 continue;
+             }
+-            // checkout-index asks a promisor remote for one blob per path. Only
+-            // Git's own checkout batches, so leave absent blobs to it.
+-            ensure!(
+-                !lazy || entry.kind == Kind::Submodule,
+-                "partial clone: Git must write {:?}, and stock Git fetches absent blobs in one batch",
+-                entry.path
+-            );
++            if lazy && entry.kind != Kind::Submodule {
++                must_write.push(entry);
++            }
+             if entry
+                 .path
+                 .file_name()
+@@ -335,6 +332,15 @@ impl<'a> Checkout<'a> {
+                 files.push(entry.path.as_path());
+             }
+         }
++        // checkout-index asks a promisor remote for one blob per path. Only
++        // Git's own checkout batches, so leave absent blobs to it; blobs already
++        // in the local object store are written without any fetch.
++        if let Some(absent) = objects::first_absent(root, &must_write)? {
++            anyhow::bail!(
++                "partial clone: Git must write {:?}, and stock Git fetches absent blobs in one batch",
++                absent.path
++            );
++        }
+         // Git may consult working-tree attributes while writing. Restore target policies
+         // first; untracked policies were already removed by the snapshot inventory.
+         self.write_paths(&attributes)?;
+diff --git i/crates/git-twig/src/objects.rs w/crates/git-twig/src/objects.rs
+index 875c48f..11b770e 100644
+--- i/crates/git-twig/src/objects.rs
++++ w/crates/git-twig/src/objects.rs
+@@ -349,6 +349,31 @@ fn compare(
+ 
+ /// Whether absent objects are fetched on demand from a promisor remote. Git then
+ /// fetches once per object unless the caller batches, as its own checkout does.
++/// The first entry whose object is missing from the local object store, asked
++/// with lazy fetching disabled so the question itself never fetches.
++pub fn first_absent<'a>(root: &Path, entries: &[&'a Entry]) -> Result<Option<&'a Entry>> {
++    if entries.is_empty() {
++        return Ok(None);
++    }
++    let mut input = Vec::new();
++    for entry in entries {
++        input.extend_from_slice(entry.object.as_str().as_bytes());
++        input.push(b'\n');
++    }
++    let mut command = git(root);
++    command
++        .env("GIT_NO_LAZY_FETCH", "1")
++        .args(["cat-file", "--batch-check=%(objectname)"]);
++    let output = crate::checked_with_input(&mut command, input)?;
++    let lines = output.stdout.split(|b| *b == b'\n');
++    for (entry, line) in entries.iter().zip(lines) {
++        if line != entry.object.as_str().as_bytes() {
++            return Ok(Some(*entry));
++        }
++    }
++    Ok(None)
++}
++
+ pub fn fetches_lazily(root: &Path) -> Result<bool> {
+     let output = git(root)
+         .args([
