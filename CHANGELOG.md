@@ -305,6 +305,7 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **overlays**: Codex 0.166.0 → 0.177.0.
 - **home/noghartt/git-twig**: 0.6.0 → 0.8.0 (native creation beside large untracked trees takes seconds, not
   minutes), patched so a blobless partial clone keeps copy-on-write when Git must write paths whose blobs are
   already local; upstream fell back to a full stock checkout (~1.9 GB per pi-durable subagent worktree in a large
