@@ -1,10 +1,11 @@
 // The Pi `antigravity` extension (home/noghartt/features/pi-next/extensions/antigravity) as a Durable extension:
 // same tool name, parameters, agy invocation and result text. Keep the two in step; see docs/extensions.md.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { Usage } from "@earendil-works/pi-ai";
 import { defineExtension, defineTool, type Extension, type ToolExecutionApi } from "@earendil-works/pi-durable";
@@ -98,8 +99,71 @@ export type AgyOutcome = {
 	readonly exitCode: number | null;
 };
 
-/** One agy run, cancelled by `context.abortSignal`: streams its steps into `sink` and returns what it answered. */
-export async function execAgy(run: AgyRun, sink: AgySink, context: Context): Promise<AgyOutcome> {
+/** A running agy: the leader of its own process group, and the program it was started as. */
+export type AgyProcess = { pid: number; binary: string };
+
+/** How long agy's process group gets between SIGTERM and SIGKILL. */
+const AGY_GRACE_MS = 3000;
+
+/** Whether a process of the group `pid` leads is still there (unreaped zombies count). Not ours to signal: not there. */
+function groupAlive(pid: number): boolean {
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+	try {
+		process.kill(-pid, signal);
+	} catch {
+		// Gone already.
+	}
+}
+
+/** SIGTERM to agy's whole process group, then SIGKILL to what is left of it after the grace; resolves once it is gone. */
+async function stopGroup(pid: number): Promise<void> {
+	signalGroup(pid, "SIGTERM");
+	const deadline = Date.now() + AGY_GRACE_MS;
+	while (groupAlive(pid) && Date.now() < deadline) await new Promise((done) => setTimeout(done, 50));
+	if (!groupAlive(pid)) return;
+	signalGroup(pid, "SIGKILL");
+	for (let attempt = 0; attempt < 40 && groupAlive(pid); attempt++) await new Promise((done) => setTimeout(done, 50));
+}
+
+/**
+ * Stop an agy run that outlived the pi-durable process that started it (a crash, a kill -9: nothing signalled it), before
+ * its run is reported stopped. Its group is only signalled while it can still be that run: a live leader must be the agy
+ * binary, since its pid may have been reused by an unrelated program once the whole group was gone. A group whose leader
+ * exited but whose members live on is still agy's: a pid is not handed out again while a process group of that id exists.
+ */
+export async function stopOrphanedAgy(agy: AgyProcess | undefined): Promise<void> {
+	if (agy === undefined || !Number.isInteger(agy.pid) || agy.pid <= 1 || !groupAlive(agy.pid)) return;
+	const command = await promisify(execFile)("ps", ["-o", "command=", "-p", String(agy.pid)]).then(
+		({ stdout }) => stdout.trim(),
+		() => "",
+	);
+	// Its program, or a script's interpreter and then its path.
+	const words = command.split(/\s+/u).slice(0, 2);
+	if (command !== "" && !words.some((word) => word === agy.binary || basename(word) === basename(agy.binary))) return;
+	await stopGroup(agy.pid);
+}
+
+/**
+ * One agy run, cancelled by `context.abortSignal`: streams its steps into `sink` and returns what it answered.
+ *
+ * agy leads a process group of its own, and a stop signals the whole group: agy's own children (a shell command, a
+ * build it started) would otherwise outlive it. `onSpawn` gets the process to record (a background run memoizes it, so
+ * a reopen after a crash can stop the group, `stopOrphanedAgy`); the run waits for the record before it returns.
+ */
+export async function execAgy(
+	run: AgyRun,
+	sink: AgySink,
+	context: Context,
+	onSpawn?: (agy: AgyProcess) => Promise<unknown>,
+): Promise<AgyOutcome> {
 	const { model, cwd, allowWrites } = run;
 	const args = ["--output-format", "stream-json", "--model", model];
 	if (run.conversationId) args.push("--conversation", run.conversationId);
@@ -165,15 +229,21 @@ export async function execAgy(run: AgyRun, sink: AgySink, context: Context): Pro
 	};
 
 	const signal = context.abortSignal;
+	let recorded: Promise<unknown> | undefined;
 	const exit = await new Promise<{ code: number | null; error?: Error }>((done) => {
 		// agy signs in from its own files and keys, so it keeps pi-durable's environment; it works in subagent worktrees that
 		// share one object store, so its git gets the same defaults as the agents' commands (no auto gc, no pagers).
-		const proc = spawn(agyBinary(), args, { cwd, env: withGitDefaults(process.env), stdio: ["ignore", "pipe", "pipe"] });
+		const binary = agyBinary();
+		// `detached`: its own process group, which a stop signals as a whole. Its pipes stay referenced: the run waits on them.
+		const proc = spawn(binary, args, { cwd, env: withGitDefaults(process.env), stdio: ["ignore", "pipe", "pipe"], detached: true });
+		if (proc.pid !== undefined && onSpawn !== undefined) recorded = onSpawn({ pid: proc.pid, binary }).catch(() => undefined);
 		let buffer = "";
 		let stderr = "";
 		const onAbort = () => {
-			proc.kill("SIGTERM");
-			setTimeout(() => proc.exitCode === null && proc.kill("SIGKILL"), 3000).unref();
+			const pid = proc.pid;
+			if (pid === undefined) return;
+			signalGroup(pid, "SIGTERM");
+			setTimeout(() => groupAlive(pid) && signalGroup(pid, "SIGKILL"), AGY_GRACE_MS).unref();
 		};
 		if (signal?.aborted) onAbort();
 		else signal?.addEventListener("abort", onAbort, { once: true });
@@ -197,6 +267,7 @@ export async function execAgy(run: AgyRun, sink: AgySink, context: Context): Pro
 		});
 	});
 	await saving;
+	await recorded;
 
 	if (exit.error) throw new Error(`Failed to start agy: ${exit.error.message}`);
 	if (signal?.aborted) throw new Error("Antigravity run was cancelled.");

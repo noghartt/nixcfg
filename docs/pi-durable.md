@@ -299,8 +299,9 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
   paused (`paused`) for the notice.
 - Background work defers evaluation: while a background subagent of the conversation is working (agents from
   `pi-durable.background`: its `pi.live` has a run, or, for an Antigravity agent, which has no conversation, its
-  record is not marked `ended` yet; `backgroundBusy`, which the queue uses too), the run is not evaluated; the
-  subagent's report arrives as an input, starts a run, and that one is evaluated.
+  record is not marked `ended` yet while its task still runs; `backgroundBusy`, which the queue uses too), the run is
+  not evaluated; the subagent's report arrives as an input, starts a run, and that one is evaluated. A record whose task
+  ended without reporting (faulted, abandoned, gone) does not count, or it would hold the goal and the queue forever.
 - Esc pauses the loop with the goal still set (no `afterRun` after an abort, and an evaluation under way is
   aborted with the run's tasks); the next prompt's run is evaluated again. `/goal clear` (or `stop`, `off`,
   `reset`, `none`, `cancel`) ends it: `Goal cleared: <condition>` or `No goal set`. A verdict for a goal cleared
@@ -1585,16 +1586,21 @@ error or a status other than SUCCESS), with the worktree summary after it; the r
 `ended` mark go in one commit, so goals and the queue wait on it exactly until its report is in. Being a
 background task, Esc and idle waits skip it. It shows in the agents panel (its newest agy step as status,
 `antigravity/<model>`) and in `conversations list` while it works; `conversations stop` and `/stop` abort the
-task, which kills agy through the invocation's signal, and the abort handler reports `[... stopped]` with
-where its work is, its worktree left as it is. agy runs at most once per call: a memo marks it started
-before it starts, so after pi-durable closed or crashed mid-run (which killed agy) the reopened task reports
-`[... stopped: pi-durable closed while agy ran, and it was not started again]` instead, as `watch` does with a
-command. Its tokens go to the conversation's `pi.usage` in the report's commit, under `antigravity-subagent`
+task, and the abort handler reports `[... stopped]` with where its work is: its worktree when agy left changes
+there, removed when it is empty. agy leads a process group of its own (`detached`), and every stop signals the whole
+group (SIGTERM, SIGKILL after 3 s), foreground calls too, so the commands agy started do not outlive it. agy runs at
+most once per call: a memo marks it started before it starts, so after pi-durable closed or crashed mid-run the
+reopened task reports `[... stopped: pi-durable closed while agy ran, and it was not started again]` instead, as
+`watch` does with a command. A close signals agy's group; a crash (kill -9) does not, so the run memoizes agy's pid
+as it spawns and the reopened task (or a stop that comes first) stops that group before reporting, if it is still
+there and its leader is still the agy binary (`ps`), since a pid can be reused once the group is gone. Its tokens go to the conversation's `pi.usage` in the report's commit, under `antigravity-subagent`
 where Durable records a foreground call's (at no cost: Antigravity bills its own subscription).
 `tests/agy-background.test.ts` covers it with a stand-in agy on `PI_DURABLE_AGY`: the call
 returning at once, the report with the worktree summary and its tokens, the queue held until it, `list` and the refusals of
-`send` and `read`, Esc leaving it alone, a stop killing agy, `/agents spawn`, a reopen mid-run that does not
-start agy again, and a failed run.
+`send` and `read`, Esc leaving it alone, a stop killing agy's group (agy and the `sleep` it started), `/agents
+spawn`, a reopen mid-run that does not start agy again, a crash (the session in a child process killed with
+SIGKILL) whose reopen kills the orphaned group before reporting, a record whose task ended without reporting holding
+neither goal nor queue, a stopped run that changed something keeping its worktree, and a failed run.
 
 The feature ships its own agents (`features/pi-durable/agents/*.md`, one link per file into
 `<agent dir>/agents/`, so hand-added files beside them survive):

@@ -22,6 +22,7 @@ import {
 	LiveDoc,
 	type ModelRef,
 	type SubmissionId,
+	type TaskId,
 	type TaskRuntime,
 	type Tx,
 	UsageDoc,
@@ -152,15 +153,24 @@ export function addUsage(into: Record<string, unknown>, usage: Record<string, un
 	}
 }
 
+/** What {@link backgroundBusy} reads: documents and task records (a Harness, a task's runtime or a tool call's API). */
+export type BusyReader = DocumentReader & {
+	getTask(id: TaskId, context: Context): Promise<{ state: { status: string } } | undefined>;
+};
+
 /**
  * Whether a background subagent of the conversation is at work (its conversation has a run, or its Antigravity run has
  * not reported yet): its report will start a run that is evaluated then.
  */
-export async function backgroundBusy(reader: DocumentReader, id: ConversationId, context: Context): Promise<boolean> {
+export async function backgroundBusy(reader: BusyReader, id: ConversationId, context: Context): Promise<boolean> {
 	const background = await reader.snapshot(Background, id, context);
 	for (const agent of Object.values(background?.agents ?? {})) {
 		if (agent.agy !== undefined) {
-			if (agent.agy.ended !== true) return true;
+			if (agent.agy.ended === true) continue;
+			// `ended` is set in the commit that reports. A task that ended without it (faulted, abandoned, gone) never
+			// reports, and counting it would hold /goal and /queue forever.
+			const task = await reader.getTask(agent.agy.task, context);
+			if (task !== undefined && task.state.status !== "terminal") return true;
 		} else if (agent.conversationId !== undefined && (await reader.snapshot(LiveDoc, agent.conversationId, context))?.run !== undefined) {
 			return true;
 		}
@@ -509,7 +519,7 @@ export function describeGoal(goal: GoalState | undefined, cost: number, now: num
  */
 export async function enqueue(
 	conversation: Committer,
-	reader: DocumentReader,
+	reader: BusyReader,
 	text: string,
 	content: string,
 	now: number,
@@ -560,7 +570,7 @@ export async function runNext(conversation: Committer, context: Context): Promis
  * no failure since the last run (an aborted or failed run pauses the queue). Replayed once: the request ID names the
  * item, and a run that started meanwhile rejects it. Returns the text sent.
  */
-export async function drainIdle(conversation: Committer, reader: DocumentReader, context: Context): Promise<string | undefined> {
+export async function drainIdle(conversation: Committer, reader: BusyReader, context: Context): Promise<string | undefined> {
 	const id = conversation.id;
 	if (((await reader.snapshot(Queue, id, context))?.items.length ?? 0) === 0) return undefined;
 	const live = await reader.snapshot(LiveDoc, id, context);

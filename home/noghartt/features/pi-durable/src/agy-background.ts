@@ -1,6 +1,6 @@
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import { defineTask, type JsonObject, type TaskId, type TaskRuntime, UsageDoc } from "@earendil-works/pi-durable";
-import { AGY_SUBAGENT_TOOL, type AgySink, agyResultText, execAgy, toUsage } from "./antigravity.ts";
+import { AGY_SUBAGENT_TOOL, type AgyProcess, type AgySink, agyResultText, execAgy, stopOrphanedAgy, toUsage } from "./antigravity.ts";
 import { addUsage } from "./goals.ts";
 import { Background, REPORT_KIND, type WorktreeInfo } from "./state.ts";
 import { summarizeWorktree } from "./worktrees.ts";
@@ -46,10 +46,14 @@ async function finished(input: AgyBackgroundInput, result: AgyResult): Promise<s
 }
 
 async function stopped(input: AgyBackgroundInput, why: string): Promise<string> {
-	// Cut short: its worktree stays as it is, whatever agy left there, for the parent to look at.
-	const workspace = input.worktree === undefined ? undefined : await summarizeWorktree(input.worktree, false);
+	// Cut short: a worktree with anything agy left there stays for the parent to look at; an empty one goes, as after an
+	// answer, since nothing in it is worth a look.
+	const workspace = input.worktree === undefined ? undefined : await summarizeWorktree(input.worktree, true);
 	return reportText(`[${tag(input)} ${why}]`, undefined, workspace);
 }
+
+/** The agy a run started (`execAgy`'s `onSpawn`), memoized so a reopen after a crash can stop what still runs. */
+const PROCESS_MEMO = "process";
 
 /**
  * Report to the conversation as a background subagent's answer is (a follow-up input with a `pi-durable.report` entry,
@@ -92,9 +96,11 @@ async function deliver(
 /**
  * One agy run of a background Antigravity subagent, a background task of the conversation that started it, so its Esc
  * and idle waits skip it. agy runs once: a memo marks it started before it starts, and a rerun that finds the mark but
- * no result (pi-durable closed or crashed while agy ran, which killed agy) reports it stopped instead of running agy
- * again, as `watch` does with a command cut off by a restart. A stop (`conversations stop`, `/stop`) aborts the task:
- * agy is killed through the invocation's signal and the abort handler reports where its work is.
+ * no result (pi-durable closed or crashed while agy ran) reports it stopped instead of running agy again, as `watch`
+ * does with a command cut off by a restart. A close signalled agy's process group; a crash did not, so the rerun first
+ * stops the group the memoized pid leads if it is still there: "stopped" is true when it is reported. A stop
+ * (`conversations stop`, `/stop`) aborts the task: agy's group is killed through the invocation's signal and the abort
+ * handler reports where its work is.
  */
 export const AgyBackground = defineTask<AgyBackgroundInput, AgyBackgroundState, null>({
 	name: "pi-durable.agy-background",
@@ -111,6 +117,7 @@ export const AgyBackground = defineTask<AgyBackgroundInput, AgyBackgroundState, 
 			const memoized = await runtime.memo<AgyResult>("result", context);
 			if (memoized !== undefined) return next(await finished(input, memoized), memoized.usage);
 			if ((await runtime.memo<boolean>("started", context)) === true) {
+				await stopOrphanedAgy(await runtime.memo<AgyProcess>(PROCESS_MEMO, context));
 				return next(await stopped(input, "stopped: pi-durable closed while agy ran, and it was not started again"));
 			}
 			await runtime.memo("started", true, context);
@@ -121,7 +128,9 @@ export const AgyBackground = defineTask<AgyBackgroundInput, AgyBackgroundState, 
 			};
 			try {
 				const run = { task: input.prompt, model: input.model, cwd: input.cwd, allowWrites: input.allowWrites };
-				const outcome = await execAgy(run, sink, withAbortSignal(runtime.signal, context));
+				const outcome = await execAgy(run, sink, withAbortSignal(runtime.signal, context), (agy) =>
+					runtime.memo(PROCESS_MEMO, agy, context),
+				);
 				const usage = toUsage(outcome.details.tokens);
 				result = {
 					text: agyResultText(run, outcome),
@@ -146,6 +155,9 @@ export const AgyBackground = defineTask<AgyBackgroundInput, AgyBackgroundState, 
 		const checkpoint = task.state.checkpoint;
 		// An answer that came before the stop is still the answer.
 		const memoized = checkpoint.phase === "report" ? undefined : await runtime.memo<AgyResult>("result", context);
+		// Stopped after a crash, before the reopened run phase could stop what was left of agy: this stop does it, before its
+		// worktree is looked at. Otherwise the run phase's signal already stopped agy, and its group is gone.
+		if (checkpoint.phase === "run" && memoized === undefined) await stopOrphanedAgy(await runtime.memo<AgyProcess>(PROCESS_MEMO, context));
 		const report =
 			checkpoint.phase === "report"
 				? checkpoint.report

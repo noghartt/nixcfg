@@ -1,14 +1,16 @@
 // Background Antigravity subagents (`subagent` with background: true, `/agents spawn` for a `runner: antigravity`
 // agent): through a Harness with a scripted faux model and a stand-in agy on PI_DURABLE_AGY. The call returns at once,
 // agy's answer and the worktree summary come back as a report, the queue waits for it and `conversations` lists it
-// as working while send and read refuse it; a stop kills agy and reports it stopped; a restart while agy runs reports
-// it stopped without starting agy again; a failed run is reported as failed. No network.
+// as working while send and read refuse it; a stop kills agy's whole process group and reports it stopped; a restart
+// while agy runs reports it stopped without starting agy again, and after a crash (a pi-durable killed with SIGKILL, in a
+// child process) first kills the agy group still running; a failed run is reported as failed. No network.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as spawnProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
@@ -34,8 +36,9 @@ const git = (cwd: string, ...args: string[]) =>
 	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-C", cwd, ...args], { encoding: "utf-8" });
 
 /**
- * A stand-in agy: logs its arguments and each start, then acts on words in its prompt (after `-p`): SLEEP writes its
- * pid and becomes `sleep` (so SIGTERM ends it), WAIT waits for a `release` file, WRITE commits a file in its cwd, FAIL
+ * A stand-in agy: logs its arguments and each start, then acts on words in its prompt (after `-p`): SLEEP starts a child
+ * `sleep` (as agy starts commands), writes its pid to `child` and its own to `pid`, and waits on it (so killing agy
+ * alone would leave the child); WAIT waits for a `release` file, WRITE commits a file in its cwd (before a SLEEP), FAIL
  * answers with status ERROR; otherwise it answers "agy says hi" after one step.
  */
 function fakeAgy(dir: string): string {
@@ -53,9 +56,9 @@ while [ $# -gt 0 ]; do
 done
 echo "start $$" >> "$d/starts"
 echo '{"event":"init","conversation_id":"agy-c1"}'
-case "$prompt" in *SLEEP*) echo $$ > "$d/pid"; exec sleep 30 ;; esac
 case "$prompt" in *WAIT*) while [ ! -f "$d/release" ]; do sleep 0.05; done ;; esac
 case "$prompt" in *WRITE*) echo hello > made.txt; git add made.txt; git -c user.name=t -c user.email=t@example.com commit -qm "agy: made" ;; esac
+case "$prompt" in *SLEEP*) sleep 30 & echo $! > "$d/child"; echo $$ > "$d/pid"; wait; exit 0 ;; esac
 case "$prompt" in *FAIL*)
 	echo '{"event":"result","result":{"status":"ERROR","response":"agy could not","conversation_id":"agy-c1"}}'
 	exit 1 ;;
@@ -225,7 +228,7 @@ test("a background Antigravity subagent returns at once; its answer and worktree
 	}
 });
 
-test("/agents spawn starts an Antigravity agent in the background; a stop kills agy and reports it stopped", async () => {
+test("/agents spawn starts an Antigravity agent in the background; a stop kills agy's process group and reports it stopped", async () => {
 	const fx = fixture();
 	const script: FauxResponseStep[] = [];
 	const s = await session(fx, script);
@@ -233,7 +236,8 @@ test("/agents spawn starts an Antigravity agent in the background; a stop kills 
 		const notice = await s.spawn("gw", "SLEEP for a while");
 		assert.match(notice, /^Started gw \(agent gw, Antigravity gemini-test\) as background task #\d+; its answer comes back here as a report\.$/u);
 		const pid = Number((await waitFor(join(fx.dir, "pid"))).trim());
-		assert.ok(alive(pid));
+		const child = Number(readFileSync(join(fx.dir, "child"), "utf-8").trim());
+		assert.ok(alive(pid) && alive(child));
 		const worktree = (await s.agy("gw"))?.worktree;
 		assert.ok(worktree !== undefined && existsSync(worktree.path));
 
@@ -241,9 +245,10 @@ test("/agents spawn starts an Antigravity agent in the background; a stop kills 
 		await s.ask("stop gw");
 		assert.match((await s.results()).join("\n"), /Stopped subagent gw \(Antigravity, task #\d+\): its agy process is killed/u);
 		const report = await s.report(/stopped/u);
-		assert.match(report, /^\[subagent gw \(agent gw, Antigravity\) stopped\]\n\nNo changes yet on branch pi-durable\//u);
+		assert.match(report, /^\[subagent gw \(agent gw, Antigravity\) stopped\]\n\nNo changes were made; its worktree was removed\.$/u);
 		assert.ok(await waitDead(pid), "agy was killed");
-		assert.ok(existsSync(worktree.path), "a stopped run's worktree stays for the parent to look at");
+		assert.ok(await waitDead(child), "and so was the command it started");
+		assert.ok(!existsSync(worktree.path), "a stopped run's empty worktree goes, as a finished one's does");
 		assert.equal((await s.agy("gw"))?.ended, true);
 		assert.equal(await backgroundBusy(s.harness, s.root.id, context), false);
 
@@ -260,19 +265,22 @@ test("a restart while agy runs reports it stopped and never starts agy again for
 	const fx = fixture();
 	const first = await session(fx, [call("subagent", { agent: "gw", task: "SLEEP long", background: true }), fauxAssistantMessage("started")]);
 	let pid: number;
+	let child: number;
 	try {
 		await first.ask("delegate");
 		pid = Number((await waitFor(join(fx.dir, "pid"))).trim());
+		child = Number(readFileSync(join(fx.dir, "child"), "utf-8").trim());
 	} finally {
 		await first.harness.close(context);
 	}
 	assert.ok(await waitDead(pid), "closing pi-durable killed agy");
+	assert.ok(await waitDead(child), "and its child");
 
 	const second = await session(fx, []);
 	try {
 		const report = await second.report(/stopped/u);
 		assert.match(report, /^\[subagent gw-1 \(agent gw, Antigravity\) stopped: pi-durable closed while agy ran, and it was not started again\]/u);
-		assert.match(report, /No changes yet on branch pi-durable\/1797000000000-bg\d+/u);
+		assert.match(report, /No changes were made; its worktree was removed\./u);
 		assert.equal((await second.agy("gw-1"))?.ended, true);
 		await sleep(200);
 		assert.equal(starts(fx), 1, "agy ran once");
@@ -293,5 +301,129 @@ test("a failed agy run is reported as failed; a read-only agent gets no worktree
 		assert.doesNotMatch(readFileSync(join(fx.dir, "args"), "utf-8"), /--dangerously-skip-permissions/u);
 	} finally {
 		await s.harness.close(context);
+	}
+});
+
+test("an Antigravity record whose task ended without reporting (faulted, abandoned, gone) holds neither /goal nor /queue", async () => {
+	const fx = fixture();
+	const s = await session(fx, []);
+	try {
+		await s.spawn("gr", "say hi");
+		await s.report(/subagent gr .* answered/u);
+		const task = (await s.agy("gr"))!.task;
+		assert.equal((await s.harness.getTask(task, context))?.state.status, "terminal");
+		// As a run that faulted before its report leaves it: the task is over, `ended` was never set.
+		await s.harness.commit(async (tx) => {
+			const agents = (await tx.doc(Background, s.root.id)).agents;
+			delete agents.gr!.agy!.ended;
+			agents.lost = { profile: "gr", createdBy: task, reported: [], agy: { task: 999_999 as never, model: "gemini-test" } };
+		}, context);
+		assert.equal(await backgroundBusy(s.harness, s.root.id, context), false, "a terminal or missing task is no work in the background");
+		assert.equal(await enqueue(s.root, s.harness, "now", "go now", Date.now(), context), true, "/queue sends at once");
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("a stopped Antigravity run that changed something keeps its worktree for the parent", async () => {
+	const fx = fixture();
+	const s = await session(fx, []);
+	try {
+		await s.spawn("gw", "WRITE then SLEEP");
+		const pid = Number((await waitFor(join(fx.dir, "pid"))).trim());
+		const agy = (await s.agy("gw"))!;
+		await s.harness.abortTask(agy.task, context);
+		const report = await s.report(/stopped/u);
+		assert.match(report, /^\[subagent gw \(agent gw, Antigravity\) stopped\]\n\nChanges are on branch pi-durable\/\S+ \(1 commit since /u);
+		assert.ok(existsSync(agy.worktree!.path), "its work stays where it is");
+		assert.ok(await waitDead(pid));
+	} finally {
+		await s.harness.close(context);
+	}
+});
+
+test("after a crash while agy ran, the reopened session kills agy's process group before it reports the run stopped", async () => {
+	const fx = fixture();
+	mkdirSync(fx.sessionDir, { recursive: true });
+	// The session that crashes runs in a child process, killed with SIGKILL once the run has recorded agy's pid: nothing
+	// signals agy then, as after a real crash. Same extensions as `session`, so the reopen reads the same tasks.
+	const at = (specifier: string) => JSON.stringify(import.meta.resolve(specifier));
+	const local = (file: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, file)).href);
+	const script = join(fx.dir, "crashing-session.mjs");
+	writeFileSync(
+		script,
+		`import { join } from "node:path";
+import { BACKGROUND_CONTEXT as context } from ${at("@earendil-works/chord/context")};
+import { createModels } from ${at("@earendil-works/pi-ai")};
+import { createRegistry, Harness } from ${at("@earendil-works/pi-durable")};
+import { openNodeSqliteStorage } from ${at("@earendil-works/pi-durable/storage/sqlite/node")};
+import { Agents } from ${local("agents.ts")};
+import { createGoals } from ${local("goals.ts")};
+import { createMessaging } from ${local("messaging.ts")};
+import { Profiles } from ${local("profiles.ts")};
+import { Sandboxes } from ${local("sandbox.ts")};
+import { createOrchestration } from ${local("subagent.ts")};
+const [sessionDir, repo, agentDir] = process.argv.slice(2);
+const registry = createRegistry();
+const sources = { agentDir, cwd: repo, trusted: false };
+const host = { sessionId: "1797000000000-agybg", sessionDir, cwd: repo, agents: new Agents(sources, undefined), profiles: new Profiles(sources), registry, sandboxes: new Sandboxes(), harness: undefined };
+const { orchestration, tasks, spawn } = createOrchestration(host);
+registry.install(tasks);
+registry.install(orchestration);
+registry.install(createMessaging(host));
+registry.install(createGoals());
+const harness = await Harness.open(await openNodeSqliteStorage(join(sessionDir, "session.sqlite")), { models: createModels(), registry }, context);
+host.harness = harness;
+const root = await harness.root(context, { agent: { cwd: repo, model: { provider: "faux", modelId: "faux-1" } } });
+harness.resume();
+const task = Number(/task #(\\d+)/u.exec(await spawn(root.id, "gw", "SLEEP until the crash", context))[1]);
+while ((await harness.getTask(task, context))?.memos?.process === undefined) await new Promise((done) => setTimeout(done, 25));
+console.log("ready");
+setInterval(() => {}, 1000);
+`,
+	);
+	const crashing = spawnProcess(process.execPath, ["--disable-warning=ExperimentalWarning", script, fx.sessionDir, fx.repo, fx.agentDir], {
+		env: process.env,
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	let out = "";
+	crashing.stdout.setEncoding("utf8");
+	const ready = new Promise<void>((done, fail) => {
+		crashing.stdout.on("data", (chunk: string) => {
+			out += chunk;
+			if (out.includes("ready")) done();
+		});
+		crashing.on("exit", (code) => fail(new Error(`the session exited (${code}) before agy started: ${out}`)));
+	});
+	const exited = new Promise((done) => crashing.once("exit", done));
+	// Whatever fails below, the crashing session must not outlive the test: its interval would keep the file running.
+	const timeout = setTimeout(() => crashing.kill("SIGKILL"), 20_000);
+	let pid = 0;
+	let child = 0;
+	try {
+		await ready;
+		// The run records agy's pid as it spawns; the fake writes its files once its child runs, a moment later.
+		const written = (file: string) => existsSync(join(fx.dir, file)) && readFileSync(join(fx.dir, file), "utf-8").trim() !== "";
+		for (let attempt = 0; attempt < 200 && !(written("pid") && written("child")); attempt++) await sleep(25);
+		pid = Number(readFileSync(join(fx.dir, "pid"), "utf-8").trim());
+		child = Number(readFileSync(join(fx.dir, "child"), "utf-8").trim());
+	} finally {
+		clearTimeout(timeout);
+		crashing.kill("SIGKILL");
+		await exited;
+	}
+	await sleep(200);
+	assert.ok(alive(pid) && alive(child), "the crash left agy and its child running");
+
+	const s = await session(fx, []);
+	try {
+		const report = await s.report(/stopped/u);
+		assert.ok(!alive(pid) && !alive(child), "agy's whole group was gone before the run was reported stopped");
+		assert.match(report, /^\[subagent gw \(agent gw, Antigravity\) stopped: pi-durable closed while agy ran, and it was not started again\]/u);
+		assert.equal((await s.agy("gw"))?.ended, true);
+		assert.equal(starts(fx), 1, "agy ran once");
+	} finally {
+		await s.harness.close(context);
+		for (const leftover of [pid, child]) if (alive(leftover)) process.kill(leftover, "SIGKILL");
 	}
 });
