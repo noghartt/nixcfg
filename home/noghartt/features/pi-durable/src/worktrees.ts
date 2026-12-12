@@ -8,21 +8,66 @@ import type { WorktreeInfo } from "./state.ts";
 
 const exec = promisify(execFile);
 
+/** How many lines of a failed command's output its error keeps: git says why in its last ones. */
+const FAILURE_LINES = 20;
+/**
+ * What git prints to a terminal-less stderr as it works, a `\r` apart, with a percentage (a checkout of 100k files is
+ * thousands of them): the progress meters of checkout, filters and object transfer.
+ */
+const PROGRESS =
+	/^(?:remote: )?(?:Updating files|Checking out files|Filtering content|Enumerating objects|Counting objects|Compressing objects|Receiving objects|Unpacking objects|Writing objects|Resolving deltas):/u;
+
+/** What a failed git printed, without the progress meters, as its last lines. */
+function outputLines(output: unknown): string[] {
+	if (typeof output !== "string") return [];
+	const lines = output
+		.split(/[\r\n]+/u)
+		.map((line) => line.trimEnd())
+		.filter((line) => line.trim() !== "" && !PROGRESS.test(line.trim()));
+	return lines.slice(-FAILURE_LINES);
+}
+
+/**
+ * The failure of a helper run, readable: Node's own message holds the command and then all of its stderr, which for a
+ * checkout is a few KB of progress ("Updating files: 35% (40207/114875)") above the line that says why ("fatal: cannot
+ * create directory ...: No space left on device"). This keeps the command line and the last {@link FAILURE_LINES} lines
+ * that are not progress, and the raw `stderr`, `stdout` and `code` for callers that look at them.
+ */
+export function gitFailure(error: unknown): Error {
+	const info = error as { cmd?: unknown; stderr?: unknown; stdout?: unknown; code?: unknown; signal?: unknown } | null;
+	if (!(error instanceof Error) || typeof info?.cmd !== "string") return error instanceof Error ? error : new Error(String(error));
+	let lines = outputLines(info.stderr);
+	if (lines.length === 0) lines = outputLines(info.stdout);
+	// Failures without output of their own (git missing, a timeout, a buffer overflow) say so in Node's message.
+	if (lines.length === 0 && !error.message.startsWith("Command failed: ")) lines = outputLines(error.message);
+	if (lines.length === 0) lines = [typeof info.signal === "string" ? `killed by ${info.signal}` : `exit ${String(info.code)}, no output`];
+	return Object.assign(new Error(`Command failed: ${info.cmd}\n${lines.join("\n")}`, { cause: error }), {
+		stderr: info.stderr,
+		stdout: info.stdout,
+		code: info.code,
+	});
+}
+
 // The model can write the repository's hooks (post-checkout, reference-transaction, ...), which run in this environment.
 async function git(cwd: string, ...args: string[]): Promise<string> {
-	const { stdout } = await exec("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, env: helperEnv() });
-	return stdout.trim();
+	try {
+		const { stdout } = await exec("git", ["-C", cwd, ...args], { maxBuffer: 16 * 1024 * 1024, env: helperEnv() });
+		return stdout.trim();
+	} catch (error) {
+		throw gitFailure(error);
+	}
 }
 
 /**
  * `git twig new` makes the same linked worktree as `git worktree add`, but clones tracked files copy-on-write (APFS,
  * reflink), so a worktree per subagent costs little disk; it falls back to plain git by itself where it cannot.
- * PI_DURABLE_TWIG=0 skips it, as does a git without the `twig` subcommand.
+ * PI_DURABLE_TWIG=0 skips it, as does a git without the `twig` subcommand. `--quiet` is twig's and git's: no "Preparing
+ * worktree" line, and no checkout progress for a failure's message to be buried in (see {@link gitFailure}).
  */
 async function addWorktree(top: string, branch: string, path: string, base: string): Promise<void> {
 	if (process.env.PI_DURABLE_TWIG !== "0") {
 		try {
-			await git(top, "twig", "new", "-b", branch, path, base);
+			await git(top, "twig", "new", "--quiet", "-b", branch, path, base);
 			return;
 		} catch (error) {
 			// Twig missing (git says it is not a git command) falls through; a real failure is reported as twig's.
@@ -30,7 +75,7 @@ async function addWorktree(top: string, branch: string, path: string, base: stri
 			if (!/is not a git command/.test(stderr)) throw error;
 		}
 	}
-	await git(top, "worktree", "add", "-b", branch, path, base);
+	await git(top, "worktree", "add", "--quiet", "-b", branch, path, base);
 }
 
 /**

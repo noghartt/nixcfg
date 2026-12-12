@@ -135,7 +135,7 @@ import { loadStatus, type StatusReport, usageSince } from "./status.ts";
 import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
-import { envPolicy } from "./shell-env.ts";
+import { envPolicy, gitDefaultsPolicy } from "./shell-env.ts";
 import { bashMessage, SHELL_KIND, ShellCommands, type ShellData, type ShellRunView } from "./shell.ts";
 import { createTodo, followTodo, todoBadge, todoCommand, type TodoView } from "./todo.ts";
 import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
@@ -645,8 +645,8 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		};
 		const goalMaxTurns = goalLimit("PI_DURABLE_GOAL_MAX_TURNS", true);
 		const goalMaxCost = goalLimit("PI_DURABLE_GOAL_MAX_COST", false);
-		// Malformed secret-scrub knobs (src/shell-env.ts) are ignored at each command; said once, here.
-		for (const problem of envPolicy().problems) pendingNotices.push(["warning", problem]);
+		// Malformed secret-scrub and git-defaults knobs (src/shell-env.ts) are ignored at each command; said once, here.
+		for (const problem of [...envPolicy().problems, ...gitDefaultsPolicy().problems]) pendingNotices.push(["warning", problem]);
 		registry.install(createGoals({ evaluator: () => goalEvaluator, maxTurns: () => goalMaxTurns, maxCost: () => goalMaxCost }));
 		registry.install(createTodo());
 		// Schedules (src/schedules.ts) expand each fire as a typed prompt is, through `expandPrompt` once the session is open

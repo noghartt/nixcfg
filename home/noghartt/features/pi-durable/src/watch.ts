@@ -21,7 +21,7 @@ import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { oneLine } from "./host.ts";
 import { inRex, rexBinary, rexSessionScope } from "./rex.ts";
 import { localEnvCwd, SandboxExecutionEnv } from "./sandbox-env.ts";
-import { envPolicy, helperEnv } from "./shell-env.ts";
+import { envPolicy, gitDefaultsPrelude, helperEnv } from "./shell-env.ts";
 import { Background, REPORT_KIND } from "./state.ts";
 
 export type WatchInput = {
@@ -268,8 +268,10 @@ async function waitPane(block: string, signal: AbortSignal): Promise<PaneExit | 
  * Open the command's pane: a Rex tab named after the watcher (`rex window new --focus=false --keep-open`), its block
  * labelled `watch:<name>`. A finished pane of an earlier watcher with that name is closed first, so a rerun replaces
  * its tab instead of piling up another. While the scrub is on the command starts with `env -i` and the bash tool's
- * scrubbed environment, so the pane's login shell adds nothing, and nothing secret goes on the command line; the pane
- * then has no REX_BLOCK of its own. With the scrub off it runs in Rex's login-shell environment, as the user's panes do.
+ * scrubbed environment (with the git defaults, which `helperEnv` adds), so the pane's login shell adds nothing, and
+ * nothing secret goes on the command line; the pane then has no REX_BLOCK of its own. With the scrub off it runs in Rex's
+ * login-shell environment, as the user's panes do, and the git defaults come from a prelude of the command's own bash,
+ * since only that shell knows its environment.
  */
 async function openPane(name: string, cwd: string, command: string): Promise<string> {
 	try {
@@ -288,9 +290,10 @@ async function openPane(name: string, cwd: string, command: string): Promise<str
 					.map(([key, value]) => `${key}=${value}`),
 			]
 		: [];
+	const script = program.length > 0 ? command : gitDefaultsPrelude() + command;
 	const out = await rex(
 		["window", "new"],
-		[name, "-c", cwd, "--keep-open", "--focus=false", ...(program.length > 0 ? ["--shell=none"] : []), "--json", "--", ...program, "bash", "-c", command],
+		[name, "-c", cwd, "--keep-open", "--focus=false", ...(program.length > 0 ? ["--shell=none"] : []), "--json", "--", ...program, "bash", "-c", script],
 		true,
 	);
 	const block = (JSON.parse(out) as { block_ids?: unknown[] }).block_ids?.[0];
