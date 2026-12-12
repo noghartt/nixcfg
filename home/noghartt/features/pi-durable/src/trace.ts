@@ -579,6 +579,7 @@ export class TraceModel {
 				"pi-durable.schedule-timer": ["watcher", `schedule ${input.id ?? ""}`],
 				"pi-durable.swarm-monitor": ["monitor", "swarm monitor"],
 				"pi-durable.swarm-agy": ["agy", `agy run`],
+				"pi-durable.agy-background": ["agy", `agy ${input.name ?? ""}`],
 				"pi-durable.subagent-reporter": ["agent", `→ ${input.name ?? "subagent"}`],
 				"pi.compaction": ["compaction", `compaction${input.reason ? ` (${input.reason})` : ""}`],
 			};

@@ -1,6 +1,6 @@
 ---
 name: gemini
-description: Second opinion from another model family (Gemini 4 Neon through Antigravity), read-only - critique of a plan, design or finding, web and browser research; no background mode
+description: Second opinion from another model family (Gemini 4 Neon through Antigravity), read-only - critique of a plan, design or finding, web and browser research
 runner: antigravity
 model: gemini-4-neon-high
 ---

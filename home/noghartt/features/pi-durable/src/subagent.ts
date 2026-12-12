@@ -25,12 +25,22 @@ import {
 } from "@earendil-works/pi-durable";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
-import { AGY_SUBAGENT_TOOL } from "./antigravity.ts";
+import { AgyBackground, type AgyBackgroundInput } from "./agy-background.ts";
+import { AGY_SUBAGENT_TOOL, DEFAULT_MODEL as AGY_DEFAULT_MODEL } from "./antigravity.ts";
 import { type AgentDefinition, agentProfile, DEFAULT_AGENT } from "./agents.ts";
 import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
 import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
-import { Background, Identity, type IdentityState, MESSAGE_KIND, ProfileDoc, REPORT_KIND, SandboxBinding } from "./state.ts";
+import {
+	Background,
+	Identity,
+	type IdentityState,
+	MESSAGE_KIND,
+	ProfileDoc,
+	REPORT_KIND,
+	SandboxBinding,
+	type WorktreeInfo,
+} from "./state.ts";
 import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sandboxName, sandboxOf } from "./sandbox.ts";
 import { SCHEDULES_EXTENSION } from "./schedules.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
@@ -418,7 +428,8 @@ const SubagentParameters = obj({
 	background: opt(
 		bool({
 			description:
-				"Return at once and keep working; its answer arrives later as a message. Message it with conversations send.",
+				"Return at once and keep working; its answer arrives later as a message. Message it with conversations send " +
+				"(an Antigravity agent runs its task once and takes no messages).",
 		}),
 	),
 });
@@ -470,6 +481,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			"arrives later as a message, while you keep working. Isolated subagents (isolation worktree, or the worker " +
 			"agent) change files in their own git worktree and branch, which you then review and merge; isolation " +
 			"sandbox[:kind] runs one in its own sandbox VM, and its commits come back as a local branch. " +
+			"An Antigravity agent (runner antigravity) runs agy once, in the foreground or the background alike; it has no " +
+			"conversation, so conversations send and read do not reach it. " +
 			"For several independent tasks at once, use parallel.",
 		parameters: SubagentParameters,
 		// A rerun after a crash finds the child, worktree, and submission it already made.
@@ -492,12 +505,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			if (args.isolation !== undefined) parseIsolation(args.isolation);
 			const agent = host.agents.get(args.agent);
 			if (agent.runner === "antigravity") {
-				if (args.background === true) {
-					throw new Error(
-						`Agent ${agent.name} runs on Antigravity, which has no background mode; call it in the foreground or through parallel.`,
-					);
-				}
-				return runAntigravity(api, agent, args, context);
+				return args.background === true ? startAgyBackground(api, agent, args, context) : runAntigravity(api, agent, args, context);
 			}
 			const name = args.name?.trim() || (await uniqueName(api, agent.name, args.background === true, context));
 			const spec: ChildSpec = {
@@ -545,9 +553,43 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	});
 
 	/**
-	 * An agent with `runner: antigravity`: one agy run as a nested call, in its own worktree when isolated. Profiles do
-	 * not apply: agy has its own tools. Replay-safe like the rest of the tool: a rerun finds the worktree (same key) and
-	 * the nested call (same key and arguments).
+	 * What an agent with `runner: antigravity` runs: its worktree when isolated (made here; `key` names it, so a rerun
+	 * finds it), whether agy may write, and the prompt (the agent's body, the worktree note, the task). Profiles do not
+	 * apply: agy has its own tools.
+	 */
+	async function prepareAgy(
+		agent: AgentDefinition,
+		task: string,
+		isolationArg: string | undefined,
+		base: string,
+		key: string,
+	): Promise<{ prompt: string; cwd: string; allowWrites: boolean; worktree?: WorktreeInfo }> {
+		const isolation = isolationArg ?? agent.isolation;
+		// agy runs on this machine; it has no way into a sandbox.
+		if (parseIsolation(isolation).mode === "sandbox") {
+			throw new Error(`Agent ${agent.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
+		}
+		let cwd = base;
+		let worktree: WorktreeInfo | undefined;
+		if (isolation === "worktree") ({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, key));
+		// Writes only ever land in its own worktree: an isolation "none" override makes it read-only.
+		const allowWrites = agent.allowWrites === true && worktree !== undefined;
+		const prompt = [
+			agent.instructions || undefined,
+			worktree === undefined
+				? undefined
+				: `You work in your own git worktree at ${worktree.path}, on branch ${worktree.branch}. Change files only ` +
+					"inside it, and commit your work on that branch before you answer: your caller reviews and merges it.",
+			`Task:\n${task}`,
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		return { prompt, cwd, allowWrites, ...(worktree === undefined ? {} : { worktree }) };
+	}
+
+	/**
+	 * An agent with `runner: antigravity`: one agy run as a nested call, in its own worktree when isolated. Replay-safe
+	 * like the rest of the tool: a rerun finds the worktree (same key) and the nested call (same key and arguments).
 	 */
 	async function runAntigravity(
 		api: ToolExecutionApi,
@@ -556,28 +598,13 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		context: Context,
 	) {
 		const name = args.name?.trim() || profile.name;
-		const isolation = args.isolation ?? profile.isolation;
-		// agy runs on this machine; it has no way into a sandbox.
-		if (parseIsolation(isolation).mode === "sandbox") {
-			throw new Error(`Agent ${profile.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
-		}
-		let cwd = (await api.agent(context)).cwd ?? host.cwd;
-		let worktree: IdentityState["worktree"];
-		if (isolation === "worktree") {
-			({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, `t${api.taskId}`));
-		}
-		// Writes only ever land in its own worktree: an isolation "none" override makes it read-only.
-		const allowWrites = profile.allowWrites === true && worktree !== undefined;
-		const task = [
-			profile.instructions || undefined,
-			worktree === undefined
-				? undefined
-				: `You work in your own git worktree at ${worktree.path}, on branch ${worktree.branch}. Change files only ` +
-					"inside it, and commit your work on that branch before you answer: your caller reviews and merges it.",
-			`Task:\n${args.task}`,
-		]
-			.filter(Boolean)
-			.join("\n\n");
+		const { prompt: task, cwd, allowWrites, worktree } = await prepareAgy(
+			profile,
+			args.task,
+			args.isolation,
+			(await api.agent(context)).cwd ?? host.cwd,
+			`t${api.taskId}`,
+		);
 		const call = await api.executeTool(
 			AGY_SUBAGENT_TOOL,
 			{ task, cwd, allowWrites, ...(profile.model === undefined ? {} : { model: profile.model }) },
@@ -602,6 +629,103 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			],
 			isError: result.isError,
 		};
+	}
+
+	/**
+	 * `background: true` for an Antigravity agent: its agy run becomes a background task of this conversation
+	 * (`AgyBackground`), recorded among its background subagents, and the call returns at once. A rerun finds the record
+	 * this call made, so agy is never started twice for one call.
+	 */
+	async function startAgyBackground(
+		api: ToolExecutionApi,
+		agent: AgentDefinition,
+		args: { task: string; name?: string; isolation?: string },
+		context: Context,
+	) {
+		const name = args.name?.trim() || (await uniqueName(api, agent.name, true, context));
+		const known = (await api.snapshot(Background, api.conversationId, context))?.agents[name];
+		if (known !== undefined && known.createdBy !== api.taskId) {
+			throw new Error(`A background subagent named ${name} exists; pick another name.`);
+		}
+		const started =
+			known?.agy ??
+			(await startAgy(
+				api,
+				api.conversationId,
+				name,
+				agent,
+				await prepareAgy(agent, args.task, args.isolation, (await api.agent(context)).cwd ?? host.cwd, `bg${api.taskId}`),
+				api.taskId,
+				context,
+			));
+		const details = { name, agent: agent.name, runner: "antigravity", background: true, task: started.task };
+		await api.details(details, context);
+		const where =
+			started.worktree === undefined ? "" : ` It works in worktree ${started.worktree.path} on branch ${started.worktree.branch}.`;
+		return {
+			output: [
+				{
+					type: "text" as const,
+					text:
+						`Started background subagent ${name} (agent ${agent.name}, Antigravity ${started.model}, task #${started.task}).${where} ` +
+						"Its answer arrives as a message when it finishes. agy runs the task once and has no conversation, so " +
+						`conversations send and read do not reach it; conversations stop ${name} ends it.`,
+				},
+			],
+			details,
+		};
+	}
+
+	/**
+	 * Record an Antigravity agent's background run among `parent`'s background subagents and create its task, in one
+	 * commit. `createdBy` is the tool call that asked, so its rerun gets the run it started; without one (the UI), the
+	 * run's own task stands in, as nothing reruns.
+	 */
+	async function startAgy(
+		committer: { commit<T>(operation: (tx: Tx) => Promise<T>, context: Context): Promise<T> } & DocumentReader,
+		parent: ConversationId,
+		name: string,
+		agent: AgentDefinition,
+		plan: { prompt: string; cwd: string; allowWrites: boolean; worktree?: WorktreeInfo },
+		createdBy: TaskId | undefined,
+		context: Context,
+	): Promise<{ task: TaskId; model: string; worktree?: WorktreeInfo }> {
+		const model = agent.model?.trim() || AGY_DEFAULT_MODEL;
+		const input: AgyBackgroundInput = {
+			name,
+			agent: agent.name,
+			model,
+			prompt: plan.prompt,
+			cwd: plan.cwd,
+			allowWrites: plan.allowWrites,
+			...(plan.worktree === undefined ? {} : { worktree: plan.worktree }),
+		};
+		try {
+			const task = await committer.commit(async (tx) => {
+				const state = await tx.doc(Background, parent);
+				const existing = state.agents[name];
+				if (existing?.agy !== undefined && createdBy !== undefined && existing.createdBy === createdBy) return existing.agy.task;
+				if (existing !== undefined) throw new Error(`A background subagent named ${name} exists; pick another name.`);
+				// A background task of the conversation, as a background subagent's reporter is: its Esc and idle waits skip it.
+				// Named, since a host commit (the UI's) is bound to no conversation.
+				const id = await tx.createTask(AgyBackground, input, { ownership: { kind: "conversation" }, conversationId: parent, background: true });
+				state.agents[name] = {
+					profile: agent.name,
+					createdBy: createdBy ?? id,
+					reported: [],
+					agy: { task: id, model, ...(plan.worktree === undefined ? {} : { worktree: plan.worktree }) },
+				};
+				return id;
+			}, context);
+			return { task, model, ...(plan.worktree === undefined ? {} : { worktree: plan.worktree }) };
+		} catch (error) {
+			// No run holds the worktree just made, so nothing would ever clean it up (it goes only if it is still empty).
+			const record = (await committer.snapshot(Background, parent, context).catch(() => undefined))?.agents[name];
+			if (plan.worktree !== undefined && record?.agy?.worktree?.path !== plan.worktree.path) {
+				await summarizeWorktree(plan.worktree, true);
+			}
+			throw error;
+		}
 	}
 
 	/** A name not taken among this conversation's background subagents. */
@@ -647,10 +771,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			throw new Error(`A background subagent named ${spec.name} exists; message it with conversations send, or pick another name.`);
 		}
 		// A rerun after the child exists reuses it; its workspace is not made again.
-		if (known !== undefined) {
+		const made = known?.conversationId;
+		if (known !== undefined && made !== undefined) {
 			return {
-				output: [{ type: "text" as const, text: `Started background subagent ${spec.name} (conversation #${known.conversationId}).` }],
-				details: { conversationId: known.conversationId, name: spec.name, agent: known.profile ?? DEFAULT_AGENT, background: true },
+				output: [{ type: "text" as const, text: `Started background subagent ${spec.name} (conversation #${made}).` }],
+				details: { conversationId: made, name: spec.name, agent: known.profile ?? DEFAULT_AGENT, background: true },
 			};
 		}
 		const parent = await parentOf(api, context);
@@ -690,7 +815,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				const state = await tx.doc(Background, parent.conversationId);
 				const existing = state.agents[spec.name];
 				if (existing !== undefined) {
-					if (createdBy === undefined) throw new Error(`A background subagent named ${spec.name} exists`);
+					if (createdBy === undefined || existing.conversationId === undefined) {
+						throw new Error(`A background subagent named ${spec.name} exists`);
+					}
 					return existing.conversationId;
 				}
 				// Both are background tasks of this conversation: its Esc and idle waits skip them. Named, since a host commit
@@ -733,13 +860,18 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const spawn: SpawnAgent = async (from, agentName, task, context) => {
 		const harness = requireHarness(host);
 		const agent = host.agents.get(agentName);
-		if (agent.runner === "antigravity") {
-			throw new Error(`Agent ${agent.name} runs on Antigravity, which has no background mode; ask the agent to call it instead.`);
-		}
 		const taken = (await harness.snapshot(Background, from, context))?.agents ?? {};
 		let name = agent.name;
 		for (let index = 1; Object.hasOwn(taken, name); index++) name = `${agent.name}-${index}`;
 		const cwd = (await harness.snapshot(AgentDoc, from, context))?.cwd;
+		if (agent.runner === "antigravity") {
+			const plan = await prepareAgy(agent, task, undefined, cwd ?? host.cwd, `ui${Date.now().toString(36)}`);
+			const started = await startAgy(harness, from, name, agent, plan, undefined, context);
+			return (
+				`Started ${name} (agent ${agent.name}, Antigravity ${started.model}) as background task #${started.task}; ` +
+				"its answer comes back here as a report."
+			);
+		}
 		const parent: ParentRef = { conversationId: from, ...(cwd === undefined ? {} : { cwd }), read: harness };
 		const spec: ChildSpec = { name, agent: agent.name, background: true };
 		const { child, warnings } = await makeBackground(parent, harness, spec, task, `ui${Date.now().toString(36)}`, undefined, context);
@@ -865,7 +997,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		],
 	});
 	// Task definitions every conversation needs, also subagents sending to background subagents.
-	const tasks = defineExtension({ name: "pi-durable-tasks", tasks: [Anchor, Reporter] });
+	const tasks = defineExtension({ name: "pi-durable-tasks", tasks: [Anchor, Reporter, AgyBackground] });
 	return { orchestration, tasks, spawn };
 }
 
@@ -886,6 +1018,7 @@ export async function closeBackgroundSandboxes(
 	for (const id of conversations) {
 		const background = await harness.snapshot(Background, id, context);
 		for (const [name, agent] of Object.entries(background?.agents ?? {})) {
+			if (agent.conversationId === undefined) continue;
 			const identity = await harness.snapshot(Identity, agent.conversationId, context);
 			if (identity?.sandbox === undefined || identity.wrappedUp === true) continue;
 			if ((await harness.snapshot(LiveDoc, agent.conversationId, context))?.run !== undefined) continue;

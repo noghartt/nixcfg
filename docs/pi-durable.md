@@ -297,9 +297,10 @@ conversation's spend when set, the evaluator's spend, the last verdict and reaso
   notice). A paused goal is not evaluated until a run holds a user input (`pi.user`, also a queued prompt); that
   run resumes it, with the streak, the unreadable count and the limits starting over. The document keeps why it
   paused (`paused`) for the notice.
-- Background work defers evaluation: while a background subagent of the conversation is working (its `pi.live`
-  has a run; agents from `pi-durable.background`), the run is not evaluated; the subagent's report arrives as an
-  input, starts a run, and that one is evaluated.
+- Background work defers evaluation: while a background subagent of the conversation is working (agents from
+  `pi-durable.background`: its `pi.live` has a run, or, for an Antigravity agent, which has no conversation, its
+  record is not marked `ended` yet; `backgroundBusy`, which the queue uses too), the run is not evaluated; the
+  subagent's report arrives as an input, starts a run, and that one is evaluated.
 - Esc pauses the loop with the goal still set (no `afterRun` after an abort, and an evaluation under way is
   aborted with the run's tasks); the next prompt's run is evaluated again. `/goal clear` (or `stop`, `off`,
   `reset`, `none`, `cancel`) ends it: `Goal cleared: <condition>` or `No goal set`. A verdict for a goal cleared
@@ -999,7 +1000,8 @@ A web view of how a session is going (`src/trace.ts`, `src/trace-entries.ts`, `s
 - Spans, one per task, from `startedAt`/`endedAt` (Durable stamps both): model requests (`pi.generation`;
   the request itself solid, then its wait on the round's tools faded), tool calls (`pi.tool`, model-issued or
   nested, with arguments and the running output), subagent calls and reporters, watchers, the swarm
-  monitor, Antigravity runs and compactions. Background anchors are left out: they last as long as their
+  monitor, Antigravity runs (swarm members' and background subagents', the latter on the row of the
+  conversation they report to) and compactions. Background anchors are left out: they last as long as their
   subagent's row does. Status from the task state and outcome; a tool whose result is an error is failed.
 - Interactions, drawn as arrows between rows: a spawn (the owning call's start), a foreground subagent's
   answer (the call's end), a fork, reports and `conversations send` messages (the entry's `conversationId`, or
@@ -1261,7 +1263,8 @@ task in the coordinator's conversation, in the background. Each round of the run
 Each round's question is a memo and each post records its round, so a reopen posts once; an agy
 run cut off by a close runs again. `kill` (and `/swarm end`) marks it, and the run, which checks the
 mark every 2 seconds, stops agy. On the board, Enter on an Antigravity member shows its latest post.
-`PI_DURABLE_AGY` points the runs and the `antigravity` tool at a stand-in agy for scripted tests.
+`PI_DURABLE_AGY` points the runs, background Antigravity subagents and the `antigravity` tool at a
+stand-in agy for scripted tests.
 
 State lives in the session document `pi-durable.swarm`: the coordinator, the members, the posts and
 each reader's mark. One swarm runs per session at a time. A post and its wakes are replay-safe:
@@ -1377,7 +1380,8 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   call parks on the child's answer (`SubmissionSettled`), so it holds no process and survives a
   restart. `background: true` returns at once: the child hangs off a background anchor task, and
   a reporter task posts its answer back as a follow-up input (`pi-durable.report` entry, kept
-  through Esc).
+  through Esc). An Antigravity agent runs in the background too, as one agy run (see Agents below).
+  Names are unique among the conversation's background subagents, Antigravity ones included.
 - **`parallel`** fans out up to 16 tasks as nested `subagent` calls, keyed so a wake finds them
   again, starting at most `maxConcurrency` (default 4, at most 8) and parking until any ends.
   It returns every answer in one result; failures are listed, not fatal.
@@ -1425,6 +1429,9 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   A message to a background subagent goes through a reporter, so its answer comes back to the
   sender; other targets get a `pi-durable.message` input they can answer with `send`.
   Subagents reach their parent as `parent`. A conversation cannot stop itself or its ancestors.
+  An Antigravity background subagent is reached by its name (or `task #<id>`): `list` shows it working under
+  the conversation it reports to, `stop` aborts its task, and `send` and `read` refuse it (agy runs once and
+  has no conversation).
   It was called `agents` before profiles. A subagent made then with a tools list stored it as a fixed
   `modelTools` naming `agents`; opening the session maps that to `conversations` before anything
   resumes, so such a subagent keeps messaging. A call to `agents` already in flight when the old
@@ -1462,7 +1469,9 @@ readonly`), `worker` (own worktree). The prompt's `agents` section lists them fo
 - `/agents` lists them (enter puts `/agents spawn <name> ` in the editor), `/agents show <name>`
   shows one, and `/agents spawn <agent> <task>` starts a background subagent of the shown
   conversation through the same anchor and reporter the `subagent` tool uses, so its answer comes
-  back as a report and it shows in the agents panel and `/switch` like any background subagent.
+  back as a report and it shows in the agents panel and `/switch` like any background subagent. An
+  Antigravity agent starts as the `subagent` tool's background agy run does (below): in the agents
+  panel, not in `/switch`.
 - `pi-durable --agent <name>` makes main that agent: its instructions, model and thinking go into
   main's agent, `maxTurns` too, and main gets its profile (inside `--profile` when both are given).
   Its isolation is not applied to main, and an Antigravity agent is refused.
@@ -1477,8 +1486,32 @@ only the persona and isolation (so a read-only main profile must also deny `suba
 it). `allowWrites: true`
 (only with `isolation: worktree`) runs agy with `--dangerously-skip-permissions` without asking:
 the agent is the user's consent, and a per-call `isolation: none` makes it read-only again.
-Such a subagent has no conversation (nothing for `/switch`, `conversations send` or `read`) and no
-background mode (nor `/agents spawn`); `parallel` runs it like any other.
+Such a subagent has no conversation (nothing for `/switch`, `conversations send` or `read`); `parallel`
+runs it like any other.
+
+With `background: true` (or `/agents spawn`) the agy run is a background task of the calling
+conversation (`pi-durable.agy-background`, `src/agy-background.ts`) instead of a nested call, and the
+call returns at once. It is recorded among the conversation's background subagents (`pi-durable.background`,
+with its task, model and worktree in place of a conversation), so names stay unique, and in the same commit
+that creates the task, so a rerun of the call finds its run instead of starting another. The task runs agy
+directly (`execAgy`, not the `antigravity-subagent` tool) with the same prompt, worktree and `allowWrites` as a
+foreground call. When agy ends, its text (agy's answer, steps and status line, as the foreground result) is
+memoized, then reported like a background subagent's answer: a follow-up input with a `pi-durable.report`
+entry, kept through Esc, headed `[subagent <name> (agent <agent>, Antigravity) answered]` (`failed` for an agy
+error or a status other than SUCCESS), with the worktree summary after it; the report and the record's
+`ended` mark go in one commit, so goals and the queue wait on it exactly until its report is in. Being a
+background task, Esc and idle waits skip it. It shows in the agents panel (its newest agy step as status,
+`antigravity/<model>`) and in `conversations list` while it works; `conversations stop` and `/stop` abort the
+task, which kills agy through the invocation's signal, and the abort handler reports `[... stopped]` with
+where its work is, its worktree left as it is. agy runs at most once per call: a memo marks it started
+before it starts, so after pi-durable closed or crashed mid-run (which killed agy) the reopened task reports
+`[... stopped: pi-durable closed while agy ran, and it was not started again]` instead, as `watch` does with a
+command. Its tokens go to the conversation's `pi.usage` in the report's commit, under `antigravity-subagent`
+where Durable records a foreground call's (at no cost: Antigravity bills its own subscription).
+`tests/agy-background.test.ts` covers it with a stand-in agy on `PI_DURABLE_AGY`: the call
+returning at once, the report with the worktree summary and its tokens, the queue held until it, `list` and the refusals of
+`send` and `read`, Esc leaving it alone, a stop killing agy, `/agents spawn`, a reopen mid-run that does not
+start agy again, and a failed run.
 
 The feature ships its own agents (`features/pi-durable/agents/*.md`, one link per file into
 `<agent dir>/agents/`, so hand-added files beside them survive):

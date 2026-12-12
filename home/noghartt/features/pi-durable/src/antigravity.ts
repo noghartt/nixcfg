@@ -55,7 +55,7 @@ function stepTarget(params: Record<string, unknown> | undefined): string | undef
 	return undefined;
 }
 
-function toUsage(tokens: Details["tokens"]): Usage | undefined {
+export function toUsage(tokens: Details["tokens"]): Usage | undefined {
 	if (!tokens) return undefined;
 	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 	return {
@@ -202,10 +202,13 @@ export async function execAgy(run: AgyRun, sink: AgySink, context: Context): Pro
 	return { answer: (response || streamed).trim(), details, failed, exitCode: exit.code };
 }
 
-/** One agy run as a tool call: streams its steps into the call's output and details, and returns the tool result. */
-async function runAgy(run: AgyRun, api: ToolExecutionApi, context: Context) {
+/**
+ * What a finished agy run says: its answer, the steps it took, what headless mode denied, its notes, and a status line.
+ * The tool's result and a background Antigravity subagent's report (`src/agy-background.ts`) alike.
+ */
+export function agyResultText(run: Pick<AgyRun, "model" | "allowWrites">, outcome: AgyOutcome): string {
 	const { model, allowWrites } = run;
-	const { answer, details, failed, exitCode } = await execAgy(run, api, context);
+	const { answer, details, exitCode } = outcome;
 	const parts: string[] = [];
 	parts.push(answer || "(agy produced no final answer)");
 	if (details.steps.length) parts.push(`--- agy steps ---\n${stepLog(details.steps)}`);
@@ -219,11 +222,17 @@ async function runAgy(run: AgyRun, api: ToolExecutionApi, context: Context) {
 	parts.push(
 		`[agy model=${model} status=${details.status ?? `exit ${exitCode}`} conversationId=${details.conversationId ?? "?"}]`,
 	);
+	return parts.join("\n\n");
+}
 
+/** One agy run as a tool call: streams its steps into the call's output and details, and returns the tool result. */
+async function runAgy(run: AgyRun, api: ToolExecutionApi, context: Context) {
+	const outcome = await execAgy(run, api, context);
+	const { details, failed } = outcome;
 	const usage = toUsage(details.tokens);
 	// The Harness applies the default head limits to the output, as Pi's truncateHead did.
 	return {
-		output: [{ type: "text" as const, text: parts.join("\n\n") }],
+		output: [{ type: "text" as const, text: agyResultText(run, outcome) }],
 		details,
 		isError: failed,
 		...(usage === undefined ? {} : { usage }),

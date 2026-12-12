@@ -142,7 +142,7 @@ export function totalCost(usage: UsageState | undefined): number {
 }
 
 /** Add one usage record into another, field by field (the ledger's JSON form). */
-function addUsage(into: Record<string, unknown>, usage: Record<string, unknown>): void {
+export function addUsage(into: Record<string, unknown>, usage: Record<string, unknown>): void {
 	for (const [key, value] of Object.entries(usage)) {
 		if (typeof value === "number") into[key] = (typeof into[key] === "number" ? (into[key] as number) : 0) + value;
 		else if (value !== null && typeof value === "object") {
@@ -152,11 +152,18 @@ function addUsage(into: Record<string, unknown>, usage: Record<string, unknown>)
 	}
 }
 
-/** Whether a background subagent of the conversation is at work: its report will start a run that is evaluated then. */
+/**
+ * Whether a background subagent of the conversation is at work (its conversation has a run, or its Antigravity run has
+ * not reported yet): its report will start a run that is evaluated then.
+ */
 export async function backgroundBusy(reader: DocumentReader, id: ConversationId, context: Context): Promise<boolean> {
 	const background = await reader.snapshot(Background, id, context);
 	for (const agent of Object.values(background?.agents ?? {})) {
-		if ((await reader.snapshot(LiveDoc, agent.conversationId, context))?.run !== undefined) return true;
+		if (agent.agy !== undefined) {
+			if (agent.agy.ended !== true) return true;
+		} else if (agent.conversationId !== undefined && (await reader.snapshot(LiveDoc, agent.conversationId, context))?.run !== undefined) {
+			return true;
+		}
 	}
 	return false;
 }

@@ -1,6 +1,6 @@
 ---
 name: gemini-worker
-description: Implementation on Gemini 4 Neon through Antigravity, in its own worktree - when asked for Gemini or a third attempt; no background mode
+description: Implementation on Gemini 4 Neon through Antigravity, in its own worktree - when asked for Gemini or a third attempt
 runner: antigravity
 model: gemini-4-neon-high
 isolation: worktree

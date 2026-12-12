@@ -145,7 +145,14 @@ async function ownerOf(harness: Harness, entry: EntryId): Promise<ConversationId
 
 // ─── Conversations of this session ───────────────────────────────────────────
 
-type Target = { kind: "conversation"; id: ConversationId; label: string } | { kind: "watcher"; taskId: TaskId; label: string };
+type Target =
+	| { kind: "conversation"; id: ConversationId; label: string }
+	| { kind: "watcher"; taskId: TaskId; label: string }
+	/** A background subagent of an Antigravity agent: one agy run, with no conversation (`src/agy-background.ts`). */
+	| { kind: "agy"; taskId: TaskId; label: string; ended: boolean };
+
+/** Why an Antigravity background subagent is not reached like the others. */
+const AGY_ONE_SHOT = "runs agy once and has no conversation";
 
 async function labelOf(harness: Harness, record: ConversationRecord): Promise<string> {
 	if (record.id === ROOT_CONVERSATION_ID) return "main";
@@ -177,6 +184,20 @@ async function resolveTarget(harness: Harness, self: ConversationId, target: str
 		const identity = await harness.snapshot(Identity, record.id, context);
 		if (identity?.name?.toLowerCase() === wanted) return conversation(record.id);
 	}
+	const runs: Extract<Target, { kind: "agy" }>[] = [];
+	for (const record of records) {
+		const agents = (await harness.snapshot(Background, record.id, context))?.agents ?? {};
+		for (const [name, agent] of Object.entries(agents)) {
+			if (agent.agy === undefined) continue;
+			if (name.toLowerCase() === wanted || (task !== null && Number(task[1]) === agent.agy.task)) {
+				const label = `subagent ${name} (Antigravity, task #${agent.agy.task})`;
+				runs.push({ kind: "agy", taskId: agent.agy.task, label, ended: agent.agy.ended === true });
+			}
+		}
+	}
+	// Names are unique within a conversation only: one still at work goes before ended ones elsewhere.
+	const run = runs.find((candidate) => !candidate.ended) ?? runs[0];
+	if (run !== undefined) return run;
 	for (const record of records) {
 		const watchers = (await harness.snapshot(Background, record.id, context))?.watchers ?? {};
 		for (const watcher of Object.values(watchers)) {
@@ -217,10 +238,24 @@ async function listAgents(harness: Harness, self: ConversationId): Promise<strin
 			agent?.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`,
 		].filter(Boolean);
 		const busy = live?.run !== undefined ? "working" : "idle";
-		lines.push(
-			`- ${await labelOf(harness, record)}${record.id === self ? " (you)" : ""}: ${busy}${traits.length > 0 ? `; ${traits.join("; ")}` : ""}`,
-		);
-		for (const watcher of Object.values((await harness.snapshot(Background, record.id, context))?.watchers ?? {})) {
+		const label = await labelOf(harness, record);
+		lines.push(`- ${label}${record.id === self ? " (you)" : ""}: ${busy}${traits.length > 0 ? `; ${traits.join("; ")}` : ""}`);
+		const background = await harness.snapshot(Background, record.id, context);
+		// Antigravity background subagents have no conversation of their own: listed under the one they report to.
+		for (const [name, agent] of Object.entries(background?.agents ?? {})) {
+			if (agent.agy === undefined || agent.agy.ended === true) continue;
+			const task = await harness.getTask(agent.agy.task, context);
+			if (task === undefined || task.state.status === "terminal") continue;
+			const traits = [
+				`agent ${agent.profile ?? "?"}`,
+				`background of ${label}`,
+				agent.agy.worktree === undefined ? undefined : `branch ${agent.agy.worktree.branch}`,
+				`antigravity/${agent.agy.model}`,
+				`${AGY_ONE_SHOT} (stop only)`,
+			].filter(Boolean);
+			lines.push(`- subagent ${name} (Antigravity, task #${agent.agy.task}): working; ${traits.join("; ")}`);
+		}
+		for (const watcher of Object.values(background?.watchers ?? {})) {
 			const task = await harness.getTask(watcher.taskId, context);
 			const status = task === undefined || task.state.status === "terminal" ? "ended" : "running";
 			if (status === "ended") continue;
@@ -260,7 +295,8 @@ function createConversationsTool(host: Host) {
 			"working in the background), and watchers. send delivers a message (a background subagent's answer comes back " +
 			"to you as a message; others can reply with conversations send), read returns a transcript (or a command watcher's " +
 			"output so far), stop aborts a subagent's " +
-			"work or ends a watcher. Other sessions are reached with the sessions tool.",
+			"work or ends a watcher. An Antigravity background subagent runs agy once and has no conversation: only stop " +
+			"reaches it. Other sessions are reached with the sessions tool.",
 		parameters: AgentsParameters,
 		replay: "safe",
 		execute: async (args, api, context) => {
@@ -268,7 +304,14 @@ function createConversationsTool(host: Host) {
 			if (args.action === "list") return text(await listAgents(harness, api.conversationId));
 			if (args.target === undefined) throw new Error(`${args.action} needs a target`);
 			const target = await resolveTarget(harness, api.conversationId, args.target);
+			if (target.kind === "agy" && args.action !== "stop") {
+				throw new Error(
+					`${target.label} ${AGY_ONE_SHOT}, so it can be neither read nor messaged: its answer comes back as a report ` +
+						"when it finishes. To change its task, stop it and start a new subagent with the whole task.",
+				);
+			}
 			if (args.action === "read") {
+				if (target.kind === "agy") throw new Error(`${target.label} has no transcript`);
 				if (target.kind === "watcher") {
 					const record = await harness.getTask(target.taskId, context);
 					if (record === undefined) throw new Error(`${target.label} is gone`);
@@ -277,6 +320,14 @@ function createConversationsTool(host: Host) {
 				return text(`${target.label}:\n\n${await conversationText(harness, target.id, args.chars === undefined ? {} : { chars: args.chars })}`);
 			}
 			if (args.action === "stop") {
+				if (target.kind === "agy") {
+					if (target.ended) return text(`${target.label} has already ended; its report went to the conversation that started it.`);
+					await harness.abortTask(target.taskId, context);
+					return text(
+						`Stopped ${target.label}: its agy process is killed, and a report saying where its work is goes to the ` +
+							"conversation that started it.",
+					);
+				}
 				if (target.kind === "watcher") {
 					await harness.abortTask(target.taskId, context);
 					return text(`Stopped ${target.label}.`);
@@ -296,6 +347,7 @@ function createConversationsTool(host: Host) {
 			}
 			// send
 			if (!args.message) throw new Error("send needs a message");
+			if (target.kind === "agy") throw new Error(`${target.label} ${AGY_ONE_SHOT}`);
 			if (target.kind !== "conversation") throw new Error("Watchers take no messages; stop and start a new one");
 			if (target.id === api.conversationId) throw new Error("That is this conversation");
 			return text(await send(host, api, target, args.message, args.steer === true, context));
@@ -675,7 +727,9 @@ export async function expandReferences(input: string, host: Host): Promise<strin
 					id = await ownerOf(harness, upTo);
 				} else {
 					const target = await resolveTarget(harness, ROOT_CONVERSATION_ID, ref!);
-					if (target.kind !== "conversation") throw new Error("watchers have no transcript");
+					if (target.kind !== "conversation") {
+						throw new Error(target.kind === "agy" ? `${target.label} ${AGY_ONE_SHOT}` : "watchers have no transcript");
+					}
 					id = target.id;
 					if (label !== undefined) upTo = await labelled(harness, label);
 				}

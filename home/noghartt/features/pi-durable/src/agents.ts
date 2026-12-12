@@ -309,7 +309,7 @@ export class Agents {
 					!agy && agent.model !== undefined ? `model ${agent.model}` : undefined,
 					...(agy ? [] : capabilityTraits(agent)),
 					agy ? (agent.allowWrites === true ? "may write files" : "read-only") : undefined,
-					agy ? "no background subagent; joins swarms" : undefined,
+					agy ? "runs agy once, foreground or background, and takes no messages; joins swarms" : undefined,
 					agent.isolation === "worktree" ? "own git worktree" : undefined,
 					agent.isolation.startsWith("sandbox")
 						? `own sandbox VM${agent.isolation.includes(":") ? ` (kind ${agent.isolation.slice(8)})` : ""}`

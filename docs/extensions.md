@@ -39,7 +39,8 @@ ID is committed as soon as agy reports it, a run cut off by a crash is reported 
 rather than started again, and the `allowWrites` question goes through `approvals.ts` to the
 TUI. Change both copies together, model list included. The port also registers a tools-only
 `antigravity-subagent` tool (never offered to the model, and refused to any caller but the
-`subagent` tool, code mode scripts included) for agents with `runner: antigravity`; see
+`subagent` tool, code mode scripts included) for agents with `runner: antigravity`; their background
+runs call the same `execAgy` and result text from a task instead (`src/agy-background.ts`). See
 `docs/pi-durable.md`.
 
 The `rex` extension (bare `pi` only, `features/pi-next/extensions/rex/`) reports `pi`'s state to

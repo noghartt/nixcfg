@@ -70,13 +70,31 @@ export const Identity = defineDoc<IdentityState>({
 });
 
 export type BackgroundAgent = {
-	conversationId: ConversationId;
+	/** Its conversation; absent for an Antigravity agent's run (`agy`), which has none. */
+	conversationId?: ConversationId;
 	/** Its agent's name (see IdentityState.profile). */
 	profile?: string;
 	/** The tool call that created it, so a rerun after a crash finds it instead of starting another. */
 	createdBy: TaskId;
 	/** Answers already reported back: several messages can end in one answer, reported once. */
 	reported: EntryId[];
+	agy?: BackgroundAgy;
+};
+
+/**
+ * A background subagent of an agent with `runner: antigravity`: one agy run, a background task of the conversation
+ * (`src/agy-background.ts`) that reports agy's answer as a background subagent's is reported. No conversation, so it
+ * takes no messages.
+ */
+export type BackgroundAgy = {
+	task: TaskId;
+	model: string;
+	worktree?: WorktreeInfo;
+	/**
+	 * Set in the commit that reports its end (answered, failed, stopped). Until then the conversation counts it as
+	 * background work at it (`backgroundBusy`): documents are all a goal check or the queue can read.
+	 */
+	ended?: boolean;
 };
 
 export type WatcherRecord = { taskId: TaskId; name: string; kind: string; description: string };

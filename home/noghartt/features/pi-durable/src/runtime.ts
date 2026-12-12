@@ -44,6 +44,7 @@ import {
 	removeAccount,
 } from "./accounts.ts";
 import { type LoginProvider, loadAccounts, type ProviderAccountsView } from "./accounts-view.ts";
+import { agyProgress } from "./agy-background.ts";
 import { createAntigravity } from "./antigravity.ts";
 import { type BtwProgress, runBtw } from "./btw.ts";
 import { createBtwTools } from "./btw-tools.ts";
@@ -186,7 +187,10 @@ export interface ConversationSummary {
 	readonly background?: boolean;
 }
 
-/** Something working besides the shown conversation: another conversation with a run going, a watcher, a schedule. */
+/**
+ * Something working besides the shown conversation: another conversation with a run going (kind conversation; an
+ * Antigravity background subagent's agy run too, which has a task but no conversation), a watcher, a schedule.
+ */
 export interface ActivityItem {
 	readonly key: string;
 	readonly kind: "conversation" | "watcher" | "swarm" | "schedule";
@@ -965,6 +969,22 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			let watchers = 0;
 			for (const summary of state.conversations) {
 				const background = await opened.snapshot(Background, summary.id, context);
+				// Antigravity background subagents: work without a conversation, stopped through their task.
+				for (const [name, agent] of Object.entries(background?.agents ?? {})) {
+					if (agent.agy === undefined || agent.agy.ended === true) continue;
+					if (taskWatch?.value.tasks[String(agent.agy.task)] === undefined) continue;
+					running++;
+					others++;
+					const step = agyProgress(agent.agy.task);
+					items.push({
+						key: `a${agent.agy.task}`,
+						kind: "conversation",
+						label: `${name} (Antigravity)`,
+						status: step === undefined ? "agy at work" : `agy: ${step}`,
+						model: `antigravity/${agent.agy.model}`,
+						taskId: agent.agy.task,
+					});
+				}
 				for (const watcher of Object.values(background?.watchers ?? {})) {
 					if (taskWatch?.value.tasks[String(watcher.taskId)] === undefined) continue;
 					watchers++;

@@ -40,6 +40,7 @@ let
     "messaging"
     "artifacts"
     "antigravity"
+    "agy-background"
     "approvals"
     "prompt"
     "harness-setup"
