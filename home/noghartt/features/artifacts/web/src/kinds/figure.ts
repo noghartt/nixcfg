@@ -1,10 +1,12 @@
 // Shared by the figure kinds (diagram, chart): the figure's frame (the drawn
-// canvas under a layer of numbered pins, one per comment at its point), points
-// as fractions of the figure, and the pins' clicks.
+// canvas under a layer of numbered pins, one per comment at its point, both
+// zoomed, panned and expanded together by zoom.ts), points as fractions of
+// the figure, and the pins' clicks.
 import type { Point } from "../../../shared/src/Anchors.ts"
 import type { Rect } from "../float/Float.ts"
 import { toContent } from "../float/place.ts"
 import type { Mark, Target, ViewEvent } from "../domain/Selection.ts"
+import { makeZoom } from "./zoom.ts"
 
 /** The click's position as fractions of `box`, clamped to the figure. */
 export const pointIn = (box: DOMRect, clientX: number, clientY: number): Point => {
@@ -48,15 +50,31 @@ export interface FigureFrame {
   readonly pinClick: (event: MouseEvent) => ViewEvent | undefined
   /** A point anchor at the click, when no element is under it. */
   readonly pointTarget: (event: MouseEvent, noun: string) => Target
+  /** Back to the resting zoom (after a new drawing). */
+  readonly resetZoom: () => void
+  readonly dispose: () => void
 }
 
-/** Builds the frame inside the mount's node: the canvas the kind draws into, and the pin layer. */
-export const figureFrame = (node: HTMLElement): FigureFrame => {
+/**
+ * Builds the frame inside the mount's node: the zoom controls, and the
+ * viewport around the layer that holds the canvas the kind draws into and
+ * the pin layer. `onZoom` runs whenever the view moves.
+ */
+export const figureFrame = (node: HTMLElement, noun: string, onZoom: () => void): FigureFrame => {
   const canvas = document.createElement("div")
   canvas.className = "figure-canvas"
   const pins = document.createElement("div")
   pins.className = "figure-pins"
-  node.replaceChildren(canvas, pins)
+  const layer = document.createElement("div")
+  layer.className = "figure-layer"
+  layer.append(canvas, pins)
+  const viewport = document.createElement("div")
+  viewport.className = "figure-viewport"
+  viewport.append(layer)
+  const controls = document.createElement("div")
+  controls.className = "figure-tools"
+  node.replaceChildren(controls, viewport)
+  const zoom = makeZoom({ host: node, viewport, layer, controls, noun, onChange: onZoom })
   const scroller = () => node.closest(".artifact-scroll") ?? node
   const rectOf = (box: DOMRect) => toContent(box, scroller())
   return {
@@ -83,6 +101,8 @@ export const figureFrame = (node: HTMLElement): FigureFrame => {
         label: `Point ${percent(point.x)}, ${percent(point.y)} of the ${noun}`,
         rect: rectOf(new DOMRect(event.clientX - 6, event.clientY - 6, 12, 12))
       }
-    }
+    },
+    resetZoom: zoom.reset,
+    dispose: zoom.dispose
   }
 }

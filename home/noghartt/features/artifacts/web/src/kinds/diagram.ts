@@ -79,10 +79,15 @@ export const RenderDiagram = Mount.makeStream(
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
       const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
       const pele = yield* Effect.promise(loadPele)
-      const frame = figureFrame(node)
       let source: string | undefined
       let commentMode = false
       let hovered: Element | undefined
+      // A moved view leaves the hover outline behind: drop it until the pointer moves again.
+      const frame = figureFrame(node, "diagram", () => {
+        if (hovered === undefined) return
+        hovered = undefined
+        send({ _tag: "Unhovered" })
+      })
 
       const targetOf = (element: Element, event: MouseEvent): Target => {
         const svg = frame.canvas.querySelector("svg")
@@ -125,6 +130,7 @@ export const RenderDiagram = Mount.makeStream(
             node.removeEventListener("pointermove", onPointerMove)
             node.removeEventListener("pointerleave", onPointerLeave)
             node.removeEventListener("click", onClick)
+            frame.dispose()
           })
       )
       yield* Stream.runForEach(changes, (args) =>
@@ -139,6 +145,7 @@ export const RenderDiagram = Mount.makeStream(
               message.textContent = `Pele cannot draw this diagram: ${error instanceof Error ? error.message : String(error)}`
               frame.canvas.replaceChildren(message)
             }
+            frame.resetZoom()
           }
           if (commentMode !== args.commentMode) {
             commentMode = args.commentMode

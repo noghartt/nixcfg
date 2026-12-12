@@ -4,7 +4,8 @@
 // "View source" toggle. The libraries load on demand; a block one of them
 // cannot draw shows its message instead of a figure. Charts without a width of
 // their own fill the column and are drawn again when it changes width, and
-// with the app's theme when it changes.
+// with the app's theme when it changes. Each figure zooms, pans and expands
+// (zoom.ts) from buttons in its caption bar; its pins move with it.
 import type { ChartAnchor, DiagramAnchor, EmbedType } from "../../../shared/src/Anchors.ts"
 import type { Mark } from "../domain/Selection.ts"
 import { chartHit, type VegaItem } from "./chart.ts"
@@ -13,6 +14,7 @@ import { diagramHit, ELEMENT, loadPele, sanitizeSvg } from "./diagram.ts"
 import { normalize } from "./docElements.ts"
 import { pinFor, pointIn } from "./figure.ts"
 import { drawVegaLite } from "./vega.ts"
+import { makeZoom } from "./zoom.ts"
 
 /** The spot under the pointer inside a figure: the standalone kind's anchor, its label and its box. */
 export interface EmbedHit {
@@ -83,7 +85,7 @@ const isDataMark = (item: VegaItem): boolean =>
 let sources = 0
 
 /** Turns a placeholder `<figure>` into the embed's figure and returns its controller. */
-export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string): Embed => {
+export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string, onZoom: () => void = () => {}): Embed => {
   const chart = type === "vega-lite"
   const kindName = chart ? "Vega-Lite chart" : "Mermaid diagram"
   figure.className = chart ? "embed embed-chart" : "embed embed-diagram"
@@ -105,12 +107,24 @@ export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string)
   codeText.textContent = source
   code.append(codeText)
   toggle.setAttribute("aria-controls", code.id)
-  bar.append(name, toggle)
+  const tools = make("span", "embed-tools")
+  tools.append(toggle)
+  bar.append(name, tools)
   const stage = make("div", "embed-stage")
   const canvas = make("div", "embed-canvas")
   const pins = make("div", "figure-pins")
   stage.append(canvas, pins)
-  figure.replaceChildren(bar, stage, code)
+  const viewport = make("div", "embed-viewport")
+  viewport.append(stage)
+  figure.replaceChildren(bar, viewport, code)
+  const zoom = makeZoom({
+    host: figure,
+    viewport,
+    layer: stage,
+    controls: tools,
+    noun: chart ? "chart" : "diagram",
+    onChange: onZoom
+  })
 
   const onToggle = () => {
     const open = code.hidden
@@ -228,6 +242,7 @@ export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string)
     dispose: () => {
       disposed = true
       toggle.removeEventListener("click", onToggle)
+      zoom.dispose()
       stop()
     }
   }

@@ -666,6 +666,25 @@ system sans for the interface and a system serif for prose, with no webfonts.
   - Copy link, Download, and the Comment mode toggle.
 - **Conversation.**
   - One chronological stream. The owner's messages are bubbles. The agent's messages are serif
+- **Zoom, pan and expand** (`web/src/kinds/zoom.ts`, no dependency), for doc figures and the
+  `diagram` and `chart` kinds alike:
+  - Buttons − + Fit Expand sit in a doc figure's caption bar, or above a standalone figure.
+  - Inline, the page keeps its scroll: only Ctrl/Cmd+wheel (and trackpad pinch, which browsers
+    send as Ctrl+wheel) zooms, as on GitLab's docs. A focused figure also takes + − 0 and the
+    arrow keys. Zoomed, a drag pans and two fingers pinch. The figure never shrinks below its
+    drawn size inline; the maximum is 8×.
+  - Expand fills the window (`position: fixed`, z-index 30): under the floating composer,
+    popovers and hover outline (35–40), so commenting works expanded. The wheel pans there,
+    the drawing starts fitted to the window, and Escape (not from inside a popover) or Close
+    leaves. The drawing keeps its inline width while expanded, so charts are not drawn again.
+  - One CSS transform moves a layer holding the drawing and its pins, so a pin stays on its
+    node or mark at any scale; pins are counter-scaled (`--pin-scale`) to keep their size.
+    Points stay fractions of the layer's transformed box, so anchors do not change with zoom.
+    A Pele zoom or Vega's scale-bound selections would each move only the drawing, and the
+    latter takes the drag that comment mode needs.
+  - A drag past 4 px swallows the click that follows (a window capture listener, ahead of the
+    doc's own capture listener), so panning never picks a comment target. In comment mode the
+    figure's own buttons still work. A moved view drops the stale hover outline.
     prose, rendered as Markdown through the same safe path as docs. Comment threads are cards:
     their number, the anchor (`› Intro · 'Revenue grows 40%'`), the messages, the delivery
     state, a reply box, and Resolve/Reopen.

@@ -83,12 +83,17 @@ export const RenderChart = Mount.makeStream(
   (node: HTMLElement, _args, changes) =>
     Stream.callback<ViewEvent>(Effect.fnUntraced(function*(queue) {
       const send = (event: ViewEvent) => void Queue.offerUnsafe(queue, event)
-      const frame = figureFrame(node)
       let spec: string | undefined
       let dark: boolean | undefined
       let commentMode = false
       let finalize: (() => void) | undefined
       let hovered: unknown
+      // A moved view leaves the hover outline behind: drop it until the pointer moves again.
+      const frame = figureFrame(node, "chart", () => {
+        if (hovered === undefined) return
+        hovered = undefined
+        send({ _tag: "Unhovered" })
+      })
 
       const targetOf = (item: VegaItem, element: Element | null, event: MouseEvent): Target | undefined => {
         const hit = chartHit(item, pointIn(frame.canvas.getBoundingClientRect(), event.clientX, event.clientY))
@@ -106,6 +111,7 @@ export const RenderChart = Mount.makeStream(
           Effect.sync(() => {
             node.removeEventListener("click", onClick)
             finalize?.()
+            frame.dispose()
           })
       )
       const draw = (source: string, darkTheme: boolean) =>
@@ -145,9 +151,11 @@ export const RenderChart = Mount.makeStream(
       yield* Stream.runForEach(changes, (args) =>
         Effect.gen(function*() {
           if (args.spec !== spec || args.dark !== dark) {
+            const fresh = args.spec !== spec
             spec = args.spec
             dark = args.dark
             yield* draw(args.spec, args.dark)
+            if (fresh) frame.resetZoom()
           }
           if (commentMode !== args.commentMode) {
             commentMode = args.commentMode

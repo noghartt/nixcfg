@@ -324,6 +324,8 @@ export const RenderDoc = Mount.makeStream(
         hovered = undefined
         send({ _tag: "Unhovered" })
       }
+      // A zoomed or panned figure leaves the hover outline behind: drop it until the pointer moves again.
+      const onZoom = onPointerLeave
       const onClick = (event: MouseEvent) => {
         const badge = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mark-badge]") : null
         if (badge !== null) {
@@ -335,6 +337,8 @@ export const RenderDoc = Mount.makeStream(
           return
         }
         if (!commentMode) return
+        // A figure's own buttons (source, zoom, expand) keep working in comment mode.
+        if (event.target instanceof Element && event.target.closest(".embed-bar button") !== null) return
         // In comment mode a click picks the block; links and the rest stay inert.
         event.preventDefault()
         event.stopPropagation()
@@ -380,7 +384,7 @@ export const RenderDoc = Mount.makeStream(
             embeds = new Map(
               Array.from(body.querySelectorAll<HTMLElement>("figure[data-embed-at]")).flatMap((figure) => {
                 const source = doc.embeds[Number(figure.dataset.embedAt)]
-                return source === undefined ? [] : [[figure, buildEmbed(figure, source.type, source.source)] as const]
+                return source === undefined ? [] : [[figure, buildEmbed(figure, source.type, source.source, onZoom)] as const]
               })
             )
             for (const embed of embeds.values()) void embed.draw(args.dark)

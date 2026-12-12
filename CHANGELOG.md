@@ -10,6 +10,10 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/artifacts**: diagrams and charts zoom, pan and expand, in docs and as standalone kinds:
+  − + Fit Expand buttons, Ctrl/Cmd+wheel or pinch to zoom (plain scroll stays the page's), drag to pan, keys
+  when focused, and a full-window view (wheel pans, Escape closes) where commenting still works. Comment pins
+  ride the same transform, so they stay on their node or bar at any scale, and a pan never picks a target.
 - **home/noghartt/pi-durable**: GPT-6.3 Astra (`openai-codex/gpt-6.3-astra`, released 2026-12-11) in `/model` for
   `pi-durable` and `pi`, through a Nix-linked `models.json` in the agent dir until Pi's catalog lists it; the
   `codex-reviewer`, `research-critic` and `security-reviewer` agents move to it from GPT-6.2 Astra.

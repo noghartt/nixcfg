@@ -677,6 +677,7 @@ textarea, input[type="text"] {
 }
 .embed-toggle:hover:not(:disabled) { background: var(--panel); color: var(--fg); }
 /* The stage is the box a spot's point is a fraction of: the drawing itself, or the column for a chart that fills it. */
+.embed-tools { display: flex; align-items: center; gap: 0.15rem; flex-wrap: wrap; justify-content: flex-end; }
 .embed-stage { position: relative; width: fit-content; max-width: calc(100% - 2rem); margin: 0.9rem auto; }
 .embed-stage-fill, .embed-broken .embed-stage { width: auto; max-width: none; margin: 0.9rem 1rem; }
 .embed-canvas { position: relative; min-height: 2rem; overflow-x: auto; }
@@ -736,6 +737,8 @@ textarea, input[type="text"] {
 /* -------------------------------------------------------------- figures */
 
 .figure { position: relative; display: block; max-width: 100%; margin: 0 auto; width: fit-content; }
+.figure-tools { display: flex; justify-content: flex-end; margin-bottom: 0.35rem; }
+.figure-layer { position: relative; }
 .figure-canvas { max-width: 100%; overflow-x: auto; }
 .figure-canvas svg { display: block; max-width: 100%; height: auto; }
 .figure-pins { position: absolute; inset: 0; pointer-events: none; }
@@ -743,7 +746,9 @@ textarea, input[type="text"] {
 .pin {
   position: absolute;
   pointer-events: auto;
-  transform: translate(-50%, -100%);
+  /* Counter-scaled inside a zoomed figure, about its tip, so it keeps its size and its spot. */
+  transform-origin: 0 0;
+  transform: scale(var(--pin-scale, 1)) translate(-50%, -100%);
   min-width: 1.6rem;
   height: 1.6rem;
   min-height: 1.6rem;
@@ -755,6 +760,49 @@ textarea, input[type="text"] {
   font: 700 0.75rem/1 var(--sans);
 }
 .pin-active { box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* ----------------------------------------------- zoom, pan and expand */
+
+.zoom-viewport { position: relative; outline-offset: 2px; }
+.zoom-viewport:focus-visible { outline: 2px solid var(--accent); }
+.zoom-viewport.zoomed { overflow: hidden; touch-action: none; user-select: none; cursor: grab; }
+.zoom-viewport.panning { cursor: grabbing; }
+.comment-mode .zoom-viewport.zoomed .figure-canvas, .commenting .zoom-viewport.zoomed .embed-canvas { cursor: crosshair; }
+.zoom-layer { transform-origin: 0 0; }
+.zoom-controls { display: inline-flex; align-items: center; gap: 0.15rem; }
+.zoom-button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 0.5rem;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  font: 500 0.8rem/1 var(--sans);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+.zoom-button:hover:not(:disabled) { background: var(--panel); color: var(--fg); }
+.zoom-button:disabled { opacity: 0.4; }
+
+/* Expanded: over the page, under the floating composer and popovers (z-index 40). */
+.zoom-expanded {
+  position: fixed !important;
+  inset: 0;
+  z-index: 30;
+  display: flex !important;
+  flex-direction: column;
+  width: auto !important;
+  max-width: none !important;
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: var(--bg);
+  overflow: hidden;
+}
+.zoom-expanded > .zoom-viewport { flex: 1; min-height: 0; overflow: hidden; overscroll-behavior: contain; }
+.zoom-expanded > .figure-tools { margin: 0; padding: 0.3rem 0.4rem; border-bottom: 1px solid var(--line); background: var(--raised); }
+.zoom-expanded .embed-source { display: none; }
 
 /* ------------------------------------------------------------- floating */
 
