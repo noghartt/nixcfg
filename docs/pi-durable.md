@@ -1656,6 +1656,19 @@ result is an ordinary linked worktree. `PI_DURABLE_TWIG=0`, or a git without `tw
 makes through bash. Its result names the branch with a diff stat and how to merge it; a finished foreground subagent
 that changed nothing has its worktree and branch removed.
 
+Both commands run with `--quiet` (twig honours it on its CoW path and its stock-Git fallback), and every git the module runs
+(`gitFailure`) reports a failure as `Command failed: <command line>` and then the last 20 lines of stderr that are not
+git's progress meters (`Updating files: 35% (40207/114875)`, Filtering content, Counting/Compressing/Receiving/Writing
+objects, Resolving deltas: split on `\r` and `\n`, dropped by name). Node's own message holds all of stderr, so a full disk
+once reached the model as the command line followed by 3.8 KB of progress, with "fatal: cannot create directory ...: No
+space left on device" at the very end. The raw `stderr`, `stdout` and `code` stay on the error (the twig-missing
+fallback reads `stderr`); a failure with no output says "exit N, no output" or "killed by SIGNAL", and git missing says
+`spawn git ENOENT`. The same helper serves the worktree's other git calls (status, rev-list, `worktree remove`, the
+summary's "Could not inspect worktree ..."). The sandbox module's own git helper (`src/sandbox.ts`, for cheap queries) is
+unchanged. Tests: `tests/worktrees.test.ts` (a stand-in `git` first on PATH that prints progress with `\r`, then a fatal
+line, and exits 128; the long-output cut; failures without stderr; the summary; the `git worktree add` fallback and the
+arguments of both).
+
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or
 sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
