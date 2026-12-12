@@ -11,6 +11,7 @@ import { defineExtension, defineTool, type Extension, type ToolExecutionApi } fr
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Approvals } from "./approvals.ts";
 import { localEnvCwd } from "./sandbox-env.ts";
+import { withGitDefaults } from "./shell-env.ts";
 
 export const DEFAULT_MODEL = "gemini-4-neon-high";
 
@@ -165,7 +166,9 @@ export async function execAgy(run: AgyRun, sink: AgySink, context: Context): Pro
 
 	const signal = context.abortSignal;
 	const exit = await new Promise<{ code: number | null; error?: Error }>((done) => {
-		const proc = spawn(agyBinary(), args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+		// agy signs in from its own files and keys, so it keeps pi-durable's environment; it works in subagent worktrees that
+		// share one object store, so its git gets the same defaults as the agents' commands (no auto gc, no pagers).
+		const proc = spawn(agyBinary(), args, { cwd, env: withGitDefaults(process.env), stdio: ["ignore", "pipe", "pipe"] });
 		let buffer = "";
 		let stderr = "";
 		const onAbort = () => {

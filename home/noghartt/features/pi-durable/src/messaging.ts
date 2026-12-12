@@ -36,7 +36,7 @@ import {
 	ProfileDoc,
 	REPORT_KIND,
 } from "./state.ts";
-import { watcherOutput } from "./watch.ts";
+import { stoppedWatchersNote, stopWatchers, watcherOutput } from "./watch.ts";
 import { answerText, finishStopped, markStopped, Reporter, type ReporterInput } from "./subagent.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -365,11 +365,20 @@ function createConversationsTool(host: Host) {
 				// A background subagent in a sandbox is stopped for good: its work comes back and its sandbox goes.
 				const final = await markStopped(api, target.id, context);
 				await (await api.conversation(target.id, context))!.abort(context);
+				// Its watchers are part of the work stopped: left running, each report would wake it to answer again. A swarm
+				// member's are left alone, as at its answers: they may be what wakes it.
+				const identity = await harness.snapshot(Identity, target.id, context);
+				const watchers =
+					identity === undefined || identity.swarm === true
+						? []
+						: await stopWatchers(api, (taskId, ctx) => harness.abortTask(taskId, ctx), target.id, `stop-watchers:${target.id}`, context);
 				const wrapped = final ? await finishStopped(api, host.sandboxes, target.id, context) : undefined;
+				const note = stoppedWatchersNote(watchers);
 				return text(
-					final
+					(final
 						? `Stopped ${target.label} for good; it takes no more work (start a new subagent).${wrapped === undefined ? "" : `\n${wrapped}`}`
-						: `Stopped the current work of ${target.label}; it keeps its transcript and takes new messages.`,
+						: `Stopped the current work of ${target.label}; it keeps its transcript and takes new messages.`) +
+						(note === undefined ? "" : `\n${note}`),
 				);
 			}
 			// send

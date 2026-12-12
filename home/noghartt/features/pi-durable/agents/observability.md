@@ -4,9 +4,9 @@ description: Read-only production investigation on Sonnet - Datadog logs, traces
 model: anthropic/claude-sonnet-5-5
 thinking: high
 tools: read, bash, codemode, tool_search
-# The gateway marks only its analytics tools (bar execute_sql) readOnlyHint, so `mcp: readonly` would drop every
-# Datadog and Langfuse tool: the read tools are listed by name instead, without globs, so a tool the gateway adds later
-# stays out until it is listed. Left out on purpose: anything that creates, updates, toggles or publishes, incidents,
+# The gateway marks only its analytics tools (bar execute_sql) readOnlyHint, so `mcp: readonly` keeps no Datadog or
+# Langfuse tool unless mcp.json's readOnlyTools lists it. This agent names its tools itself instead, without globs, so
+# it does not depend on that list and a tool the gateway adds later stays out until it is listed here. Left out on purpose: anything that creates, updates, toggles or publishes, incidents,
 # credentials, free SQL on the warehouse or the datalayer, and the tools whose purpose is clinical or user content
 # (EMR session content, audio, consultation and transcript search, flag e-mail lists). Kept although they can return
 # personal data, because investigations need them: Langfuse traces and generations (model inputs and outputs),

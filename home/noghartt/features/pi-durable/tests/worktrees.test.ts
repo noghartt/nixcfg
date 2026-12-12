@@ -128,3 +128,33 @@ test("without twig, git worktree add takes over, quietly", async () => {
 		},
 	);
 });
+
+test("a checkout that died half-way leaves nothing a rerun would take for a worktree", async () => {
+	const { top, repo, fakeGit } = fixture();
+	const session = join(top, "session");
+	const path = join(session, "worktrees", "t2");
+	// The real worktree gets registered and half filled, then the disk is full.
+	fakeGit(`case " $* " in *" twig new "*)
+	${JSON.stringify(REAL_GIT)} -C ${JSON.stringify(repo)} worktree add -q -b pi-durable/1795968931933-t2 ${JSON.stringify(path)} HEAD
+	${NO_SPACE} ;; esac`);
+	await assert.rejects(() => ensureWorktree(repo, session, "1795968931933-test", "t2"), /No space left on device/u);
+	assert.equal(existsSync(path), false, "the half-made directory is gone");
+	const branches = execFileSync(REAL_GIT, ["-C", repo, "branch", "--list", "pi-durable/*"], { encoding: "utf8" });
+	assert.equal(branches.trim(), "", "and so is the branch it cut");
+	// The rerun makes a real worktree rather than returning the broken one.
+	fakeGit("");
+	const { worktree } = await ensureWorktree(repo, session, "1795968931933-test", "t2");
+	assert.equal(execFileSync(REAL_GIT, ["-C", worktree.path, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "pi-durable/1795968931933-t2");
+});
+
+test("a branch with commits of its own survives a failed creation", async () => {
+	const { top, repo, fakeGit } = fixture();
+	execFileSync(REAL_GIT, ["-C", repo, "branch", "pi-durable/1795968931933-t3"]);
+	execFileSync(REAL_GIT, ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "second"]);
+	execFileSync(REAL_GIT, ["-C", repo, "branch", "-f", "pi-durable/1795968931933-t3", "HEAD"]);
+	execFileSync(REAL_GIT, ["-C", repo, "reset", "-q", "--hard", "HEAD~1"]);
+	fakeGit(`case " $* " in *" twig new "*) ${NO_SPACE} ;; esac`);
+	await assert.rejects(() => ensureWorktree(repo, join(top, "session"), "1795968931933-test", "t3"), /No space left on device/u);
+	const branches = execFileSync(REAL_GIT, ["-C", repo, "branch", "--list", "pi-durable/*"], { encoding: "utf8" });
+	assert.match(branches, /pi-durable\/1795968931933-t3/u);
+});

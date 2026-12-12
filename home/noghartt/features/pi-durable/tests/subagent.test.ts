@@ -283,3 +283,36 @@ test("a subagent writing to its parent is asked for a reply; footers for peers, 
 	assert.match(question, /a question\n\n\(Reply with the sessions tool: send to session 1795802865031-other, conversation 4\.\)$/u);
 	assert.match(fyi, /just so you know\n\n\(No reply needed\.\)$/u);
 });
+
+test("conversations stop on a background subagent stops its watchers too, and says which", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => (release = resolve));
+	const s = await session({
+		main: [
+			call("subagent", { agent: "general", name: "helper", background: true, task: "watch and work" }),
+			fauxAssistantMessage("started"),
+			call("conversations", { action: "stop", target: "helper" }),
+			fauxAssistantMessage("stopped it"),
+		],
+		child: [
+			call("watch", { kind: "timer", name: "tick", seconds: 3600 }),
+			// Busy until stopped: the model request ends with the abort.
+			async (_input, options) => {
+				await Promise.race([gate, new Promise((resolve) => options?.signal?.addEventListener("abort", resolve))]);
+				return fauxAssistantMessage("late");
+			},
+		],
+	});
+	try {
+		await s.ask("go");
+		const child = await childOf(s.harness);
+		await until(async () => (await watcherStates(s.harness, child)).tick === false, "the watcher to run");
+		await s.ask("stop it");
+		const [stopped] = await results(s.harness, s.root.id, "conversations");
+		assert.match(stopped!, /^Stopped the current work of .*helper.*\nStopped its watchers still running: tick\.$/su, stopped);
+		await until(async () => (await watcherStates(s.harness, child)).tick === true, "the watcher to end");
+	} finally {
+		release();
+		await s.close();
+	}
+});

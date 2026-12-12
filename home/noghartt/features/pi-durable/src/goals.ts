@@ -309,8 +309,11 @@ export function createGoals(options: GoalOptions = {}): Extension {
 					// The evaluator's spend counts whatever becomes of its verdict.
 					if (memo?.usage !== undefined && memo.model !== undefined && usageDoc !== undefined) {
 						const models = usageDoc.models as Record<string, unknown>;
-						const bucket = (models[memo.model] ??= {}) as Record<string, unknown>;
+						// Summed on a plain copy and stored whole: a fresh `{}` assigned into the document is copied in at once, so
+						// filling it afterwards left a model new to the ledger as an empty record.
+						const bucket = JSON.parse(JSON.stringify(models[memo.model] ?? {})) as Record<string, unknown>;
 						addUsage(bucket, memo.usage);
+						models[memo.model] = bucket;
 					}
 					let continueWith: string | undefined;
 					let result: GoalNoteData | undefined;

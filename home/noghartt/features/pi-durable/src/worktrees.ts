@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { helperEnv } from "./shell-env.ts";
@@ -64,6 +64,15 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
  * PI_DURABLE_TWIG=0 skips it, as does a git without the `twig` subcommand. `--quiet` is twig's and git's: no "Preparing
  * worktree" line, and no checkout progress for a failure's message to be buried in (see {@link gitFailure}).
  */
+async function discardPartial(top: string, branch: string, path: string, base: string): Promise<void> {
+	await git(top, "worktree", "remove", "--force", path).catch(() => {});
+	await rm(path, { recursive: true, force: true }).catch(() => {});
+	await git(top, "worktree", "prune").catch(() => {});
+	// Only a branch still at its base is this attempt's: one with commits is earlier work (its worktree removed by hand).
+	const head = await git(top, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).catch(() => "");
+	if (head === base) await git(top, "branch", "-D", branch).catch(() => {});
+}
+
 async function addWorktree(top: string, branch: string, path: string, base: string): Promise<void> {
 	if (process.env.PI_DURABLE_TWIG !== "0") {
 		try {
@@ -109,7 +118,14 @@ export async function ensureWorktree(
 	}
 	await mkdir(join(sessionDir, "worktrees"), { recursive: true });
 	const base = await git(top, "rev-parse", "HEAD");
-	await addWorktree(top, branch, path, base);
+	try {
+		await addWorktree(top, branch, path, base);
+	} catch (error) {
+		// A checkout that died half-way (a full disk) leaves a directory a rerun would take for a finished worktree, and a
+		// branch and registration that would make the next `twig new -b` fail: undo what this attempt made.
+		await discardPartial(top, branch, path, base);
+		throw error;
+	}
 	// Remember where the branch started, for the summary; per-worktree config needs the extension.
 	await git(path, "config", "extensions.worktreeConfig", "true").catch(() => {});
 	await git(path, "config", "--worktree", "pi-durable.base", base).catch(() => {});

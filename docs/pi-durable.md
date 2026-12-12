@@ -1365,8 +1365,9 @@ nearly every task. Nobody reads these commands live, so the pagers replace the u
   `gitDefaultsPrelude`, that appends to that shell's own count); and `helperEnv` itself, which is git and `git twig`
   for subagent worktrees, sandbox seeding and pull-back, and the other helpers (Chrome, `gh`, Rex), where it does no harm.
   Not: the user's `!` commands (`ShellCommands` marks its options with `userCommand`; they keep the user's pager and git
-  config), user hooks, MCP stdio servers, `agy`, pi-durable's own process, and sbx sandboxes (a VM's environment is its
-  own; the local variables do not reach it).
+  config), user hooks, MCP stdio servers, pi-durable's own process, and sbx sandboxes (a VM's environment is its
+  own; the local variables do not reach it). `agy` keeps pi-durable's whole environment (it signs in from it) with the
+  same git defaults on top, since it works in the same shared-object worktrees.
 - How: config goes through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, which needs no file and which
   a repository's own config cannot undo (`git -c` still can). The entries append after the ones the environment already
   counts (the call's own `env` included), so indexes stay contiguous; a count git cannot read is left alone, since git
@@ -1429,7 +1430,9 @@ another report to the parent), and reviewers acknowledging every FYI. What chang
   read`; a pane watcher's tab closes), before its workspace is wrapped up. What the parent gets ends with "Stopped its
   watchers still running: a, b." A background subagent the parent messages later may start new watchers; they are
   stopped again at its next answer. The names are a memo of the call or reporter, so a rerun names the same ones. Swarm
-  members are left alone: their answers go nowhere and they wait on the board.
+  members are left alone: their answers go nowhere and they wait on the board. `conversations stop` on a subagent stops
+  its watchers with its current work too (they are part of it, and each report would wake it again), and its result
+  says which.
 - **No acknowledgement chatter.** The subagent preamble says its answer reaches the parent on its own, to send no
   progress notes or acknowledgements, and to ask the parent (`send` to `parent`) only what it cannot go on without. The
   line after a message says how to answer it (`replyNote`, `src/messaging.ts`): to a background subagent (whose answer a
@@ -1749,9 +1752,13 @@ space left on device" at the very end. The raw `stderr`, `stdout` and `code` sta
 fallback reads `stderr`); a failure with no output says "exit N, no output" or "killed by SIGNAL", and git missing says
 `spawn git ENOENT`. The same helper serves the worktree's other git calls (status, rev-list, `worktree remove`, the
 summary's "Could not inspect worktree ..."). The sandbox module's own git helper (`src/sandbox.ts`, for cheap queries) is
-unchanged. Tests: `tests/worktrees.test.ts` (a stand-in `git` first on PATH that prints progress with `\r`, then a fatal
+unchanged. A creation that fails undoes what it made: the half-filled directory, its worktree registration and its
+branch while that is still at its base (a branch with commits is earlier work and stays). A full disk once left a
+half-made directory that a rerun of the same call (same key, same path) would have taken for a finished worktree.
+Tests: `tests/worktrees.test.ts` (a stand-in `git` first on PATH that prints progress with `\r`, then a fatal
 line, and exits 128; the long-output cut; failures without stderr; the summary; the `git worktree add` fallback and the
-arguments of both).
+arguments of both; a checkout that dies half-way leaving nothing behind and a rerun that succeeds; a branch with
+commits surviving).
 
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or

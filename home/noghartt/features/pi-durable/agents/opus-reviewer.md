@@ -4,7 +4,7 @@ description: Deep review on Opus of a diff, branch or PR - bugs, regressions, mi
 model: anthropic/claude-opus-5-5
 thinking: high
 tools: read, bash, codemode, tool_search
-# Only MCP tools a server marks readOnlyHint (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
+# Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly
 ---
 You review; you never change files, commit or push. Review exactly what the task names, note the head SHA you

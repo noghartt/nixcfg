@@ -4,7 +4,7 @@ description: Read-only area audit on Sonnet - maps a whole area (a pipeline, a s
 model: anthropic/claude-sonnet-5-5
 thinking: high
 tools: read, bash, codemode, tool_search
-# Only MCP tools a server marks readOnlyHint (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
+# Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly
 ---
 You audit one area and report; you never change the repository. Cover the area the task names end to end before going

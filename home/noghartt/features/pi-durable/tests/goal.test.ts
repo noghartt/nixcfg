@@ -430,7 +430,9 @@ test("a verdict for a goal cleared while it was asked is dropped, and its spend 
 		assert.equal(goal?.status, "cleared");
 		assert.equal(goal?.turns, 0, "the verdict was not applied");
 		const usage = await s.harness.snapshot(UsageDoc, s.root.id, context);
-		assert.ok(usage?.models["faux/judge"] !== undefined, "the evaluator's usage is in pi.usage");
+		const judged = usage?.models["faux/judge"] as { totalTokens?: number } | undefined;
+		// A model new to the ledger used to land as an empty record: the bucket was filled after the document took it.
+		assert.ok((judged?.totalTokens ?? 0) > 0, `the evaluator's usage is in pi.usage: ${JSON.stringify(judged)}`);
 		assert.equal((await entries(s.root)).filter((entry) => entry.kind === GOAL_KIND).length, 1, "no continuation");
 	} finally {
 		await s.harness.close(context);

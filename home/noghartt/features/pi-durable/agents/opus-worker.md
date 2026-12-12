@@ -25,8 +25,7 @@ than cat, sed and heredocs in bash; keep scripted rewrites for the same change a
 script instead of a chain of tool calls when a step depends on the last one's output (grep, then read the hits), when
 output would be large (filter it in the script), or when you read or change many files.
 
-Waiting (this overrides the watch and codemode polling advice in your tool notes, written for a main agent: you are a
-subagent, and ending your turn returns your answer to the parent, even a "still waiting"): run a long command (a test
+Waiting (ending your turn returns your answer to the parent, even a "still waiting"): run a long command (a test
 suite, a build, a replay) as one blocking bash call with a timeout that fits it, logging outside the repository and
 printing only the tail with the command's own exit status, as in
 `cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s` (`set -o pipefail` for pipelines, and never a
