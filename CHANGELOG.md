@@ -10,6 +10,19 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: Antigravity agents (`gemini`, `gemini-worker`) run in the background: `subagent` with
+  `background: true` and `/agents spawn` start one agy run as a background task of the conversation, reported like a
+  background subagent's answer (worktree summary included), counted by `/goal` and `/queue`, shown in the agents
+  panel and `conversations list`, stopped with `conversations stop` or `/stop`. agy leads its own process group and a
+  stop kills the group, also after a crash (the pid is recorded and checked on reopen); agy never runs twice for one
+  call.
+- **home/noghartt/pi-durable**: `readOnlyTools` (names or globs) in a server entry of the global `mcp.json` marks tools
+  read-only for `mcp: readonly` agents, for servers that annotate only some tools (the Telepatia gateway passes
+  annotations only for analytics). Project `mcp.json` files cannot set it; `/mcp` shows how many tools it covers.
+- **home/noghartt/pi-durable**: agents' commands (the model's bash, watchers, git and `git twig` helpers, agy) run git
+  with `gc.auto=0` and `maintenance.auto=false` (appended to any `GIT_CONFIG_COUNT`) and `GIT_PAGER`/`PAGER`/`MANPAGER`
+  set to `cat`, unless a call sets its own; the user's `!` commands keep theirs. `PI_DURABLE_GIT_DEFAULTS=0` turns it
+  off.
 - **home/noghartt/pi-durable**: new agents `pr-babysitter` (Sonnet, the `pr-babysit` skill as a background subagent,
   stacks bottom-up), `security-reviewer` (Codex: CI trust boundaries, secrets, authorization, data exposure) and
   `observability` (Sonnet, read-only Datadog, Langfuse, Kubernetes, LaunchDarkly and PostHog tools of the Telepatia
@@ -240,6 +253,11 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable**: a failed `git twig new` says why (the last lines of git's output without its checkout
+  progress, which buried "No space left on device" under 3.8 KB of meters), and undoes what it made, so a rerun does not
+  take a half-made directory for a worktree; a branch with commits is never removed.
+- **home/noghartt/pi-durable**: the `/goal` evaluator's spend on a model new to the conversation's ledger was stored as
+  an empty record.
 - **home/noghartt/pi-durable**: read-only subagents (`explore`, `reviewer`, `scout`, the reviewers, the research
   agents) got no MCP tools from servers that annotate none of their tools, such as one behind a LiteLLM gateway:
   `mcp: readonly` kept only `readOnlyHint` tools, so they saw the server in their prompt but could call nothing of it.
@@ -309,6 +327,12 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: how subagents wait and talk. A subagent's prompt tells it to wait in one blocking bash
+  call (ending its turn is its answer) and never to poll, its watchers are stopped when it answers or is stopped (the
+  parent is told which), the "reply with the conversations tool" line goes away where the answer comes back on its own
+  (background subagents) and for `expectReply: false` FYIs, the preamble no longer invites progress notes, and main is
+  told subagents cannot fan out. `conversations stop <name>` looks in the caller's own conversation first, refuses an
+  ambiguous name and keeps its target across a replay.
 - **home/noghartt/pi-durable**: agents reworked from a review of a week of sessions (45 sessions, 271 conversations,
   `docs/pi-durable.md` Agents). Workers wait on a long command in one blocking call instead of `sleep` polling or
   ending the turn, read with `read` and edit with `edit`, carry the git rules parents kept repeating (`gc.auto=0`, no
