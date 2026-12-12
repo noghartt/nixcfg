@@ -471,25 +471,39 @@ export type WatcherCaller = Pick<DocumentReader, "snapshot"> & {
 
 /**
  * Stop the watchers `conversationId` still has running, as `conversations stop` does (a command's log stays readable with
- * `conversations read`), and return their names. For a subagent that answered: nobody waits on what they would report,
- * and each report would wake it to answer again. With a `key`, the names found are the caller's memo, so a rerun after a
- * crash stops and names the same ones, already ended by then.
+ * `conversations read`), and return the names of those it stopped. For a subagent that answered: nobody waits on what
+ * they would report, and each report would wake it to answer again. With a `key`, the watchers found are the caller's
+ * memo, so a rerun after a crash stops and names the same ones, already ended by then.
+ *
+ * `before` keeps watchers started after the work being ended: record IDs (entries, tasks, conversations) come from one
+ * increasing sequence, so a watcher whose task ID is not below an answer's entry ID was started after that answer, by a
+ * later message the subagent is still working on, and is not this answer's to stop.
  */
 export async function stopWatchers(
 	caller: WatcherCaller,
 	abort: (taskId: TaskId, context: Context) => Promise<unknown>,
 	conversationId: ConversationId,
-	key: string | undefined,
+	options: { key?: string | undefined; before?: number | undefined },
 	context: Context,
 ): Promise<string[]> {
+	const { key, before } = options;
 	const running: { taskId: number; name: string }[] = [];
 	for (const watcher of Object.values((await caller.snapshot(Background, conversationId, context))?.watchers ?? {})) {
+		if (before !== undefined && watcher.taskId >= before) continue;
 		const task = await caller.getTask(watcher.taskId, context);
 		if (task !== undefined && task.state.status !== "terminal") running.push({ taskId: watcher.taskId, name: watcher.name });
 	}
-	const stopped = key === undefined || caller.memo === undefined ? running : await caller.memo(key, running, context);
-	for (const watcher of stopped) await abort(watcher.taskId as TaskId, context).catch(() => undefined);
-	return stopped.map((watcher) => watcher.name);
+	const found = key === undefined || caller.memo === undefined ? running : await caller.memo(key, running, context);
+	const stopped: string[] = [];
+	for (const watcher of found) {
+		// One that could not be stopped is still running: naming it would tell the parent otherwise.
+		const ok = await abort(watcher.taskId as TaskId, context).then(
+			() => true,
+			() => false,
+		);
+		if (ok) stopped.push(watcher.name);
+	}
+	return stopped;
 }
 
 /** The line a parent gets after a subagent's answer when its watchers were stopped. */
@@ -628,9 +642,9 @@ export function createWatchExtension(defaultCwd: string): Extension {
 		description:
 			"Start a background watcher that wakes you with a message: when a command exits or prints a matching line " +
 			"(a test run, a build, a dev server becoming ready), when files change, or when a timer fires. Returns at once, " +
-			"and the report arrives as a new message: keep working, or in the main conversation end your turn to wait for " +
-			"it. A subagent's turn ending is its answer, so a subagent waits for a command in one blocking bash call " +
-			"instead and watches only what runs beside its work (a server); its watchers stop when it answers. " +
+			"and the report arrives as a new message: keep working, or, unless you are a subagent, end your turn and act on " +
+			"the report when it arrives. A subagent's turn ending is its answer, so a subagent waits for a command in one " +
+			"blocking bash call instead and watches only what runs beside its work (a server); its watchers stop when it answers. " +
 			"A command is also how to run a background process (a server, a long build): read what it printed so far with " +
 			"conversations read <name>, " +
 			"list watchers with conversations list, end one with conversations stop <name>. " +

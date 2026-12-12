@@ -9,6 +9,7 @@ import {
 	type Harness,
 	LiveDoc,
 	configure,
+	type Cursor,
 	defineExtension,
 	defineTask,
 	defineTool,
@@ -32,6 +33,7 @@ import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
 import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
 import {
+	answersToParent,
 	Background,
 	Identity,
 	type IdentityState,
@@ -43,7 +45,7 @@ import {
 } from "./state.ts";
 import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sandboxName, sandboxOf } from "./sandbox.ts";
 import { SCHEDULES_EXTENSION } from "./schedules.ts";
-import { stoppedWatchersNote, stopWatchers } from "./watch.ts";
+import { stoppedWatchersNote, stopWatchers, type WatcherCaller } from "./watch.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 
 export function answerText(message: AssistantMessage | undefined): string {
@@ -293,19 +295,60 @@ export async function finishStopped(
  */
 const reporterHost: { sandboxes?: Sandboxes; harness?: () => Harness | undefined } = {};
 
-/** Stop the watchers a subagent that answered still has running; their names, for the note to its parent. */
-function stopChildWatchers(
-	caller: Parameters<typeof stopWatchers>[0],
-	harness: Harness | undefined,
+/**
+ * Stop the watchers a subagent still has running when its work ends (an answer, a failure, a stop): their names, for the
+ * note to its parent. Only for a subagent that answers to its parent (`answersToParent`): a swarm member's answers go
+ * nowhere, it waits on the board and its watchers may be what wakes it, and main and branches are nobody's subagents (a
+ * stop can leave an empty Identity document on them, so its mere presence says nothing). `options` as `stopWatchers`.
+ */
+export function stopSubagentWatchers(
+	caller: WatcherCaller,
+	harness: Pick<Harness, "abortTask"> | undefined,
 	conversationId: ConversationId,
 	identity: IdentityState | undefined,
-	key: string | undefined,
+	options: { key?: string | undefined; before?: number | undefined },
 	context: Context,
 ): Promise<string[]> {
-	// A swarm member's answers go nowhere: it waits on the board, and its watchers may be what wakes it.
-	if (harness === undefined || identity === undefined || identity.swarm === true) return Promise.resolve([]);
-	return stopWatchers(caller, (taskId, ctx) => harness.abortTask(taskId, ctx), conversationId, key, context);
+	if (harness === undefined || !answersToParent(identity)) return Promise.resolve([]);
+	return stopWatchers(caller, (taskId, ctx) => harness.abortTask(taskId, ctx), conversationId, options, context);
 }
+
+/**
+ * Where the work a settled message started ends, as `stopWatchers`' `before`: watchers from later on belong to later
+ * work. Its answer's entry; for a run that failed, which leaves no entry of its own, the next input placed after the
+ * message's own (a later message's or a watcher report's run starts there), or no bound while there is none. A message
+ * never placed started nothing, so nothing is below its bound.
+ */
+async function endOfWork(
+	harness: Harness,
+	conversationId: ConversationId,
+	settled: SettledSubmissionRecord,
+	context: Context,
+): Promise<number | undefined> {
+	if (settled.status === "done") return settled.type === "input" ? settled.answer : settled.entry;
+	if (settled.entry === undefined) return 0;
+	const conversation = await harness.conversation(conversationId, context);
+	if (conversation === undefined) return undefined;
+	let cursor: Cursor | undefined;
+	do {
+		const page = await conversation.entries(
+			{ order: "ascending", minEntryId: (settled.entry + 1) as EntryId },
+			64,
+			cursor,
+			context,
+		);
+		const next = page.items.find(
+			(entry) => entry.conversationId === conversationId && entry.kind !== "pi.compaction" && entry.model?.[0]?.role === "user",
+		);
+		if (next !== undefined) return next.id;
+		cursor = page.next;
+	} while (cursor !== undefined);
+	return undefined;
+}
+
+/** How often, and how many times, a Reporter waits for the session's Harness before it reports without stopping watchers. */
+const HARNESS_WAIT_MS = 1000;
+const HARNESS_WAITS = 30;
 
 export type ReporterInput = {
 	/** The subagent's name, as reports show it. */
@@ -320,7 +363,11 @@ export type ReporterInput = {
 	note?: string;
 	followUp: boolean;
 };
-type ReporterState = { phase: "deliver" } | { phase: "answered" } | { phase: "report"; report?: string };
+type ReporterState =
+	| { phase: "deliver" }
+	/** `waits`: how often it has waited for the session's Harness (`HARNESS_WAITS`). */
+	| { phase: "answered"; waits?: number }
+	| { phase: "report"; report?: string };
 
 /**
  * Delivers one message to a background subagent and reports its answer back as a follow-up input. A background task,
@@ -370,8 +417,21 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 			// wake it to answer again, and each answer is another report here. A later message starts it again, and the
 			// watchers it starts then are stopped at that answer. Esc in its conversation or a withdrawn message leave them.
 			const ended = settled !== undefined && (settled.status === "done" || settled.reason !== "aborted" || stopped);
+			const harness = reporterHost.harness?.();
+			const waits = task.state.checkpoint.phase === "answered" ? (task.state.checkpoint.waits ?? 0) : 0;
+			if (ended && harness === undefined && waits < HARNESS_WAITS) {
+				// Run before the session's Harness is set (it stops the watchers: they are its conversation's tasks, not this
+				// task's): wait a moment and look again. Not a throw, which Durable takes as a fault that ends the task for good
+				// (no retry), so the answer would never be reported; and not on without a Harness, as the empty list would be
+				// memoized and a rerun would stop nothing either. The signal stays readable while the task lives. After
+				// `HARNESS_WAITS` it reports anyway, as the answer matters more than its watchers.
+				return runtime.sleepUntil(runtime.now() + HARNESS_WAIT_MS, { phase: "answered", waits: waits + 1 }, context);
+			}
+			// A stop for good ends all its work; an answer or a failure only the work up to it (`endOfWork`), so a Reporter
+			// running late leaves the watchers of a message the subagent took up since.
+			const before = !ended || harness === undefined || stopped ? undefined : await endOfWork(harness, conversationId, settled!, context);
 			const watchers = ended
-				? await stopChildWatchers(runtime, reporterHost.harness?.(), conversationId, identity, "stopped-watchers", context)
+				? await stopSubagentWatchers(runtime, harness, conversationId, identity, { key: "stopped-watchers", before }, context)
 				: [];
 			const note = stoppedWatchersNote(watchers);
 			const done = identity?.wrappedUp === true;
@@ -527,7 +587,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				context,
 			);
 			const identity = child === undefined ? undefined : await api.snapshot(Identity, child, context);
-			if (child !== undefined) await stopChildWatchers(api, host.harness, child, identity, undefined, context);
+			if (child !== undefined) await stopSubagentWatchers(api, host.harness, child, identity, {}, context);
 			if (identity !== undefined) await wrapUp(host.sandboxes, identity, true);
 		},
 		execute: async (args, api, context) => {
@@ -787,9 +847,15 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		const label = `subagent ${identity?.name ?? "?"} (conversation #${child ?? "?"})`;
 		// Every ending stops the watchers it left running, since nobody waits on their reports any more (first, as they may
 		// run in its worktree), and wraps up the workspace, answered or not: a worktree that changed nothing goes, a
-		// sandbox's work is committed and brought back, and the sandbox goes unless kept.
+		// sandbox's work is committed and brought back, and the sandbox goes unless kept. Only the watchers of the work up to
+		// its answer (`endOfWork`): a message someone sent it meanwhile may have started more.
+		const harness = host.harness;
+		const before =
+			child === undefined || harness === undefined || settled === undefined ? undefined : await endOfWork(harness, child, settled, context);
 		const watchers =
-			child === undefined ? [] : await stopChildWatchers(api, host.harness, child, identity, "stopped-watchers", context);
+			child === undefined
+				? []
+				: await stopSubagentWatchers(api, harness, child, identity, { key: "stopped-watchers", before }, context);
 		const stopped = stoppedWatchersNote(watchers);
 		const workspace = identity === undefined ? undefined : await wrapUp(host.sandboxes, identity, true);
 		const warnings = identity?.warnings?.length ? `Warnings: ${identity.warnings.join("; ")}` : undefined;

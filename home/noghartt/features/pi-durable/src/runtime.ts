@@ -132,14 +132,14 @@ import { defaultModelPerProvider, resolveCliModel } from "#pi/core/model-resolve
 import { compareProviders } from "#pi/core/preferred-providers.js";
 import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { loadStatus, type StatusReport, usageSince } from "./status.ts";
-import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped } from "./subagent.ts";
+import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped, stopSubagentWatchers } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
 import { envPolicy, gitDefaultsPolicy } from "./shell-env.ts";
 import { bashMessage, SHELL_KIND, ShellCommands, type ShellData, type ShellRunView } from "./shell.ts";
 import { createTodo, followTodo, todoBadge, todoCommand, type TodoView } from "./todo.ts";
 import { liveBackend, openBrowser, startTraceServer, type TraceServer } from "./trace-server.ts";
-import { createWatchExtension } from "./watch.ts";
+import { createWatchExtension, stoppedWatchersNote } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -1624,15 +1624,19 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			labels: async () => Object.values((await opened.snapshot(Labels, context))?.labels ?? {}),
 			stop: (item) =>
 				command(async () => {
+					let watchers: string | undefined;
 					if (item.taskId !== undefined) await opened.abortTask(item.taskId, context);
 					else if (item.conversationId !== undefined) {
 						// A background subagent in a sandbox is stopped for good, as with conversations stop.
 						const final = await markStopped(opened, item.conversationId, context);
 						await (await opened.conversation(item.conversationId, context))?.abort(context);
+						// Its watchers too, as with conversations stop: left running, each report would wake it to answer again.
+						const identity = await opened.snapshot(Identity, item.conversationId, context);
+						watchers = stoppedWatchersNote(await stopSubagentWatchers(opened, opened, item.conversationId, identity, {}, context));
 						const wrapped = final ? await finishStopped(opened, sandboxes, item.conversationId, context) : undefined;
 						if (wrapped !== undefined) notice("info", wrapped);
 					}
-					notice("info", `Stopped ${item.label}.`);
+					notice("info", `Stopped ${item.label}.${watchers === undefined ? "" : ` ${watchers}`}`);
 					requestActivity();
 				}).then(() => {}),
 			reload: () =>

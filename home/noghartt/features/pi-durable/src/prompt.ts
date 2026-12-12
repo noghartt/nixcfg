@@ -17,9 +17,10 @@ import { answersToParent, Identity } from "./state.ts";
 /**
  * When a code mode script beats plain tool calls: whenever the calls depend on each other's output, would flood the
  * context, wait for something, or repeat over many items. A subagent is told never to poll in one: a polling script holds
- * one of the few code mode workers every subagent of the session shares, and it waits in one blocking bash call instead.
+ * one of the few code mode workers every subagent of the session shares. Where to wait instead is said only to one with
+ * bash (the research agents have none, and would look for a bash call they cannot make).
  */
-function codemodeGuideline(subagent: boolean): string {
+function codemodeGuideline(subagent: boolean, bash: boolean): string {
 	return [
 		"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); " +
 			(subagent
@@ -29,14 +30,16 @@ function codemodeGuideline(subagent: boolean): string {
 		"Use plain tool calls for a single simple call.",
 		...(subagent
 			? [
-					"Never poll in a script (a loop over a sleep and a check): it holds one of the few code mode workers all subagents share; wait in one blocking bash call instead.",
+					"Never poll in a script (a loop over a sleep and a check): it holds one of the few code mode workers all subagents share" +
+						(bash ? "; wait in one blocking bash call instead." : "."),
 				]
 			: []),
 	].join(" ");
 }
 
-export const CODEMODE_GUIDELINE = codemodeGuideline(false);
-export const SUBAGENT_CODEMODE_GUIDELINE = codemodeGuideline(true);
+export const CODEMODE_GUIDELINE = codemodeGuideline(false, true);
+/** A subagent's code mode rule: no polling, and with `bash`, the blocking bash call to wait in. */
+export const subagentCodemodeGuideline = (bash: boolean): string => codemodeGuideline(true, bash);
 
 /**
  * How a subagent waits (see `answersToParent`): its turn ending is its answer, so ending it to wait on a watcher hands
@@ -187,7 +190,7 @@ export function createPiPrompt(resources: PiResources) {
 		if (subagent) {
 			if (guidelines.bash !== undefined) guidelines.bash.push(SUBAGENT_WAIT);
 			if (guidelines.watch !== undefined) guidelines.watch = [...SUBAGENT_WATCH];
-			if (guidelines.codemode !== undefined) guidelines.codemode = [SUBAGENT_CODEMODE_GUIDELINE];
+			if (guidelines.codemode !== undefined) guidelines.codemode = [subagentCodemodeGuideline(guidelines.bash !== undefined)];
 		}
 		if (guidelines.bash !== undefined && envPolicy().enabled) guidelines.bash.push(SCRUBBED);
 		if (guidelines.watch !== undefined && inRex() && !(input.env instanceof SandboxExecutionEnv)) {

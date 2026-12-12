@@ -60,7 +60,8 @@ answer a command such as `/session`, always show.
 
 While other conversations work (subagents, background subagents) or watchers run, an agents
 panel above the editor lists each with what it is doing, its model and its cost; `/stop` aborts
-one's work or ends a watcher, `/switch` switches to it. Reports and messages from other agents
+one's work or ends a watcher (a subagent's running watchers go with its work, as with `conversations stop`, and the
+notice names them), `/switch` switches to it. Reports and messages from other agents
 show as collapsed cards. A subagent or `parallel` call shows its children's progress in its tool
 card while it waits. Under the agents panel, the todo panel shows the shown conversation's todo
 list while it has open items (see Todo list).
@@ -1428,31 +1429,49 @@ another report to the parent), and reviewers acknowledging every FYI. What chang
   command's exit status (`cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s`), and never to poll
   (a sleep per tool call, a polling codemode script); under bash, since many subagents have no `watch`. Its watch rules
   replace main's: watch only what runs beside its work (a server), stopped before it answers; inside Rex, `pane` for
-  such a server. Its code mode rule drops polling and says never to poll in a script (see Code mode). Its Rex section
+  such a server. Its code mode rule drops polling and says never to poll in a script, and, only to one with bash, to
+  wait in one blocking bash call instead (see Code mode). Its Rex section
   (`SUBAGENT_REX`, `src/rex.ts`) says the same; swarm members get the old one (`MEMBER_REX`). Main's text is unchanged.
-  The `watch` description, the same for everyone, says that in a subagent ending the turn is the answer.
+  The `watch` description, the same for everyone, says to keep working or, "unless you are a subagent", to end the turn
+  and act on the report (so branches and swarm members are covered too, not only main), and that in a subagent ending
+  the turn is the answer.
 - **Watchers stop when a subagent answers** (`stopWatchers`, `src/watch.ts`): a foreground call's settling (`finish`,
   also without an answer, and `cancel`) and a background subagent's answer, failure or stop for good being reported (the
   Reporter; not an Esc in its conversation or a withdrawn message) stop the watchers its conversation still has running,
   timers and file watchers included, as `conversations stop` does (a command's log stays readable with `conversations
   read`; a pane watcher's tab closes), before its workspace is wrapped up. What the parent gets ends with "Stopped its
-  watchers still running: a, b." A background subagent the parent messages later may start new watchers; they are
-  stopped again at its next answer. The names are a memo of the call or reporter, so a rerun names the same ones. Swarm
-  members are left alone: their answers go nowhere and they wait on the board. `conversations stop` on a subagent stops
-  its watchers with its current work too (they are part of it, and each report would wake it again), and its result
-  says which.
+  watchers still running: a, b.", naming only those whose abort went through. A background subagent the parent
+  messages later may start new watchers; they are stopped again at its next answer, and never by the reporter of an
+  earlier one: record IDs (entries, tasks, conversations) come from one increasing sequence, so a reporter stops only
+  watchers whose task ID is below its answer's entry ID (`endOfWork`; for a failed run, below the next input placed
+  after the message, or all while there is none; a stop for good takes all), and a reporter that runs late, after a
+  later message started more work, leaves that work's watchers running. The foreground call passes the same bound.
+  The names are a memo of the call or reporter, so a rerun names the same ones. The reporter stops them through the
+  session's Harness; one that runs before the Harness is set (a resumed reporter) sleeps a second and looks again (up
+  to 30 times) rather than throw, which Durable takes as a fault that ends the task for good and loses the report, or
+  go on and memoize an empty list. Only subagents that answer to their parent are touched (`answersToParent`, not the
+  mere presence of an Identity document, which a stop leaves on main or a branch): swarm members are left alone, as
+  their answers go nowhere and they wait on the board, and so are main and branches. `conversations stop` and the
+  TUI's `/stop` on a subagent stop its watchers with its current work too (they are part of it, and each report would
+  wake it again), and the result or notice says which.
 - **No acknowledgement chatter.** The subagent preamble says its answer reaches the parent on its own, to send no
   progress notes or acknowledgements, and to ask the parent (`send` to `parent`) only what it cannot go on without. The
-  line after a message says how to answer it (`replyNote`, `src/messaging.ts`): to a background subagent (whose answer a
-  reporter brings back to the sender) or to the sender's own foreground subagent (its call's result), "(Your answer
-  reaches #N on its own; send nothing back for this.)"; to everyone else (a subagent's parent, peers, swarm members) the
-  reply line as before; and with `expectReply: false` on `conversations send` (or `sessions send`), "(No reply
-  needed.)". The model reads the line; the message card does not show it.
+  line after a message says how to answer it (`replyNote`, `src/messaging.ts`): to a background subagent, whose answer
+  a reporter brings back to the sender, "(Your answer reaches #N on its own; send nothing back for this.)"; to everyone
+  else (a subagent's parent, peers, swarm members, and a foreground subagent messaged after its call returned, whose
+  answer nothing brings back since the call cannot return twice) the reply line as before; and with `expectReply:
+  false` on `conversations send` (or `sessions send`), "(No reply needed.)". The model reads the line; the message
+  card does not show it.
 
 Tests (`tests/subagent.test.ts`): a subagent's prompt carries the subagent waiting rules and preamble and main's does
-not (main's has the fan-out note); a foreground subagent's result and a background subagent's reports each stop its
-running watchers and name them, again after a later message; the reply lines for a subagent recipient, a background
-one, a peer, a swarm member, a subagent writing to its parent, `expectReply: false`, and another session's message.
+not (main's has the fan-out note; the code mode rule without bash names no bash call); a foreground subagent's result
+and a background subagent's reports each stop its running watchers and name them, again after a later message; a
+reporter held back (no Harness) waits, then stops only the watchers older than its answer while a later message's
+watcher runs on; `stopWatchers` names only watchers it stopped and honours its bound; stopping a branch from main
+leaves the branch's watchers alone; names resolve in the caller's namespace first, a name two other conversations use
+is refused with both listed, `task #1` never reaches a watcher named so, and a rerun of a stop acts on its memoized
+target; the reply lines for a background subagent, a foreground one after its call returned, a peer, a swarm member,
+a subagent writing to its parent, `expectReply: false`, and another session's message.
 
 - **`subagent`** runs a task in a child conversation as an agent (see Agents below). By default the
   call parks on the child's answer (`SubmissionSettled`), so it holds no process and survives a
@@ -1508,8 +1527,17 @@ one, a peer, a swarm member, a subagent writing to its parent, `expectReply: fal
   (reading a command watcher returns its output so far, see `watch`).
   A message to a background subagent goes through a reporter, so its answer comes back to the
   sender; other targets get a `pi-durable.message` input they can answer with `send`. A line after the message says
-  whether to (`replyNote`): not when the answer comes back on its own, nothing for `expectReply: false` (an FYI).
+  whether to (`replyNote`): not when the answer comes back on its own (a background subagent's), nothing for
+  `expectReply: false` (an FYI).
   Subagents reach their parent as `parent`. A conversation cannot stop itself or its ancestors.
+  A name is looked up in the caller's own namespace first (the subagents it started, its Antigravity runs, its
+  watchers), then in those of the conversations that started it, so parallel subagents that each run a watcher named
+  `server` stop their own. Within one namespace, of several with the name the one still at work wins (else the
+  newest, as after reruns under one name); two at work are refused. A name only conversations outside that line use is
+  taken when one conversation has it and refused when several do; the refusal lists the candidates by `#id` or
+  `task #N`, with their state. `task #N` is a task ID only, never a watcher's name. A `stop` or `send` keeps the target
+  it resolved as its call's memo before it stops or sends anything, so a rerun after a crash acts on the same run, not
+  on one that took the name since; a stop of a watcher or Antigravity run that has already ended says so.
   An Antigravity background subagent is reached by its name (or `task #<id>`): `list` shows it working under
   the conversation it reports to, `stop` aborts its task, and `send` and `read` refuse it (agy runs once and
   has no conversation).
@@ -1925,7 +1953,8 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   over a bash `sleep` and a check, or over `swarm_wait`/`read_board`, returning only the final or new state; scripts
   have no timers), the same change across many files, independent calls (`Promise.all`), and many images to judge
   (`models.classify`); plain tools for a single simple call. A subagent (not a swarm member) gets the rule without
-  polling, and is told never to poll in a script and to wait in one blocking bash call instead, since a polling script
+  polling, and is told never to poll in a script and, when it has bash, to wait in one blocking bash call instead (the
+  research agents have no bash, so theirs names no bash call to look for), since a polling script
   holds one of the few codemode workers every subagent shares, and a subagent that ends its turn to wait on `watch`
   hands its parent a "still waiting" answer as its result (How subagents wait and talk, under Tools). The worker
   agents (`opus-worker`, `sonnet-worker`, `codex-worker`) say the same in brief, polling included.

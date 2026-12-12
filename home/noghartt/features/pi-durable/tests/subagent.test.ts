@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, type FauxResponseStep, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, type EntryRecord, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, type EntryRecord, Harness, LiveDoc, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { Agents } from "./agents.ts";
@@ -20,22 +20,26 @@ import { SessionCodemode } from "./codemode.ts";
 import type { Host } from "./host.ts";
 import { createMessaging, replyNote, sendToSession, startInbox } from "./messaging.ts";
 import { Profiles } from "./profiles.ts";
-import { createPiPrompt } from "./prompt.ts";
+import { createPiPrompt, subagentCodemodeGuideline } from "./prompt.ts";
 import { PiResources } from "./resources.ts";
 import { Sandboxes } from "./sandbox.ts";
-import { answersToParent, Background, MESSAGE_KIND, REPORT_KIND } from "./state.ts";
-import { createOrchestration } from "./subagent.ts";
-import { createWatchExtension } from "./watch.ts";
+import { answersToParent, Background, Identity, MESSAGE_KIND, REPORT_KIND } from "./state.ts";
+import { createOrchestration, stopSubagentWatchers } from "./subagent.ts";
+import { createWatchExtension, stopWatchers } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
 
 type Step = FauxResponseStep;
-type Who = "main" | "child";
+/** main (and its branches), a subagent with a script of its own name, or any other subagent (`child`). */
+type Who = string;
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
 	fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 
-/** A Harness with the coding, watch, messaging, orchestration, prompt and code mode extensions; faux model per side. */
-async function session(script: Partial<Record<Who, Step[]>>) {
+/**
+ * A Harness with the coding, watch, messaging, orchestration, prompt and code mode extensions; faux model per side: a
+ * subagent whose name has a script runs that one, so subagents working at once each keep their order.
+ */
+async function session(script: Record<Who, Step[]>) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-durable-subagent-"));
 	process.env.PI_DURABLE_WATCH_LOGS = join(directory, "logs");
 	const sources = { agentDir: directory, cwd: directory, trusted: false };
@@ -64,14 +68,15 @@ async function session(script: Partial<Record<Who, Step[]>>) {
 	registry.install(createPiPrompt(await PiResources.load(directory)));
 	const codemode = new SessionCodemode(registry, () => ({ enabled: true }));
 	codemode.apply();
-	const requests: Record<Who, Message[][]> = { main: [], child: [] };
+	const requests: Record<"main" | "child", Message[][]> & Record<Who, Message[][]> = { main: [], child: [] };
 	const route: Step = (input, opts, state, model) => {
-		const who: Who = JSON.stringify(input.messages).includes("You are the subagent") ? "child" : "main";
-		requests[who].push(input.messages);
+		const name = /You are the subagent \\"([^"\\]+)\\"/u.exec(JSON.stringify(input.messages))?.[1];
+		const who: Who = name === undefined ? "main" : script[name] !== undefined ? name : "child";
+		(requests[who] ??= []).push(input.messages);
 		const step = script[who]?.shift() ?? fauxAssistantMessage("(nothing more)");
 		return typeof step === "function" ? step(input, opts, state, model) : step;
 	};
-	faux.setResponses(Array.from({ length: 60 }, () => route));
+	faux.setResponses(Array.from({ length: 200 }, () => route));
 	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "session.sqlite")), { models, registry }, context);
 	host.harness = harness;
 	const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
@@ -82,7 +87,21 @@ async function session(script: Partial<Record<Who, Step[]>>) {
 		await codemode.close();
 		delete process.env.PI_DURABLE_WATCH_LOGS;
 	};
-	return { harness, root, ask, requests, close };
+	return { harness, host, root, ask, requests, script, close };
+}
+
+/** A model step that waits for `gate` (or the request's abort) before it answers with `then`. */
+function gated(gate: Promise<void>, then: ReturnType<typeof fauxAssistantMessage>): Step {
+	return async (_input, options) => {
+		await Promise.race([gate, new Promise((resolve) => options?.signal?.addEventListener("abort", resolve))]);
+		return then;
+	};
+}
+
+function gate(): { promise: Promise<void>; open: () => void } {
+	let open!: () => void;
+	const promise = new Promise<void>((resolve) => (open = resolve));
+	return { promise, open };
 }
 
 async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
@@ -154,7 +173,11 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 		assert.match(child, /Use watch only for what runs beside your work/u);
 		assert.match(child, /Never poll in a script/u);
 		assert.match(child, /Prefer one codemode script over a chain of tool calls/u, "the rest of the code mode rule stays");
-		assert.doesNotMatch(child, /end your turn and act on the report/u);
+		assert.match(child, /all subagents share; wait in one blocking bash call instead\./u, "it has bash");
+		assert.doesNotMatch(child, /instead of blocking bash; end your turn and act on the report/u);
+		// The watch description is the same for everyone: it covers branches and swarm members, not only main.
+		assert.match(main, /keep working, or, unless you are a subagent, end your turn and act on the report when it arrives/u);
+		assert.doesNotMatch(main, /in the main conversation end your turn/u);
 		assert.doesNotMatch(child, /you poll \(loop over a bash sleep/u);
 		// Its preamble asks for no progress notes, only what it cannot go on without.
 		assert.match(child, /send it no progress notes or acknowledgements/u);
@@ -170,6 +193,10 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 	assert.equal(answersToParent({ parent: 1, swarm: true }), false);
 	assert.equal(answersToParent({}), false);
 	assert.equal(answersToParent(undefined), false);
+	// Without bash (the research agents) the rule never sends it to a bash call it cannot make.
+	assert.match(subagentCodemodeGuideline(false), /Never poll in a script \(a loop over a sleep and a check\): it holds one of the few code mode workers all subagents share\.$/u);
+	assert.doesNotMatch(subagentCodemodeGuideline(false), /bash call/u);
+	assert.match(subagentCodemodeGuideline(true), /wait in one blocking bash call instead\.$/u);
 });
 
 test("a foreground subagent's answer stops the watchers it left running, and its result says which", async () => {
@@ -255,8 +282,9 @@ test("a subagent writing to its parent is asked for a reply; footers for peers, 
 	const sender = 1 as ConversationId;
 	const answers = "(Your answer reaches #1 on its own; send nothing back for this.)";
 	const reply = '(Reply with the conversations tool: send to "#1".)';
-	assert.equal(replyNote({ parent: 1 }, sender, true), answers, "its own foreground subagent: the call's result");
+	assert.equal(replyNote({ parent: 1 }, sender, true), reply, "its own foreground subagent: its call has returned, nothing brings an answer back");
 	assert.equal(replyNote({ parent: 3, background: true }, sender, true), answers, "any background subagent: reported to the sender");
+	assert.equal(replyNote({ parent: 1, background: true }, sender, true), answers, "its own background subagent");
 	assert.equal(replyNote({ parent: 3 }, sender, true), reply, "a peer: another conversation's subagent");
 	assert.equal(replyNote({ parent: 1, swarm: true }, sender, true), reply, "a swarm member's answers go nowhere");
 	assert.equal(replyNote(undefined, 2 as ConversationId, true), '(Reply with the conversations tool: send to "#2".)', "main, from a subagent");
@@ -315,4 +343,229 @@ test("conversations stop on a background subagent stops its watchers too, and sa
 		release();
 		await s.close();
 	}
+});
+
+test("a foreground subagent messaged after its call returned is asked to reply: nothing brings that answer back", async () => {
+	const s = await session({
+		main: [call("subagent", { agent: "general", name: "fg", task: "look around" }), fauxAssistantMessage("main done")],
+		child: [fauxAssistantMessage("looked"), fauxAssistantMessage("noted")],
+	});
+	try {
+		await s.ask("delegate");
+		const child = await childOf(s.harness);
+		s.script.main!.push(call("conversations", { action: "send", target: "fg", message: "one more question" }), fauxAssistantMessage("sent"));
+		await s.ask("ask it more");
+		await until(async () => (await inputs(s.harness, child, MESSAGE_KIND)).length === 1, "the message");
+		const [message] = await inputs(s.harness, child, MESSAGE_KIND);
+		assert.match(message!, /one more question\\n\\n\(Reply with the conversations tool: send to \\"#1\\"\.\)/u, message);
+		await until(async () => (await s.harness.snapshot(LiveDoc, child, context))?.run === undefined, "the subagent to settle");
+	} finally {
+		await s.close();
+	}
+});
+
+test("a name resolves in the caller's own namespace first; one two other conversations use is refused; task #N is a task ID", async () => {
+	const step = gate();
+	const hold = gate();
+	const s = await session({
+		main: [
+			call("subagent", { agent: "general", name: "h1", background: true, task: "serve, then stop yours" }),
+			call("subagent", { agent: "general", name: "h2", background: true, task: "serve" }),
+			fauxAssistantMessage("started"),
+		],
+		h1: [
+			call("watch", { kind: "timer", name: "server", seconds: 3600 }),
+			gated(step.promise, call("conversations", { action: "stop", target: "server" })),
+			gated(hold.promise, fauxAssistantMessage("h1 done")),
+		],
+		h2: [call("watch", { kind: "timer", name: "server", seconds: 3600 }), gated(hold.promise, fauxAssistantMessage("h2 done"))],
+	});
+	try {
+		await s.ask("go");
+		const agents = (await s.harness.snapshot(Background, s.root.id, context))!.agents;
+		const h1 = agents.h1!.conversationId!;
+		const h2 = agents.h2!.conversationId!;
+		await until(async () => (await watcherStates(s.harness, h1)).server === false, "h1's server");
+		await until(async () => (await watcherStates(s.harness, h2)).server === false, "h2's server");
+
+		// Main has no "server" of its own, and two of its subagents do: refused, both listed.
+		s.script.main!.push(call("conversations", { action: "stop", target: "server" }), fauxAssistantMessage("refused"));
+		await s.ask("stop the server");
+		const refused = (await results(s.harness, s.root.id, "conversations")).at(-1)!;
+		assert.match(refused, /"server" names more than one agent or watcher; give its #id or task #N instead:/u, refused);
+		assert.match(refused, new RegExp(`- watch server \\(task #\\d+\\) of subagent h1 \\(#${h1}\\), running`, "u"), refused);
+		assert.match(refused, new RegExp(`- watch server \\(task #\\d+\\) of subagent h2 \\(#${h2}\\), running`, "u"), refused);
+		assert.equal((await watcherStates(s.harness, h1)).server, false);
+		assert.equal((await watcherStates(s.harness, h2)).server, false);
+
+		// Main starts one of its own; h1 stops "server": its own, not main's nor h2's.
+		s.script.main!.push(call("watch", { kind: "timer", name: "server", seconds: 3600 }), fauxAssistantMessage("mine"));
+		await s.ask("start yours");
+		step.open();
+		await until(async () => (await watcherStates(s.harness, h1)).server === true, "h1's server to end");
+		assert.match((await results(s.harness, h1, "conversations")).at(-1)!, /^Stopped watch server \(task #\d+\)\.$/u);
+		assert.equal((await watcherStates(s.harness, s.root.id)).server, false, "main's runs on");
+		assert.equal((await watcherStates(s.harness, h2)).server, false, "h2's runs on");
+
+		// Main's "server" is its own, before h2's.
+		s.script.main!.push(call("conversations", { action: "stop", target: "server" }), fauxAssistantMessage("stopped mine"));
+		await s.ask("stop yours");
+		assert.match((await results(s.harness, s.root.id, "conversations")).at(-1)!, /^Stopped watch server \(task #\d+\)\.$/u);
+		assert.equal((await watcherStates(s.harness, s.root.id)).server, true);
+		assert.equal((await watcherStates(s.harness, h2)).server, false, "h2's runs on");
+
+		// "task #1" is task 1 (there is none: 1 is main), never the watcher named so.
+		s.script.main!.push(
+			call("watch", { kind: "timer", name: "task #1", seconds: 3600 }),
+			call("conversations", { action: "stop", target: "task #1" }),
+			fauxAssistantMessage("done"),
+		);
+		await s.ask("try a task");
+		assert.match((await results(s.harness, s.root.id, "conversations")).at(-1)!, /No Antigravity subagent or watcher is task #1/u);
+		assert.equal((await watcherStates(s.harness, s.root.id))["task #1"], false, "the watcher named task #1 runs on");
+	} finally {
+		step.open();
+		hold.open();
+		await s.close();
+	}
+});
+
+test("a stop is replay-stable: the target it resolved is its memo, so a rerun never reaches a run that took the name since", async () => {
+	const s = await session({
+		main: [
+			call("watch", { kind: "timer", name: "server", seconds: 3600 }),
+			fauxAssistantMessage("one"),
+			call("watch", { kind: "timer", name: "server", seconds: 3600 }),
+			fauxAssistantMessage("two"),
+		],
+	});
+	try {
+		await s.ask("start one");
+		const [first] = Object.values((await s.harness.snapshot(Background, s.root.id, context))!.watchers);
+		// The conversations tool as a stop call runs it, with its memos in memory: a rerun is the same call again.
+		const tool = createMessaging(s.host).tools!.find((candidate) => candidate.name === "conversations")!;
+		const memos = new Map<string, unknown>();
+		const written: { name: string; firstRunning: boolean }[] = [];
+		const api = {
+			conversationId: s.root.id,
+			memo: async (name: string, ...rest: unknown[]) => {
+				if (rest.length === 2 && !memos.has(name)) {
+					memos.set(name, rest[0]);
+					written.push({ name, firstRunning: (await watcherStates(s.harness, s.root.id)).server === false });
+				}
+				return memos.get(name);
+			},
+		} as unknown as ToolExecutionApi;
+		const stop = async () =>
+			(await tool.execute({ action: "stop", target: "server" } as never, api, context)) as { output: { text: string }[] };
+		assert.equal((await stop()).output[0]!.text, `Stopped watch server (task #${first!.taskId}).`);
+		assert.deepEqual(written, [{ name: "target", firstRunning: true }], "kept before anything was stopped");
+		assert.deepEqual(memos.get("target"), { kind: "watcher", taskId: first!.taskId, label: `watch server (task #${first!.taskId})` });
+
+		// A new "server" takes the name; the rerun after a crash stops what the call meant, not it.
+		await s.ask("start another");
+		const second = Object.values((await s.harness.snapshot(Background, s.root.id, context))!.watchers).find(
+			(watcher) => watcher.taskId !== first!.taskId,
+		)!;
+		assert.equal((await stop()).output[0]!.text, `watch server (task #${first!.taskId}) has already ended.`);
+		assert.equal((await s.harness.getTask(second.taskId, context))?.state.status === "terminal", false, "the new one runs on");
+		// A new call resolves the name afresh: the one still running.
+		memos.clear();
+		assert.equal((await stop()).output[0]!.text, `Stopped watch server (task #${second.taskId}).`);
+	} finally {
+		await s.close();
+	}
+});
+
+test("stopping a branch from another conversation leaves the branch's watchers alone: only a subagent's go with its work", async () => {
+	let branchId = 0;
+	const s = await session({
+		main: [call("watch", { kind: "timer", name: "main-tick", seconds: 3600 }), fauxAssistantMessage("started")],
+	});
+	try {
+		await s.ask("go");
+		const last = (await entriesOf(s.harness, s.root.id)).at(-1)!;
+		const branch = await s.root.fork(last.id, { ownership: { kind: "ownerless" } }, context);
+		branchId = branch.id;
+		s.script.main!.push(call("watch", { kind: "timer", name: "branch-tick", seconds: 3600 }), fauxAssistantMessage("branch started"));
+		await (await branch.submit({ type: "input", content: "start yours" }, context)).wait(context);
+		assert.equal((await watcherStates(s.harness, branch.id))["branch-tick"], false);
+
+		s.script.main!.push(call("conversations", { action: "stop", target: `#${branchId}` }), fauxAssistantMessage("stopped it"));
+		await s.ask("stop the branch");
+		const stopped = (await results(s.harness, s.root.id, "conversations")).at(-1)!;
+		assert.match(stopped, new RegExp(`^Stopped the current work of branch #${branchId}; it keeps its transcript and takes new messages\\.$`, "u"), stopped);
+		// The stop left an empty Identity document on the branch; that does not make it a subagent.
+		assert.deepEqual(await s.harness.snapshot(Identity, branch.id, context), {});
+		assert.equal((await watcherStates(s.harness, branch.id))["branch-tick"], false, "the branch's watcher runs on");
+		assert.equal((await watcherStates(s.harness, s.root.id))["main-tick"], false, "and so does main's");
+		// The helper /stop uses too (with the Harness as reader, as the TUI has no tool call).
+		assert.deepEqual(await stopSubagentWatchers(s.harness, s.harness, branch.id, {}, {}, context), []);
+		assert.equal((await watcherStates(s.harness, branch.id))["branch-tick"], false);
+	} finally {
+		await s.close();
+	}
+});
+
+test("a Reporter stops only the watchers of the work it reports, also when it runs late, and waits for the Harness", async () => {
+	const answer = gate();
+	const hold = gate();
+	const s = await session({
+		main: [call("subagent", { agent: "general", name: "helper", background: true, task: "watch and answer" }), fauxAssistantMessage("started")],
+		helper: [
+			call("watch", { kind: "timer", name: "tick", seconds: 3600 }),
+			gated(answer.promise, fauxAssistantMessage("first answer")),
+			call("watch", { kind: "timer", name: "tock", seconds: 3600 }),
+			gated(hold.promise, fauxAssistantMessage("second answer")),
+		],
+	});
+	const harness = s.harness;
+	try {
+		await s.ask("go");
+		const child = (await harness.snapshot(Background, s.root.id, context))!.agents.helper!.conversationId!;
+		await until(async () => (await watcherStates(harness, child)).tick === false, "tick");
+		// Its Reporter finds no Harness (as before a reopened session sets it): it waits instead of stopping nothing.
+		s.host.harness = undefined;
+		answer.open();
+		await until(
+			async () =>
+				(await harness.commit((tx) => tx.scanTasks({ kind: "pi-durable.subagent-reporter", status: "sleeping" }, 10), context)).items.some(
+					(task) => (task.state as { checkpoint?: { waits?: number } }).checkpoint?.waits !== undefined,
+				),
+			"the Reporter to wait for the Harness",
+		);
+		// Meanwhile a later message starts more work, and a watcher of its own.
+		await (await harness.conversation(child, context))!.submit({ type: "input", content: "one more thing", whenBusy: "followUp" }, context);
+		await until(async () => (await watcherStates(harness, child)).tock === false, "tock");
+		s.host.harness = harness;
+		await until(async () => (await reports(harness, s.root.id)).length === 1, "the first report");
+		const [first] = await reports(harness, s.root.id);
+		assert.match(first!, /first answer\n\nStopped its watchers still running: tick\.$/u, first);
+		assert.deepEqual(await watcherStates(harness, child), { tick: true, tock: false }, "the later message's watcher runs on");
+	} finally {
+		s.host.harness = harness;
+		answer.open();
+		hold.open();
+		await s.close();
+	}
+});
+
+test("stopWatchers names only the watchers it stopped, and leaves those at or above its bound", async () => {
+	const watchers = {
+		"10": { taskId: 10, name: "old", kind: "timer", description: "" },
+		"12": { taskId: 12, name: "stuck", kind: "timer", description: "" },
+		"20": { taskId: 20, name: "new", kind: "timer", description: "" },
+	};
+	const caller = {
+		snapshot: async () => ({ agents: {}, watchers }),
+		getTask: async () => ({ state: { status: "running" } }),
+	} as unknown as Parameters<typeof stopWatchers>[0];
+	const aborted: number[] = [];
+	const abort = async (taskId: number) => {
+		if (taskId === 12) throw new Error("cannot stop");
+		aborted.push(taskId);
+	};
+	assert.deepEqual(await stopWatchers(caller, abort as never, 5 as ConversationId, { before: 15 }, context), ["old"]);
+	assert.deepEqual(aborted, [10], "12 failed, 20 is newer than the bound");
+	assert.deepEqual(await stopWatchers(caller, abort as never, 5 as ConversationId, {}, context), ["old", "new"]);
 });

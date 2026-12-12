@@ -111,7 +111,7 @@ const isNameList = (value: unknown): value is string[] =>
 
 /** The entry's `readOnlyTools` once `checkReadOnlyTools` passed it; undefined when absent or empty. */
 function readOnlyGlobs(entry: McpServerEntry): readonly string[] | undefined {
-	const value = (entry.config as Record<string, unknown>).readOnlyTools;
+	const value = (entry.config as unknown as Record<string, unknown>).readOnlyTools;
 	return isNameList(value) && value.length > 0 ? value : undefined;
 }
 
@@ -124,7 +124,7 @@ function readOnlyGlobs(entry: McpServerEntry): readonly string[] | undefined {
 function checkReadOnlyTools(loaded: LoadedMcpConfig): LoadedMcpConfig {
 	const errors = [...loaded.errors];
 	const servers = loaded.servers.map((entry) => {
-		const { readOnlyTools, ...config } = entry.config as Record<string, unknown>;
+		const { readOnlyTools, ...config } = entry.config as unknown as Record<string, unknown>;
 		if (readOnlyTools === undefined) return entry;
 		const reason =
 			entry.scope !== "global"
