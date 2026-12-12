@@ -4,7 +4,7 @@
 // on ExecutionEnvs and a faux model that calls bash and watch. No network: package.nix runs this in the install check.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -18,6 +18,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { ExecutionEnvs } from "./harness-setup.ts";
 import {
 	envPolicy,
+	gitConfigCount,
 	gitDefaultsPolicy,
 	gitDefaultsPrelude,
 	helperEnv,
@@ -72,6 +73,9 @@ test("the default policy drops secret-looking names, case-insensitively, and kee
 		assert.ok(!isScrubbed(name, policy), name);
 	}
 	assert.deepEqual(Object.keys(scrubbedEnv({ PATH: "/bin", EXA_API_KEY: "x", HOME: "/h" })).sort(), ["HOME", "PATH"]);
+	// Git's config names are kept only as git spells them: a secret sharing the prefix is not.
+	for (const name of ["GIT_CONFIG_KEY_1", "GIT_CONFIG_KEY_42"]) assert.ok(!isScrubbed(name, policy), name);
+	for (const name of ["GIT_CONFIG_KEY_BACKUP_TOKEN", "GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_1_SECRET", "GIT_CONFIG_KEY_X"]) assert.ok(isScrubbed(name, policy), name);
 });
 
 test("the knobs: keep wins, exclude adds, 0 turns it off, malformed values are ignored and reported", () => {
@@ -273,6 +277,28 @@ test("the git defaults: config entries append after the counted ones, pagers are
 	assert.equal(bogus.GIT_CONFIG_COUNT, "many");
 	assert.equal(bogus.GIT_CONFIG_KEY_0, undefined);
 	assert.equal(bogus.GIT_PAGER, "cat");
+	// Read as git's strtoul reads it: a sign and leading zeros are a count, trailing whitespace is not, nothing is repaired.
+	const readAs = (count: string) => withGitDefaults({ GIT_CONFIG_COUNT: count }, { enabled: true, problems: [] });
+	for (const [count, start] of [["+1", 1], ["01", 1], [" 1", 1], ["", 0], ["-0", 0]] as const) {
+		assert.equal(readAs(count).GIT_CONFIG_COUNT, String(start + 2), JSON.stringify(count));
+		assert.equal(readAs(count)[`GIT_CONFIG_KEY_${start}`], "gc.auto", JSON.stringify(count));
+	}
+	for (const count of ["1 ", " ", "+", "-1", "0x1", "2147483648", "2147483646"]) {
+		assert.equal(readAs(count).GIT_CONFIG_COUNT, count, `${JSON.stringify(count)} stays as it was`);
+		assert.equal(Object.keys(readAs(count)).filter((name) => name.startsWith("GIT_CONFIG_KEY_")).length, 0, JSON.stringify(count));
+	}
+	assert.deepEqual(
+		["+1", "1 ", "01", " 1", "", "-0", "-1", " ", "2147483647", "2147483648"].map(gitConfigCount),
+		[1, undefined, 1, 1, 0, 0, undefined, undefined, 2147483647, undefined],
+	);
+	// And git agrees with each verdict.
+	for (const count of ["+1", "1 ", "01", " 1", "-1", " "]) {
+		const git = spawnSync("git", ["config", "--get", "a.b"], {
+			env: { PATH: process.env.PATH ?? "", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: count, GIT_CONFIG_KEY_0: "a.b", GIT_CONFIG_VALUE_0: "c" },
+			encoding: "utf8",
+		});
+		assert.equal(git.status === 0, gitConfigCount(count) !== undefined, `git on ${JSON.stringify(count)}: ${git.stderr}`);
+	}
 	const input = { PAGER: "less" };
 	assert.equal(withGitDefaults(input, { enabled: false, problems: [] }), input, "off: the environment itself");
 	assert.equal(gitDefaultsPolicy({}).enabled, true);
@@ -292,6 +318,11 @@ test("the local environment gives the model's commands the git defaults after th
 	assert.equal(await run(env, probe, { env: mine }), "0|false|yes|cat/cat/cat", "the call's entries stay, the defaults follow them");
 	assert.equal(await run(env, probe, { env: mine, user: true }), "||yes|less -R/less/most", "a `!` command keeps the user's pager and config");
 	assert.equal(await run(env, probe, { env: mine, inheritEnv: false }), "||yes|//", "a caller that built its own environment is left alone");
+	assert.equal(
+		await run(env, probe, { env: { ...mine, GIT_PAGER: "less -FRX", MANPAGER: "col -b" } }),
+		"0|false|yes|less -FRX/cat/col -b",
+		"a pager the call asks for by name wins; the config entries still follow the call's own",
+	);
 	setEnv({ PI_DURABLE_GIT_DEFAULTS: "0" });
 	assert.equal(await run(env, probe), "|||less -R/less/most", "the knob, read at each call");
 	setEnv({ PI_DURABLE_GIT_DEFAULTS: "1", PI_DURABLE_ENV_SCRUB: "0", PD_TEST_API_KEY: "s3cret" });
@@ -383,5 +414,15 @@ test("the prelude of a command in someone else's shell appends to that shell's o
 	assert.equal(run(prelude + probe, mine), "yes|0|false|3|cat|gone");
 	assert.equal(run(prelude + probe, { ...mine, GIT_CONFIG_COUNT: "01" }), "yes|0|false|3|cat|gone", "a leading zero is still a decimal count");
 	assert.match(run(prelude + 'printf "%s|%s" "$GIT_CONFIG_COUNT" "$PAGER"', { GIT_CONFIG_COUNT: "many" }), /^many\|cat$/u);
+	// The rule of gitConfigCount, in bash: a count git reads gets the entries after it, one git refuses stays as it was.
+	assert.equal(run(prelude + probe, { ...mine, GIT_CONFIG_COUNT: "+1" }), "yes|0|false|3|cat|gone", "a sign is a count");
+	for (const count of ["1 ", " ", "-1", "\\1", "2147483646"]) {
+		assert.equal(
+			run(prelude + 'printf "%s|%s|%s" "$GIT_CONFIG_COUNT" "${GIT_CONFIG_KEY_0-}${GIT_CONFIG_KEY_1-}${GIT_CONFIG_KEY_2-}" "${__pd_re-gone}"', { GIT_CONFIG_COUNT: count }),
+			`${count}||gone`,
+			JSON.stringify(count),
+		);
+	}
+	assert.equal(run(prelude + 'printf "%s|%s" "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_1"', { GIT_CONFIG_COUNT: " 1" }), "3|gc.auto", "leading whitespace, as strtoul skips it");
 	assert.equal(gitDefaultsPrelude({ enabled: false, problems: [] }), "");
 });

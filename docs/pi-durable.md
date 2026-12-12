@@ -1335,8 +1335,10 @@ set at runtime counts.
   (`PATH`, `HOME`, `SSH_AUTH_SOCK`, `GPG_TTY`, `GPG_AGENT_INFO`, `NIX_*`, `TERM*`, `REX_*`, `PI_*`, `GIT_ASKPASS`,
   `GIT_SSH_COMMAND`); on mithril the matches were three API keys, opnix's token-file path and Rex's terminal token
   (`OSC7577_TOKEN`, which the Rex CLI does not need), all rightly dropped. The keep list holds `TOKENIZERS_PARALLELISM`,
-  a non-secret `*TOKEN*` catches, and `GIT_CONFIG_KEY_*`, the config names of `GIT_CONFIG_COUNT` (`*KEY*` would drop
-  them, and git refuses to start with a counted entry missing; their values match no exclude).
+  a non-secret `*TOKEN*` catches, and `GIT_CONFIG_KEY_<n>` with `<n>` in digits only (`^GIT_CONFIG_KEY_[0-9]+$`, case
+  as git spells it), the config names of `GIT_CONFIG_COUNT` (`*KEY*` would drop them, and git refuses to start with a
+  counted entry missing; their values match no exclude). Not a `GIT_CONFIG_KEY_*` glob: it would keep a secret that
+  shares the prefix (`GIT_CONFIG_KEY_BACKUP_TOKEN`) over the excludes, and globs have no digit class.
 - Knobs: `PI_DURABLE_ENV_KEEP` (comma-separated names or globs with `*` and `?`, kept anyway: it wins over every
   exclude), `PI_DURABLE_ENV_EXCLUDE` (more globs), `PI_DURABLE_ENV_SCRUB=0` (off). Globs match whole names,
   case-insensitively. A malformed entry (anything but letters, digits, `_`, `*`, `?`) or switch value is a startup
@@ -1370,9 +1372,13 @@ nearly every task. Nobody reads these commands live, so the pagers replace the u
   same git defaults on top, since it works in the same shared-object worktrees.
 - How: config goes through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, which needs no file and which
   a repository's own config cannot undo (`git -c` still can). The entries append after the ones the environment already
-  counts (the call's own `env` included), so indexes stay contiguous; a count git cannot read is left alone, since git
-  refuses to start on it with or without these. The key names pass the scrub (`GIT_CONFIG_KEY_*` is in the keep list), and the
-  defaults are added after it anyway.
+  counts (the call's own `env` included), so indexes stay contiguous. The count is read as git reads it (`strtoul` in
+  base 10, then nothing may follow and it must be at most INT_MAX: leading whitespace, one `+` and leading zeros are a
+  count, `"1 "` or `-1` is not; `gitConfigCount`, and the same regular expression in the bash prelude); a count git
+  would refuse is left alone, nothing repaired, since git refuses to start on it with or without these. The key names
+  pass the scrub (`GIT_CONFIG_KEY_<n>` is in the keep list), and the defaults are added after it anyway. A pager the
+  call's own `env` names (`GIT_PAGER`, `PAGER`, `MANPAGER`) wins over the `cat` default: a caller asking for one by
+  name gets it, as it gets any other variable.
 - Knob: `PI_DURABLE_GIT_DEFAULTS=0` turns it off (parsed like `PI_DURABLE_ENV_SCRUB`: `0`/`false`/`off`/`no` off, empty,
   `1`/`true`/`on`/`yes` on; an unclear value is a startup warning and keeps it on). It is read at each command.
 
@@ -1382,7 +1388,8 @@ call (a caller's own `env`, `inheritEnv: false` left alone, a knob set at runtim
 bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out; git hooks
 seeing none while a subagent's worktree is made and removed (with `GIT_CONFIG_COUNT` in the environment), the git
 defaults (`withGitDefaults` and its knob; through the model's bash in a repository, `git config --get` printing `0` and
-`false`; an existing counted entry kept with the new ones after it; the call's own `env` counted; `userCommand` and
+`false`; an existing counted entry kept with the new ones after it; counts like `+1`, `01` and `" 1"` read and `"1 "`,
+`-1` left alone, as git itself decides; the call's own `env` counted and its pager kept; `userCommand` and
 `inheritEnv: false` left alone; `helperEnv`, a `watch` command and, in `tests/watch.test.ts`, a Rex pane with the scrub
 on and off; the bash prelude; `tests/shell.test.ts` for `!`), and the shell resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
 `tests/mcp.test.ts` a stdio server's environment (no secret, a kept one, a configured `${VAR}`).

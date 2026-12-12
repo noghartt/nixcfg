@@ -11,11 +11,14 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 
 /** Names that hold secrets by convention; Codex's default shell environment policy excludes the first three. */
 export const DEFAULT_EXCLUDE: readonly string[] = ["*KEY*", "*SECRET*", "*TOKEN*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*"];
+/** Names the defaults catch that hold no secret: Hugging Face tokenizers' thread switch. */
+export const DEFAULT_KEEP: readonly string[] = ["TOKENIZERS_PARALLELISM"];
 /**
- * Names the defaults catch that hold no secret: Hugging Face tokenizers' thread switch, and the config names of git's
- * `GIT_CONFIG_COUNT` (git refuses to start when one is missing; the values, `GIT_CONFIG_VALUE_<n>`, match no exclude).
+ * The config names of git's `GIT_CONFIG_COUNT`, which `*KEY*` catches and git refuses to start without (their values,
+ * `GIT_CONFIG_VALUE_<n>`, match no exclude). Only `<n>` in digits, exactly as git spells it: a glob would also keep a
+ * secret that happens to share the prefix (`GIT_CONFIG_KEY_BACKUP_TOKEN`), and globs have no digit class.
  */
-export const DEFAULT_KEEP: readonly string[] = ["TOKENIZERS_PARALLELISM", "GIT_CONFIG_KEY_*"];
+const GIT_CONFIG_KEY = /^GIT_CONFIG_KEY_[0-9]+$/u;
 
 const GLOB = /^[A-Za-z0-9_*?]+$/u;
 const OFF = new Set(["0", "false", "off", "no"]);
@@ -56,7 +59,7 @@ export function envPolicy(env: NodeJS.ProcessEnv = process.env): EnvPolicy {
 	if (!OFF.has(value) && !ON.has(value)) problems.push(`PI_DURABLE_ENV_SCRUB: "${raw}" is not 0 or 1, so secrets stay scrubbed`);
 	return {
 		enabled: !OFF.has(value),
-		keep: [...DEFAULT_KEEP.map(globPattern), ...globList("PI_DURABLE_ENV_KEEP", env.PI_DURABLE_ENV_KEEP, problems)],
+		keep: [...DEFAULT_KEEP.map(globPattern), GIT_CONFIG_KEY, ...globList("PI_DURABLE_ENV_KEEP", env.PI_DURABLE_ENV_KEEP, problems)],
 		exclude: [...DEFAULT_EXCLUDE.map(globPattern), ...globList("PI_DURABLE_ENV_EXCLUDE", env.PI_DURABLE_ENV_EXCLUDE, problems)],
 		problems,
 	};
@@ -97,6 +100,24 @@ export function gitDefaultsPolicy(env: NodeJS.ProcessEnv = process.env): GitDefa
 	return { enabled: !OFF.has(value), problems };
 }
 
+/** The largest count git takes (it refuses more than INT_MAX entries). */
+const GIT_CONFIG_COUNT_MAX = 2147483647;
+
+/**
+ * `GIT_CONFIG_COUNT` read as git reads it (`strtoul(value, &end, 10)`, then an error unless `end` is the string's end
+ * and the count at most INT_MAX): leading whitespace and one sign may precede the decimal digits, nothing may follow
+ * them, an empty or absent value is 0, and a negative one wraps past INT_MAX unless it is zero. `undefined` where git
+ * refuses to start: it fails on that count with or without entries appended, so nothing is repaired.
+ */
+export function gitConfigCount(value: string | undefined): number | undefined {
+	if (value === undefined || value === "") return 0;
+	const match = /^[ \t\n\v\f\r]*([+-]?)0*([0-9]{0,10})$/u.exec(value);
+	if (match === null || !/[0-9]$/u.test(value)) return undefined;
+	const count = Number(match[2] || "0");
+	if (count > GIT_CONFIG_COUNT_MAX || (match[1] === "-" && count !== 0)) return undefined;
+	return count;
+}
+
 /**
  * `env` with the git defaults of an agent's commands (a copy; `env` itself when the knob is off).
  *
@@ -104,15 +125,21 @@ export function gitDefaultsPolicy(env: NodeJS.ProcessEnv = process.env): GitDefa
  * others' ref updates ("cannot lock ref"), and `git <command> --help` opens man's pager, which hangs a run nobody
  * watches. Config goes through `GIT_CONFIG_COUNT`, which needs no file and which a repository's own config cannot undo
  * (`git -c` still can). Its entries append after the ones `env` already counts, so a caller's own stay; a count git
- * cannot read is left alone (git refuses to start on it either way). The pagers replace the user's: no one reads these
- * commands live.
+ * would refuse ({@link gitConfigCount}) is left alone. The pagers replace the user's (no one reads these commands live),
+ * except those named in `own`: a caller that asked for a pager by name gets it.
  */
-export function withGitDefaults(env: NodeJS.ProcessEnv, policy: GitDefaultsPolicy = gitDefaultsPolicy()): NodeJS.ProcessEnv {
+export function withGitDefaults(
+	env: NodeJS.ProcessEnv,
+	policy: GitDefaultsPolicy = gitDefaultsPolicy(),
+	own: NodeJS.ProcessEnv = {},
+): NodeJS.ProcessEnv {
 	if (!policy.enabled) return env;
-	const out: NodeJS.ProcessEnv = { ...env, ...PAGER_DEFAULTS };
-	const raw = env.GIT_CONFIG_COUNT?.trim() ?? "";
-	if (raw !== "" && !/^\d+$/u.test(raw)) return out;
-	const start = raw === "" ? 0 : Number(raw);
+	const out: NodeJS.ProcessEnv = { ...env };
+	for (const [name, value] of Object.entries(PAGER_DEFAULTS)) {
+		if (own[name] === undefined) out[name] = value;
+	}
+	const start = gitConfigCount(env.GIT_CONFIG_COUNT);
+	if (start === undefined || start + GIT_CONFIG_DEFAULTS.length > GIT_CONFIG_COUNT_MAX) return out;
 	GIT_CONFIG_DEFAULTS.forEach(([name, value], offset) => {
 		out[`GIT_CONFIG_KEY_${start + offset}`] = name;
 		out[`GIT_CONFIG_VALUE_${start + offset}`] = value;
@@ -123,19 +150,24 @@ export function withGitDefaults(env: NodeJS.ProcessEnv, policy: GitDefaultsPolic
 
 /**
  * {@link withGitDefaults} for a command that starts in an environment pi-durable does not hold (a Rex pane in the
- * user's login shell, whose own `GIT_CONFIG_COUNT` it cannot see): bash that appends to that shell's count. One line,
- * ending in `; `, so the command it precedes keeps its line numbers.
+ * user's login shell, whose own `GIT_CONFIG_COUNT` it cannot see): bash that appends to that shell's count, read by the
+ * rule of {@link gitConfigCount} (the same regular expression, in bash's ERE from a variable, since quoted characters in
+ * a `=~` bracket expression would let a backslash in). One line, ending in `; `, so the command it precedes keeps its
+ * line numbers.
  */
 export function gitDefaultsPrelude(policy: GitDefaultsPolicy = gitDefaultsPolicy()): string {
 	if (!policy.enabled) return "";
 	const entries = GIT_CONFIG_DEFAULTS.map(
 		([name, value], offset) => `export "GIT_CONFIG_KEY_$((__pd_n+${offset}))=${name}" "GIT_CONFIG_VALUE_$((__pd_n+${offset}))=${value}"`,
 	);
+	const last = GIT_CONFIG_COUNT_MAX - GIT_CONFIG_DEFAULTS.length;
 	return `${[
 		`export ${Object.entries(PAGER_DEFAULTS).map(([name, value]) => `${name}=${value}`).join(" ")}`,
-		`__pd_n="\${GIT_CONFIG_COUNT:-0}"`,
-		`case $__pd_n in *[!0-9]*) ;; *) __pd_n=$((10#$__pd_n)); ${entries.join("; ")}; export GIT_CONFIG_COUNT=$((__pd_n+${GIT_CONFIG_DEFAULTS.length}));; esac`,
-		"unset __pd_n",
+		`__pd_n= __pd_re=$'^[ \\t\\n\\v\\f\\r]*([+-]?)0*([0-9]{0,10})$'`,
+		`if [[ -z \${GIT_CONFIG_COUNT-} ]]; then __pd_n=0`,
+		`elif [[ $GIT_CONFIG_COUNT =~ $__pd_re && $GIT_CONFIG_COUNT == *[0-9] ]]; then __pd_n=$((10#\${BASH_REMATCH[2]:-0})); if [[ \${BASH_REMATCH[1]} == - && $__pd_n != 0 ]]; then __pd_n=; fi; fi`,
+		`if [[ -n $__pd_n ]] && (( __pd_n <= ${last} )); then ${entries.join("; ")}; export GIT_CONFIG_COUNT=$((__pd_n+${GIT_CONFIG_DEFAULTS.length})); fi`,
+		"unset __pd_n __pd_re",
 	].join("; ")}; `;
 }
 
@@ -211,7 +243,7 @@ export class ScrubbedExecutionEnv extends NodeExecutionEnv {
 		if (!scrub && !git) return super.exec(command, options, context);
 		const base: NodeJS.ProcessEnv = scrub ? scrubbedEnv() : process.env;
 		const merged = { ...base, ...options?.env };
-		const env = git ? withGitDefaults(merged, defaults) : merged;
+		const env = git ? withGitDefaults(merged, defaults, options?.env) : merged;
 		return super.exec(command, { ...options, inheritEnv: false, env: definedOnly(env) }, context);
 	}
 }
