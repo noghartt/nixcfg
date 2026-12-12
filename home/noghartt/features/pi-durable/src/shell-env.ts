@@ -1,6 +1,7 @@
 // What commands the model (or the user's `!`) runs on this machine see of pi-durable's environment: everything but the
 // variables that look like secrets. pi-durable starts from an interactive shell that exports API keys
-// (`features/cli/secrets-env.nix`); a model's `env` or `printenv` must not read them back into a transcript.
+// (`features/cli/secrets-env.nix`); a model's `env` or `printenv` must not read them back into a transcript. The commands
+// run for agents also start with git defaults for unattended work (`withGitDefaults`).
 
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -77,18 +78,79 @@ export function scrubbedEnv(env: NodeJS.ProcessEnv = process.env, policy: EnvPol
 	return kept;
 }
 
+const GIT_CONFIG_DEFAULTS: ReadonlyArray<readonly [name: string, value: string]> = [
+	["gc.auto", "0"],
+	["maintenance.auto", "false"],
+];
+/** What `git`, and `man` for `git <command> --help`, would otherwise page through: a keypress nobody gives. */
+const PAGER_DEFAULTS: Readonly<Record<string, string>> = { GIT_PAGER: "cat", PAGER: "cat", MANPAGER: "cat" };
+
+/** Whether the commands run for agents get git's defaults, as the knob sets it now; `problems` are unclear values (warned at startup). */
+export type GitDefaultsPolicy = { readonly enabled: boolean; readonly problems: readonly string[] };
+
+/** `PI_DURABLE_GIT_DEFAULTS=0` turns {@link withGitDefaults} off; an unclear value keeps it on, as the scrub switch does. */
+export function gitDefaultsPolicy(env: NodeJS.ProcessEnv = process.env): GitDefaultsPolicy {
+	const raw = env.PI_DURABLE_GIT_DEFAULTS;
+	const value = raw?.trim().toLowerCase() ?? "";
+	const problems: string[] = [];
+	if (!OFF.has(value) && !ON.has(value)) problems.push(`PI_DURABLE_GIT_DEFAULTS: "${raw}" is not 0 or 1, so the git defaults stay on`);
+	return { enabled: !OFF.has(value), problems };
+}
+
+/**
+ * `env` with the git defaults of an agent's commands (a copy; `env` itself when the knob is off).
+ *
+ * Subagent worktrees share one object store, so the automatic gc or maintenance one worktree's git starts races the
+ * others' ref updates ("cannot lock ref"), and `git <command> --help` opens man's pager, which hangs a run nobody
+ * watches. Config goes through `GIT_CONFIG_COUNT`, which needs no file and which a repository's own config cannot undo
+ * (`git -c` still can). Its entries append after the ones `env` already counts, so a caller's own stay; a count git
+ * cannot read is left alone (git refuses to start on it either way). The pagers replace the user's: no one reads these
+ * commands live.
+ */
+export function withGitDefaults(env: NodeJS.ProcessEnv, policy: GitDefaultsPolicy = gitDefaultsPolicy()): NodeJS.ProcessEnv {
+	if (!policy.enabled) return env;
+	const out: NodeJS.ProcessEnv = { ...env, ...PAGER_DEFAULTS };
+	const raw = env.GIT_CONFIG_COUNT?.trim() ?? "";
+	if (raw !== "" && !/^\d+$/u.test(raw)) return out;
+	const start = raw === "" ? 0 : Number(raw);
+	GIT_CONFIG_DEFAULTS.forEach(([name, value], offset) => {
+		out[`GIT_CONFIG_KEY_${start + offset}`] = name;
+		out[`GIT_CONFIG_VALUE_${start + offset}`] = value;
+	});
+	out.GIT_CONFIG_COUNT = String(start + GIT_CONFIG_DEFAULTS.length);
+	return out;
+}
+
+/**
+ * {@link withGitDefaults} for a command that starts in an environment pi-durable does not hold (a Rex pane in the
+ * user's login shell, whose own `GIT_CONFIG_COUNT` it cannot see): bash that appends to that shell's count. One line,
+ * ending in `; `, so the command it precedes keeps its line numbers.
+ */
+export function gitDefaultsPrelude(policy: GitDefaultsPolicy = gitDefaultsPolicy()): string {
+	if (!policy.enabled) return "";
+	const entries = GIT_CONFIG_DEFAULTS.map(
+		([name, value], offset) => `export "GIT_CONFIG_KEY_$((__pd_n+${offset}))=${name}" "GIT_CONFIG_VALUE_$((__pd_n+${offset}))=${value}"`,
+	);
+	return `${[
+		`export ${Object.entries(PAGER_DEFAULTS).map(([name, value]) => `${name}=${value}`).join(" ")}`,
+		`__pd_n="\${GIT_CONFIG_COUNT:-0}"`,
+		`case $__pd_n in *[!0-9]*) ;; *) __pd_n=$((10#$__pd_n)); ${entries.join("; ")}; export GIT_CONFIG_COUNT=$((__pd_n+${GIT_CONFIG_DEFAULTS.length}));; esac`,
+		"unset __pd_n",
+	].join("; ")}; `;
+}
+
 /**
  * The whole environment of a program pi-durable starts itself for a conversation (git for worktrees and sandboxes,
  * Chrome, `gh`, Rex): the scrubbed one, plus the `credentials` that program authenticates with, by name, from this
- * process. Git in particular runs the repository's hooks, which the model can write.
+ * process, and the git defaults. Git in particular runs the repository's hooks, which the model can write.
  */
 export function helperEnv(credentials: readonly string[] = []): NodeJS.ProcessEnv {
-	if (!envPolicy().enabled) return process.env;
+	if (!envPolicy().enabled) return withGitDefaults(process.env);
 	const env: NodeJS.ProcessEnv = scrubbedEnv();
 	for (const name of credentials) {
 		if (process.env[name] !== undefined) env[name] = process.env[name];
 	}
-	return env;
+	return withGitDefaults(env);
 }
 
 function isExecutableFile(path: string): boolean {
@@ -116,10 +178,25 @@ export function resolveShell(setting: string | undefined, path: string | undefin
 	return undefined;
 }
 
+const USER_COMMANDS = new WeakSet<object>();
+
+/**
+ * Marks the options of a command the user typed (`!`), which {@link ScrubbedExecutionEnv} scrubs like the model's but
+ * leaves the git defaults off: it is the user's own, with the user's pager and git config. The same object, so it can
+ * go straight into `exec`.
+ */
+export function userCommand<T extends ShellExecOptions>(options: T): T {
+	USER_COMMANDS.add(options);
+	return options;
+}
+
 /**
  * The local environment of the model's tools and `!` commands: `exec` starts from the scrubbed environment instead of
  * all of `process.env`, computed at each call, with the call's own `env` on top (a caller asking for a variable gets
- * it). A caller that already asked for `inheritEnv: false` built its own environment and is left alone.
+ * it); the model's commands, not the user's ({@link userCommand}), then get {@link withGitDefaults}, after the call's own
+ * `env` so its `GIT_CONFIG_COUNT` is counted. A caller that already asked for `inheritEnv: false` built its own
+ * environment and is left alone. With the scrub off, the environment is `process.env` and the call's, which is what
+ * `inheritEnv` would have started it with (pi-durable sets no `shellEnv`).
  */
 export class ScrubbedExecutionEnv extends NodeExecutionEnv {
 	override exec(
@@ -127,7 +204,18 @@ export class ScrubbedExecutionEnv extends NodeExecutionEnv {
 		options: ShellExecOptions | undefined,
 		context: Context,
 	): Promise<Result<ShellExecResult, ExecutionError>> {
-		if (options?.inheritEnv === false || !envPolicy().enabled) return super.exec(command, options, context);
-		return super.exec(command, { ...options, inheritEnv: false, env: { ...scrubbedEnv(), ...options?.env } }, context);
+		if (options?.inheritEnv === false) return super.exec(command, options, context);
+		const scrub = envPolicy().enabled;
+		const defaults = gitDefaultsPolicy();
+		const git = defaults.enabled && !(options !== undefined && USER_COMMANDS.has(options));
+		if (!scrub && !git) return super.exec(command, options, context);
+		const base: NodeJS.ProcessEnv = scrub ? scrubbedEnv() : process.env;
+		const merged = { ...base, ...options?.env };
+		const env = git ? withGitDefaults(merged, defaults) : merged;
+		return super.exec(command, { ...options, inheritEnv: false, env: definedOnly(env) }, context);
 	}
+}
+
+function definedOnly(env: NodeJS.ProcessEnv): Record<string, string> {
+	return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }

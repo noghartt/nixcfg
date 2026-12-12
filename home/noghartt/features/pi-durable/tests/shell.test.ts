@@ -157,6 +157,23 @@ test("the command sees the scrubbed environment, runs in the conversation's dire
 	}
 });
 
+test("the user's own command keeps its pager and git config, which the model's commands do not", async () => {
+	const before = { PAGER: process.env.PAGER, GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT };
+	process.env.PAGER = "less -R";
+	delete process.env.GIT_CONFIG_COUNT;
+	const h = await session();
+	try {
+		const data = await h.shells.run(h.root, `printf '%s|%s' "$PAGER" "\${GIT_CONFIG_COUNT-unset}"`, false);
+		assert.equal(data!.output, "less -R|unset");
+	} finally {
+		for (const [name, value] of Object.entries(before)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		await h.close();
+	}
+});
+
 test("a non-zero exit is shown and recorded; an aborted command is reported as cancelled", async () => {
 	const h = await session();
 	try {

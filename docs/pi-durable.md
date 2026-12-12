@@ -204,7 +204,7 @@ next model request without starting a run, and `!!command` runs it without addin
 prompt. pi's `shellCommandPrefix` setting is joined to the command with a newline (the entry keeps the command as
 typed). It runs through the shown conversation's `ExecutionEnv`, as the model's bash does: in its worktree, in its own
 or the session's sandbox (one still being made is waited for, a failed one runs nothing), else locally with the
-scrubbed environment (Secrets in commands, under Tools). It is the user's own command, so profiles do not filter it;
+scrubbed environment, without the git defaults (Secrets in commands, under Tools). It is the user's own command, so profiles do not filter it;
 pi's `PI_*` session variables are not set for it, as in pi.
 
 - Display: a prompt starting with `!` gets pi's bash-mode border. The output streams into pi's bash card
@@ -1349,12 +1349,38 @@ set at runtime counts.
   `!` pass none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
   credentials here, for its API calls.
 
+**Git defaults in agents' commands** (`src/shell-env.ts`, `withGitDefaults`): the commands pi-durable runs for agents
+start with `gc.auto=0` and `maintenance.auto=false` and with `GIT_PAGER`, `PAGER` and `MANPAGER` set to `cat`. Subagent
+worktrees share one object store, so the automatic gc one worktree's git started raced the other workers' ref updates
+("cannot lock ref": 52 of 100 workers in one week), and `git <command> --help` opened man's pager, which hung a run nobody
+watched; parents had repeated "run git with `-c gc.auto=0 -c maintenance.auto=false`, `GIT_PAGER=cat`, never `--help`" in
+nearly every task. Nobody reads these commands live, so the pagers replace the user's.
+
+- Where: the model's `bash` (`ScrubbedExecutionEnv`, after the scrub and the call's own `env`, also with the scrub off);
+  `watch` command watchers, hidden (`helperEnv`) and in a Rex pane (with the scrub on, the pane's `env -i` list is
+  `helperEnv`'s; with it off the pane runs in Rex's login shell, so the command starts with a one-line bash prelude,
+  `gitDefaultsPrelude`, that appends to that shell's own count); and `helperEnv` itself, which is git and `git twig`
+  for subagent worktrees, sandbox seeding and pull-back, and the other helpers (Chrome, `gh`, Rex), where it does no harm.
+  Not: the user's `!` commands (`ShellCommands` marks its options with `userCommand`; they keep the user's pager and git
+  config), user hooks, MCP stdio servers, `agy`, pi-durable's own process, and sbx sandboxes (a VM's environment is its
+  own; the local variables do not reach it).
+- How: config goes through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, which needs no file and which
+  a repository's own config cannot undo (`git -c` still can). The entries append after the ones the environment already
+  counts (the call's own `env` included), so indexes stay contiguous; a count git cannot read is left alone, since git
+  refuses to start on it with or without these. The key names pass the scrub (`GIT_CONFIG_KEY_*` is in the keep list), and the
+  defaults are added after it anyway.
+- Knob: `PI_DURABLE_GIT_DEFAULTS=0` turns it off (parsed like `PI_DURABLE_ENV_SCRUB`: `0`/`false`/`off`/`no` off, empty,
+  `1`/`true`/`on`/`yes` on; an unclear value is a startup warning and keeps it on). It is read at each command.
+
 The scrub keeps values out of commands' environments, not out of reach: a command can still print a dotfile that holds
 a key. Tests (`tests/shell-env.test.ts`): the policy and knobs (malformed values reported), the local environment per
 call (a caller's own `env`, `inheritEnv: false` left alone, a knob set at runtime), and through a Harness the model's
 bash and a `watch` command not seeing a secret while a kept one shows, `PI_DURABLE_ENV_KEEP` and the opt-out; git hooks
-seeing none while a subagent's worktree is made and removed (with `GIT_CONFIG_COUNT` in the environment), and the shell
-resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
+seeing none while a subagent's worktree is made and removed (with `GIT_CONFIG_COUNT` in the environment), the git
+defaults (`withGitDefaults` and its knob; through the model's bash in a repository, `git config --get` printing `0` and
+`false`; an existing counted entry kept with the new ones after it; the call's own `env` counted; `userCommand` and
+`inheritEnv: false` left alone; `helperEnv`, a `watch` command and, in `tests/watch.test.ts`, a Rex pane with the scrub
+on and off; the bash prelude; `tests/shell.test.ts` for `!`), and the shell resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
 `tests/mcp.test.ts` a stdio server's environment (no secret, a kept one, a configured `${VAR}`).
 
 **Long results** (`src/spill.ts`): the Harness cuts every tool result to 2000 lines / 50 KB and
@@ -1390,7 +1416,8 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   so the user watches it live and reads it afterwards. While the scrub is on it starts as
   `--shell=none -- /usr/bin/env -i <the scrubbed env> bash -c <command>`, the environment of a
   hidden watcher with nothing secret on the command line (and so no REX_BLOCK of its own); with the
-  scrub off it gets Rex's login-shell environment like the user's panes. A finished pane of an
+  scrub off it gets Rex's login-shell environment like the user's panes. Either way it has the git defaults (Secrets in
+  commands: in the `env -i` list, or as a prelude of the command's bash). A finished pane of an
   earlier watcher with the same name is closed first, so a rerun replaces its tab. `rex wait --json`
   gives the exit (its `exit_code`, or `error` such as a signal; `rex wait`'s own exit code is not
   the job's), retried a few times while the pane is still there and Rex fails to answer. The

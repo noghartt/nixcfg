@@ -12,6 +12,7 @@ import { BashExecutionComponent, convertToLlm, DEFAULT_MAX_BYTES, DEFAULT_MAX_LI
 import type { BashExecutionMessage } from "#pi/core/messages.js";
 import { splitIncompleteAnsiSuffix, stripAnsi } from "#pi/utils/ansi.js";
 import { sanitizeBinaryOutput } from "#pi/utils/shell.js";
+import { userCommand } from "./shell-env.ts";
 
 /** The entry a `!` or `!!` command writes once it has ended. */
 export const SHELL_KIND = "pi-durable.shell";
@@ -272,14 +273,15 @@ export class ShellCommands {
 		const prefix = this.#host.prefix();
 		const result = await env.exec(
 			prefix ? `${prefix}\n${run.command}` : run.command,
-			{
+			// The user's own command: it runs without the git defaults the model's commands get (src/shell-env.ts).
+			userCommand({
 				onOutput: (text, _context, info) => {
 					run.tail.push(text, info.stream);
 					this.#changed();
 				},
 				// The bash tool's thresholds: past them the environment keeps the complete output in a file.
 				spill: { afterBytes: DEFAULT_MAX_BYTES, afterLines: DEFAULT_MAX_LINES },
-			},
+			}),
 			context,
 		);
 		run.tail.flush();

@@ -1,6 +1,7 @@
 // Secrets stay out of model-run commands: the bash tool's local environment and `watch` commands start without the
-// variables that look like secrets, with the PI_DURABLE_ENV_* knobs. A Harness with the coding tools on ExecutionEnvs and
-// a faux model that calls bash and watch. No network: package.nix runs this in the install check.
+// variables that look like secrets, with the PI_DURABLE_ENV_* knobs; the same commands, and the helpers' git, start with
+// git's unattended defaults (no automatic gc, no pagers), with PI_DURABLE_GIT_DEFAULTS. A Harness with the coding tools
+// on ExecutionEnvs and a faux model that calls bash and watch. No network: package.nix runs this in the install check.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,7 +16,18 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { ExecutionEnvs } from "./harness-setup.ts";
-import { envPolicy, isScrubbed, resolveShell, ScrubbedExecutionEnv, scrubbedEnv } from "./shell-env.ts";
+import {
+	envPolicy,
+	gitDefaultsPolicy,
+	gitDefaultsPrelude,
+	helperEnv,
+	isScrubbed,
+	resolveShell,
+	ScrubbedExecutionEnv,
+	scrubbedEnv,
+	userCommand,
+	withGitDefaults,
+} from "./shell-env.ts";
 import { REPORT_KIND } from "./state.ts";
 import { createWatchExtension } from "./watch.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
@@ -24,9 +36,25 @@ const context = BACKGROUND_CONTEXT;
 const KNOBS = ["PI_DURABLE_ENV_SCRUB", "PI_DURABLE_ENV_KEEP", "PI_DURABLE_ENV_EXCLUDE", "PD_TEST_API_KEY", "PD_TEST_VISIBLE", "PD_TEST_KEPT_TOKEN"];
 const PROBE = `printf '%s|%s' "\${PD_TEST_API_KEY-unset}" "\${PD_TEST_VISIBLE-unset}"`;
 
+const restores: Array<() => void> = [];
+
 afterEach(() => {
 	for (const name of KNOBS) delete process.env[name];
+	while (restores.length > 0) restores.pop()!();
 });
+
+/** Set (or, with undefined, unset) variables of this process until the test ends. */
+function setEnv(vars: Record<string, string | undefined>): void {
+	for (const [name, value] of Object.entries(vars)) {
+		const before = process.env[name];
+		restores.push(() => (before === undefined ? delete process.env[name] : (process.env[name] = before)));
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
+}
+
+/** No git config of this machine decides what a test asks git. */
+const ISOLATED_GIT = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", PI_DURABLE_GIT_DEFAULTS: undefined };
 
 function secrets(): void {
 	process.env.PD_TEST_API_KEY = "s3cret";
@@ -64,9 +92,11 @@ test("the knobs: keep wins, exclude adds, 0 turns it off, malformed values are i
 });
 
 /** Run a command on the scrubbed local environment and return its output. */
-async function run(env: ScrubbedExecutionEnv, command: string, options: { env?: Record<string, string>; inheritEnv?: boolean } = {}) {
+async function run(env: ScrubbedExecutionEnv, command: string, options: { env?: Record<string, string>; inheritEnv?: boolean; user?: boolean } = {}) {
 	let output = "";
-	const result = await env.exec(command, { ...options, onOutput: (text) => (output += text) }, context);
+	const { user, ...rest } = options;
+	const exec = { ...rest, onOutput: (text: string) => (output += text) };
+	const result = await env.exec(command, user ? userCommand(exec) : exec, context);
 	assert.ok(result.ok);
 	return output;
 }
@@ -215,4 +245,143 @@ test("the shell is pi's shellPath, else /bin/bash, else the first executable bas
 	getOrThrow(await envs.local(top).exec("true", { onOutput: (text) => (output += text) }, context));
 	assert.equal(output.trim(), "fake bash -c true");
 	await envs.cleanup(context);
+});
+
+test("the git defaults: config entries append after the counted ones, pagers are replaced, the knob turns them off, unclear values are reported", () => {
+	const plain = withGitDefaults({ PATH: "/bin" }, { enabled: true, problems: [] });
+	assert.deepEqual(plain, {
+		PATH: "/bin",
+		GIT_PAGER: "cat",
+		PAGER: "cat",
+		MANPAGER: "cat",
+		GIT_CONFIG_COUNT: "2",
+		GIT_CONFIG_KEY_0: "gc.auto",
+		GIT_CONFIG_VALUE_0: "0",
+		GIT_CONFIG_KEY_1: "maintenance.auto",
+		GIT_CONFIG_VALUE_1: "false",
+	});
+	const counted = withGitDefaults(
+		{ GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "a.b", GIT_CONFIG_VALUE_0: "1", GIT_CONFIG_KEY_1: "c.d", GIT_CONFIG_VALUE_1: "2", PAGER: "less" },
+		{ enabled: true, problems: [] },
+	);
+	assert.equal(counted.GIT_CONFIG_COUNT, "4");
+	assert.deepEqual([counted.GIT_CONFIG_KEY_0, counted.GIT_CONFIG_KEY_1, counted.GIT_CONFIG_KEY_2, counted.GIT_CONFIG_KEY_3], ["a.b", "c.d", "gc.auto", "maintenance.auto"]);
+	assert.deepEqual([counted.GIT_CONFIG_VALUE_0, counted.GIT_CONFIG_VALUE_1, counted.GIT_CONFIG_VALUE_2, counted.GIT_CONFIG_VALUE_3], ["1", "2", "0", "false"]);
+	assert.equal(counted.PAGER, "cat", "the user's pager is replaced");
+	// A count git cannot read stays as it is (git refuses it with or without these entries); the pagers still apply.
+	const bogus = withGitDefaults({ GIT_CONFIG_COUNT: "many" }, { enabled: true, problems: [] });
+	assert.equal(bogus.GIT_CONFIG_COUNT, "many");
+	assert.equal(bogus.GIT_CONFIG_KEY_0, undefined);
+	assert.equal(bogus.GIT_PAGER, "cat");
+	const input = { PAGER: "less" };
+	assert.equal(withGitDefaults(input, { enabled: false, problems: [] }), input, "off: the environment itself");
+	assert.equal(gitDefaultsPolicy({}).enabled, true);
+	for (const off of ["0", "false", "off", "no", " OFF "]) assert.equal(gitDefaultsPolicy({ PI_DURABLE_GIT_DEFAULTS: off }).enabled, false, off);
+	for (const on of ["", "1", "true", "on", "yes"]) assert.deepEqual(gitDefaultsPolicy({ PI_DURABLE_GIT_DEFAULTS: on }), { enabled: true, problems: [] }, on);
+	const unclear = gitDefaultsPolicy({ PI_DURABLE_GIT_DEFAULTS: "maybe" });
+	assert.equal(unclear.enabled, true, "an unclear value keeps them on");
+	assert.match(unclear.problems.join("\n"), /PI_DURABLE_GIT_DEFAULTS.*maybe/u);
+});
+
+test("the local environment gives the model's commands the git defaults after the call's own config, and the user's own commands none", async () => {
+	setEnv({ ...ISOLATED_GIT, PAGER: "less", GIT_PAGER: "less -R", MANPAGER: "most" });
+	const env = new ScrubbedExecutionEnv({ cwd: tmpdir() });
+	const probe = `printf '%s|%s|%s|%s' "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$(git config --get pi-durable.mine)" "$GIT_PAGER/$PAGER/$MANPAGER"`;
+	const mine = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "pi-durable.mine", GIT_CONFIG_VALUE_0: "yes" };
+	assert.equal(await run(env, probe), "0|false||cat/cat/cat");
+	assert.equal(await run(env, probe, { env: mine }), "0|false|yes|cat/cat/cat", "the call's entries stay, the defaults follow them");
+	assert.equal(await run(env, probe, { env: mine, user: true }), "||yes|less -R/less/most", "a `!` command keeps the user's pager and config");
+	assert.equal(await run(env, probe, { env: mine, inheritEnv: false }), "||yes|//", "a caller that built its own environment is left alone");
+	setEnv({ PI_DURABLE_GIT_DEFAULTS: "0" });
+	assert.equal(await run(env, probe), "|||less -R/less/most", "the knob, read at each call");
+	setEnv({ PI_DURABLE_GIT_DEFAULTS: "1", PI_DURABLE_ENV_SCRUB: "0", PD_TEST_API_KEY: "s3cret" });
+	assert.equal(await run(env, `${probe}; printf '|%s' "$PD_TEST_API_KEY"`), "0|false||cat/cat/cat|s3cret", "with the scrub off the defaults still apply");
+	await env.cleanup(context);
+});
+
+test("the model's bash, in a repository, runs git with no automatic gc or maintenance and no pager", async () => {
+	setEnv(ISOLATED_GIT);
+	const command = `git init -q repo && cd repo && printf '%s|%s|%s' "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$GIT_PAGER/$PAGER/$MANPAGER"`;
+	const h = await session([call("bash", { command })]);
+	try {
+		await (await h.root.submit({ type: "input", content: "probe" }, context)).wait(context);
+		assert.match(await bashOutput(await h.entries()), /0\|false\|cat\/cat\/cat/u);
+	} finally {
+		await h.close();
+	}
+});
+
+test("the model's bash counts GIT_CONFIG_COUNT entries already in the environment, and PI_DURABLE_GIT_DEFAULTS=0 leaves git as it was", async () => {
+	setEnv({ ...ISOLATED_GIT, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "pi-durable.mine", GIT_CONFIG_VALUE_0: "yes", PAGER: "less" });
+	const command = `printf '%s|%s|%s|%s|%s' "$(git config --get pi-durable.mine)" "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$GIT_CONFIG_COUNT" "$PAGER"`;
+	const on = await session([call("bash", { command })]);
+	try {
+		await (await on.root.submit({ type: "input", content: "probe" }, context)).wait(context);
+		assert.match(await bashOutput(await on.entries()), /yes\|0\|false\|3\|cat/u);
+	} finally {
+		await on.close();
+	}
+	setEnv({ PI_DURABLE_GIT_DEFAULTS: "0" });
+	const off = await session([call("bash", { command })]);
+	try {
+		await (await off.root.submit({ type: "input", content: "probe" }, context)).wait(context);
+		assert.match(await bashOutput(await off.entries()), /yes\|\|\|1\|less/u, "the knob");
+	} finally {
+		await off.close();
+	}
+});
+
+test("helperEnv carries the git defaults, with the scrub on or off and the knob off", () => {
+	setEnv({ ...ISOLATED_GIT, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "pi-durable.mine", GIT_CONFIG_VALUE_0: "yes", PAGER: "less", PD_TEST_API_KEY: "s3cret" });
+	const scrubbed = helperEnv();
+	assert.equal(scrubbed.GIT_CONFIG_COUNT, "3");
+	assert.deepEqual([scrubbed.GIT_CONFIG_KEY_0, scrubbed.GIT_CONFIG_KEY_1, scrubbed.GIT_CONFIG_KEY_2], ["pi-durable.mine", "gc.auto", "maintenance.auto"]);
+	assert.equal(scrubbed.PAGER, "cat");
+	assert.equal(scrubbed.PD_TEST_API_KEY, undefined);
+	// The programs it starts are git itself: it reads these as config.
+	const config = (name: string) => execFileSync("git", ["config", "--get", name], { env: scrubbed, encoding: "utf8" }).trim();
+	assert.deepEqual([config("pi-durable.mine"), config("gc.auto"), config("maintenance.auto")], ["yes", "0", "false"]);
+	setEnv({ PI_DURABLE_ENV_SCRUB: "0" });
+	const unscrubbed = helperEnv();
+	assert.equal(unscrubbed.GIT_CONFIG_COUNT, "3");
+	assert.equal(unscrubbed.PD_TEST_API_KEY, "s3cret");
+	assert.equal(process.env.GIT_CONFIG_COUNT, "1", "this process's own environment is not changed");
+	setEnv({ PI_DURABLE_GIT_DEFAULTS: "0" });
+	assert.equal(helperEnv(), process.env, "off: what it was");
+	assert.equal(helperEnv().PAGER, "less");
+});
+
+test("a watch command starts with the git defaults", async () => {
+	setEnv(ISOLATED_GIT);
+	const probe = `printf '%s|%s|%s' "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$GIT_PAGER/$PAGER/$MANPAGER"`;
+	const h = await session([call("watch", { kind: "command", name: "probe", command: probe })]);
+	try {
+		await (await h.root.submit({ type: "input", content: "watch it" }, context)).wait(context);
+		let report: string | undefined;
+		for (let attempt = 0; attempt < 200 && report === undefined; attempt++) {
+			report = (await h.entries())
+				.filter((entry) => entry.kind === REPORT_KIND)
+				.map((entry) => (entry.data as { text: string }).text)
+				.find((text) => text.includes("exited"));
+			if (report === undefined) await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		assert.ok(report !== undefined, "the watcher reported the exit");
+		assert.match(report, /0\|false\|cat\/cat\/cat/u);
+	} finally {
+		await h.close();
+	}
+});
+
+test("the prelude of a command in someone else's shell appends to that shell's own count, and leaves an unreadable one alone", () => {
+	const probe = 'printf "%s|%s|%s|%s|%s|%s" "$(git config --get pi-durable.mine)" "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$GIT_CONFIG_COUNT" "$PAGER" "${__pd_n-gone}"';
+	const base = { PATH: process.env.PATH ?? "", HOME: tmpdir(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+	const run = (script: string, env: Record<string, string>) => execFileSync("bash", ["-c", script], { env: { ...base, ...env }, encoding: "utf8" });
+	const prelude = gitDefaultsPrelude({ enabled: true, problems: [] });
+	assert.ok(!prelude.includes("\n"), "one line: the command after it keeps its line numbers");
+	assert.equal(run(prelude + probe, {}), "|0|false|2|cat|gone");
+	const mine = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "pi-durable.mine", GIT_CONFIG_VALUE_0: "yes", PAGER: "less" };
+	assert.equal(run(prelude + probe, mine), "yes|0|false|3|cat|gone");
+	assert.equal(run(prelude + probe, { ...mine, GIT_CONFIG_COUNT: "01" }), "yes|0|false|3|cat|gone", "a leading zero is still a decimal count");
+	assert.match(run(prelude + 'printf "%s|%s" "$GIT_CONFIG_COUNT" "$PAGER"', { GIT_CONFIG_COUNT: "many" }), /^many\|cat$/u);
+	assert.equal(gitDefaultsPrelude({ enabled: false, problems: [] }), "");
 });

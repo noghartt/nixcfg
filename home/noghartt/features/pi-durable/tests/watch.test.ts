@@ -16,7 +16,21 @@ import { REPORT_KIND } from "./state.ts";
 import { createWatchExtension, resumeAt, watcherOutput } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
-const KNOBS = ["PI_DURABLE_REX", "PI_DURABLE_WATCH_LOGS", "REX_BLOCK", "REX_SESSION", "PD_TEST_API_KEY", "PD_TEST_VISIBLE"];
+const KNOBS = [
+	"PI_DURABLE_REX",
+	"PI_DURABLE_WATCH_LOGS",
+	"PI_DURABLE_ENV_SCRUB",
+	"PI_DURABLE_GIT_DEFAULTS",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_NOSYSTEM",
+	"GIT_CONFIG_COUNT",
+	"GIT_CONFIG_KEY_0",
+	"GIT_CONFIG_VALUE_0",
+	"REX_BLOCK",
+	"REX_SESSION",
+	"PD_TEST_API_KEY",
+	"PD_TEST_VISIBLE",
+];
 
 afterEach(() => {
 	for (const name of KNOBS) delete process.env[name];
@@ -100,6 +114,30 @@ test("a pane watcher runs its command in a Rex tab of this session and reports m
 	assert.match(exit, /exited with code 3 in its Rex tab "tests" \(pane block:b1, still open/u);
 	assert.match(exit, /unset\|shown\|unset/u, "the scrubbed environment, without this pane's Rex identity");
 	assert.doesNotMatch(calls, /^block close/mu, "a finished job's pane stays open");
+});
+
+/** A pane watcher printing what git makes of its environment; the config of this machine stays out of it. */
+async function paneGit(extra: Record<string, string>) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-watch-pane-git-"));
+	Object.assign(process.env, { PI_DURABLE_REX: fakeRex(dir), REX_BLOCK: "block:me", REX_SESSION: "session:s1" }, extra);
+	const command = `printf 'git:%s|%s|%s|%s\\n' "$(git config --get pi-durable.mine)" "$(git config --get gc.auto)" "$(git config --get maintenance.auto)" "$GIT_PAGER/$PAGER/$MANPAGER"`;
+	const { reports } = await watchOnce(dir, { kind: "command", name: "git", command, pane: true }, /exited/u);
+	return { argv: readFileSync(join(dir, "calls"), "utf-8"), exit: reports.find((text) => text.includes("exited")) ?? reports.join("\n") };
+}
+
+test("a pane watcher's git has the defaults on top of the config already in the environment, the scrub on or off", async () => {
+	const base = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "pi-durable.mine", GIT_CONFIG_VALUE_0: "yes" };
+	const scrubbed = await paneGit(base);
+	assert.match(scrubbed.argv, /--shell=none --json --autostart=false -- \/usr\/bin\/env -i /u, "the scrubbed environment carries them");
+	assert.match(scrubbed.exit, /git:yes\|0\|false\|cat\/cat\/cat/u);
+	// Rex's login shell is the pane's environment, which only its own bash can count.
+	const login = await paneGit({ ...base, PI_DURABLE_ENV_SCRUB: "0" });
+	assert.doesNotMatch(login.argv, /\/usr\/bin\/env -i/u);
+	assert.match(login.argv, /-- bash -c export GIT_PAGER=cat PAGER=cat MANPAGER=cat; /u);
+	assert.match(login.exit, /git:yes\|0\|false\|cat\/cat\/cat/u);
+	const off = await paneGit({ ...base, PI_DURABLE_ENV_SCRUB: "0", PI_DURABLE_GIT_DEFAULTS: "0" });
+	assert.match(off.argv, /-- bash -c printf /u, "the knob: the command as given");
+	assert.match(off.exit, /git:yes\|\|\|\//u);
 });
 
 test("outside Rex a pane watcher runs hidden, and says so", async () => {
