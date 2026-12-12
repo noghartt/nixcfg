@@ -32,6 +32,10 @@ wherever possible:
   destructive or hard-to-undo actions and for decisions the request leaves open.
 - **UI:** Pi's components: editor, message, tool and skill cards, theme, keybindings, the
   `/tree` selector (also behind `/fork`) and the `/resume` session picker.
+- **Models:** Pi's `ModelRuntime` on the agent dir: bundled catalog, pi.dev overlay and
+  `models.json`. The feature links its own `models.json` there for models the catalogs do not
+  list yet (GPT-6.3 Astra on `openai-codex`, copied from GPT-6.2 Astra's entry); drop an entry
+  once `pi --list-models` shows it without the file.
 
 Imports go through `#pi/index.js` (Pi's public API) where it exports what is needed. A few
 internals still come from deeper paths: theme, tool renderers, status indicator, prompt
