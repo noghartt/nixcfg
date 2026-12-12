@@ -25,7 +25,17 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { type Host, oneLine, requireHarness } from "./host.ts";
 import { isSessionOpen, listAllSessions, readMeta, type SessionListing } from "./sessions.ts";
-import { Background, Identity, Labels, MESSAGE_KIND, type NoteData, ProfileDoc, REPORT_KIND } from "./state.ts";
+import {
+	answersToParent,
+	Background,
+	Identity,
+	type IdentityState,
+	Labels,
+	MESSAGE_KIND,
+	type NoteData,
+	ProfileDoc,
+	REPORT_KIND,
+} from "./state.ts";
 import { watcherOutput } from "./watch.ts";
 import { answerText, finishStopped, markStopped, Reporter, type ReporterInput } from "./subagent.ts";
 
@@ -248,8 +258,24 @@ const AgentsParameters = obj({
 			description: "send: deliver it into the target's current work instead of after its current answer",
 		}),
 	),
+	expectReply: opt(
+		bool({ description: "send: false for a note that needs no reply (an FYI, a fix already made); default true" }),
+	),
 	chars: opt(int({ description: `read: how much transcript or output to return (default ${READ_CHARS} characters)` })),
 });
+
+/**
+ * The line after a message that says how to answer it. A subagent's answer reaches the sender on its own: a background
+ * one's is reported to whoever messaged it, a foreground one's is its parent's call result. Told to reply, it sent its
+ * answer back as a message too (and acknowledged every FYI), so it is told not to; `expectReply: false` asks for nothing.
+ */
+export function replyNote(recipient: IdentityState | undefined, sender: ConversationId, expectReply: boolean): string {
+	if (!expectReply) return "(No reply needed.)";
+	if (recipient?.background === true || (answersToParent(recipient) && recipient.parent === sender)) {
+		return `(Your answer reaches #${sender} on its own; send nothing back for this.)`;
+	}
+	return `(Reply with the conversations tool: send to "#${sender}".)`;
+}
 
 /** `conversations`: see, message, read, and stop the other agents and watchers of this session. Every conversation has it. */
 function createConversationsTool(host: Host) {
@@ -258,7 +284,8 @@ function createConversationsTool(host: Host) {
 		description:
 			"See and talk to the other agents of this session: the main conversation, branches, subagents (also ones " +
 			"working in the background), and watchers. send delivers a message (a background subagent's answer comes back " +
-			"to you as a message; others can reply with conversations send), read returns a transcript (or a command watcher's " +
+			"to you as a message, as your own subagent's does; others can reply with conversations send; expectReply: false " +
+			"marks one that needs no reply), read returns a transcript (or a command watcher's " +
 			"output so far), stop aborts a subagent's " +
 			"work or ends a watcher. Other sessions are reached with the sessions tool.",
 		parameters: AgentsParameters,
@@ -298,7 +325,7 @@ function createConversationsTool(host: Host) {
 			if (!args.message) throw new Error("send needs a message");
 			if (target.kind !== "conversation") throw new Error("Watchers take no messages; stop and start a new one");
 			if (target.id === api.conversationId) throw new Error("That is this conversation");
-			return text(await send(host, api, target, args.message, args.steer === true, context));
+			return text(await send(host, api, target, args.message, args.steer === true, args.expectReply !== false, context));
 		},
 	});
 }
@@ -316,11 +343,13 @@ async function send(
 	target: { id: ConversationId; label: string },
 	message: string,
 	steer: boolean,
+	expectReply: boolean,
 	context: Context,
 ): Promise<string> {
 	const harness = requireHarness(host);
 	const from = await senderLabel(harness, api.conversationId);
 	const identity = await harness.snapshot(Identity, target.id, context);
+	const note = replyNote(identity, api.conversationId, expectReply);
 	if (identity?.background === true) {
 		// A background subagent's answer comes back to the sender, like the first one went to its parent.
 		const input: ReporterInput = {
@@ -329,6 +358,7 @@ async function send(
 			reportTo: api.conversationId,
 			message,
 			from,
+			note,
 			followUp: !steer,
 		};
 		await api.createTask(
@@ -343,7 +373,7 @@ async function send(
 	await handle.submit(
 		{
 			type: "input",
-			content: `[message from ${from}${from.includes(`#${api.conversationId}`) ? "" : ` (#${api.conversationId})`}] ${message}\n\n(Reply with the conversations tool: send to "#${api.conversationId}".)`,
+			content: `[message from ${from}${from.includes(`#${api.conversationId}`) ? "" : ` (#${api.conversationId})`}] ${message}\n\n${note}`,
 			whenBusy: steer ? "steer" : "followUp",
 			onAbort: "keep",
 			requestId: `agents-send:${api.taskId}`,
@@ -363,6 +393,8 @@ export type InboxMessage = {
 	conversation?: number;
 	text: string;
 	steer?: boolean;
+	/** False for a note that needs no reply; absent (as from older builds) asks for one. */
+	expectReply?: boolean;
 };
 
 /**
@@ -504,7 +536,9 @@ export function startInbox(
 						type: "input",
 						content:
 							`[message from ${sender}, ${message.from.cwd}] ${message.text}\n\n` +
-							`(Reply with the sessions tool: send to session ${message.from.session}, conversation ${message.from.conversation}.)`,
+							(message.expectReply === false
+								? "(No reply needed.)"
+								: `(Reply with the sessions tool: send to session ${message.from.session}, conversation ${message.from.conversation}.)`),
 						whenBusy: message.steer === true ? "steer" : "followUp",
 						onAbort: "keep",
 						requestId: `inbox:${file}`,
@@ -557,6 +591,7 @@ const SessionsParameters = obj({
 	conversation: opt(int({ description: "read/send: conversation number in that session (default: main for send, the shown one for read)" })),
 	message: opt(str({ description: "send: the message" })),
 	steer: opt(bool({ description: "send: deliver into its current work instead of after its current answer" })),
+	expectReply: opt(bool({ description: "send: false for a note that needs no reply (an FYI); default true" })),
 	chars: opt(int({ description: `read: how much transcript to return (default ${READ_CHARS} characters)` })),
 });
 
@@ -567,7 +602,8 @@ function createSessionsTool(host: Host) {
 		description:
 			"Reach other pi-durable sessions (other projects or other work on this machine): list them, read a session's " +
 			"transcript (up to a labelled entry with label), or send its agent a message, delivered when that session is " +
-			"open. Messages from other sessions arrive as [message from session ...] inputs; reply with send.",
+			"open (expectReply: false for one that needs no reply). Messages from other sessions arrive as [message from " +
+			"session ...] inputs; reply with send when they ask for one.",
 		parameters: SessionsParameters,
 		replay: "safe",
 		execute: async (args, api, context) => {
@@ -610,6 +646,7 @@ function createSessionsTool(host: Host) {
 					...(args.conversation === undefined ? {} : { conversation: args.conversation }),
 					text: args.message,
 					...(args.steer === true ? { steer: true } : {}),
+					...(args.expectReply === false ? { expectReply: false } : {}),
 				});
 				await api.memo("sent", true, context);
 			}

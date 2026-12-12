@@ -1370,14 +1370,55 @@ the hook runs, so such a tool must write its own file, as bash does.
 Five extensions carry the agent tools (`src/subagent.ts`, `src/watch.ts`, `src/messaging.ts`,
 `src/swarm.ts`, see Swarm above, and `src/schedules.ts`, see Schedules).
 Orchestration (`subagent`, `parallel`, and the `agents` prompt section) is removed from
-subagents, so they never spawn their own, and so is `schedule`; watch and messaging stay everywhere. Every tool is
-replay-safe: a rerun after a crash finds the child, worktree, task or submission it already made.
+subagents, so they never spawn their own, and so is `schedule`; watch and messaging stay everywhere. The `agents`
+section and the `subagent` and `parallel` descriptions say so to the main agent (subagents cannot start subagents,
+parallel runs or swarms: fan out from the main conversation), since it once asked a `general` subagent to "use the
+parallel tool ONCE with 8 tasks". Every tool is replay-safe: a rerun after a crash finds the child, worktree, task or
+submission it already made.
+
+**How subagents wait and talk.** A subagent's turn ending is its answer: a foreground one's call returns it as its
+result, a background one's is reported to its parent at once. So main's waiting advice (end the turn, a watcher's report
+wakes you; poll in a codemode loop) is wrong for it, and a week of sessions showed what it cost: "still waiting" answers,
+workers polling with `sleep` for hours, background workers woken again and again by watchers they had started (in 55 of
+94 background worker runs the last answer replied to a stale watcher notice, each a turn on a ~250k-token context and
+another report to the parent), and reviewers acknowledging every FYI. What changed:
+
+- **The prompt depends on the conversation** (`src/prompt.ts`, `answersToParent` in `src/state.ts`: a conversation whose
+  `pi-durable.identity` has a parent and is not a swarm member; main and branches have none, and swarm members keep
+  main's text along with the swarm guide's own waiting rules). A subagent's bash rules say its turn ending is its answer,
+  to run a long command as one blocking bash call with a timeout, its output in a log and only the tail printed with the
+  command's exit status (`cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s`), and never to poll
+  (a sleep per tool call, a polling codemode script); under bash, since many subagents have no `watch`. Its watch rules
+  replace main's: watch only what runs beside its work (a server), stopped before it answers; inside Rex, `pane` for
+  such a server. Its code mode rule drops polling and says never to poll in a script (see Code mode). Its Rex section
+  (`SUBAGENT_REX`, `src/rex.ts`) says the same; swarm members get the old one (`MEMBER_REX`). Main's text is unchanged.
+  The `watch` description, the same for everyone, says that in a subagent ending the turn is the answer.
+- **Watchers stop when a subagent answers** (`stopWatchers`, `src/watch.ts`): a foreground call's settling (`finish`,
+  also without an answer, and `cancel`) and a background subagent's answer, failure or stop for good being reported (the
+  Reporter; not an Esc in its conversation or a withdrawn message) stop the watchers its conversation still has running,
+  timers and file watchers included, as `conversations stop` does (a command's log stays readable with `conversations
+  read`; a pane watcher's tab closes), before its workspace is wrapped up. What the parent gets ends with "Stopped its
+  watchers still running: a, b." A background subagent the parent messages later may start new watchers; they are
+  stopped again at its next answer. The names are a memo of the call or reporter, so a rerun names the same ones. Swarm
+  members are left alone: their answers go nowhere and they wait on the board.
+- **No acknowledgement chatter.** The subagent preamble says its answer reaches the parent on its own, to send no
+  progress notes or acknowledgements, and to ask the parent (`send` to `parent`) only what it cannot go on without. The
+  line after a message says how to answer it (`replyNote`, `src/messaging.ts`): to a background subagent (whose answer a
+  reporter brings back to the sender) or to the sender's own foreground subagent (its call's result), "(Your answer
+  reaches #N on its own; send nothing back for this.)"; to everyone else (a subagent's parent, peers, swarm members) the
+  reply line as before; and with `expectReply: false` on `conversations send` (or `sessions send`), "(No reply
+  needed.)". The model reads the line; the message card does not show it.
+
+Tests (`tests/subagent.test.ts`): a subagent's prompt carries the subagent waiting rules and preamble and main's does
+not (main's has the fan-out note); a foreground subagent's result and a background subagent's reports each stop its
+running watchers and name them, again after a later message; the reply lines for a subagent recipient, a background
+one, a peer, a swarm member, a subagent writing to its parent, `expectReply: false`, and another session's message.
 
 - **`subagent`** runs a task in a child conversation as an agent (see Agents below). By default the
   call parks on the child's answer (`SubmissionSettled`), so it holds no process and survives a
   restart. `background: true` returns at once: the child hangs off a background anchor task, and
   a reporter task posts its answer back as a follow-up input (`pi-durable.report` entry, kept
-  through Esc).
+  through Esc). Either way the watchers it left running are stopped then (see How subagents wait and talk).
 - **`parallel`** fans out up to 16 tasks as nested `subagent` calls, keyed so a wake finds them
   again, starting at most `maxConcurrency` (default 4, at most 8) and parking until any ends.
   It returns every answer in one result; failures are listed, not fatal.
@@ -1403,8 +1444,8 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
   instead of reporting it stopped. Stopping the watcher closes the pane (the task's abort handler;
   a pane opened just as the watcher stopped is closed too); the pane of a finished job stays open.
   Outside Rex or in a sandbox the watcher runs hidden and its result says so. The prompt's watch
-  guideline suggests `pane` inside Rex and reusing the name for reruns. `tests/watch.test.ts`
-  covers it with a stand-in `rex`.
+  guideline suggests `pane` inside Rex and reusing the name for reruns (to a subagent, only for a server beside its
+  work). `tests/watch.test.ts` covers it with a stand-in `rex`.
   A command watcher is also pi-durable's background task, as Claude Code's background shells are: a dev or app server
   (`artifacts serve`), a long build. A hidden one appends its whole output (stdout and stderr) to a log file of its own,
   `<tmpdir>/pi-durable-watch/<name>-<uuid>.log` (`PI_DURABLE_WATCH_LOGS` moves the directory), chosen in the tool call
@@ -1423,7 +1464,8 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
 - **`conversations`** lists, messages, reads and stops this session's conversations and watchers
   (reading a command watcher returns its output so far, see `watch`).
   A message to a background subagent goes through a reporter, so its answer comes back to the
-  sender; other targets get a `pi-durable.message` input they can answer with `send`.
+  sender; other targets get a `pi-durable.message` input they can answer with `send`. A line after the message says
+  whether to (`replyNote`): not when the answer comes back on its own, nothing for `expectReply: false` (an FYI).
   Subagents reach their parent as `parent`. A conversation cannot stop itself or its ancestors.
   It was called `agents` before profiles. A subagent made then with a tools list stored it as a fixed
   `modelTools` naming `agents`; opening the session maps that to `conversations` before anything
@@ -1433,7 +1475,8 @@ replay-safe: a rerun after a crash finds the child, worktree, task or submission
 - **`sessions`** lists other sessions, reads one (at a label), and sends its agent a message.
   A message is a file in the receiver's `inbox/`; the process holding that session delivers it
   (polled every 250 ms) as an input to main or a named conversation, with the file name as
-  request ID, then deletes it. A closed session gets it when it next opens.
+  request ID, then deletes it. A closed session gets it when it next opens. It ends with how to reply, or "(No reply
+  needed.)" when sent with `expectReply: false`.
 - **`todo`** (`src/todo.ts`, everywhere) keeps the shared todo list of the conversation's root; see Todo list.
 
 **Research tools** (`src/research.ts`, everywhere, subagents included): `web_search` (Exa, Kagi),
@@ -1457,7 +1500,9 @@ a string field given a list, `keepSandbox`/`allowWrites` other than true or fals
 not a positive integer leave the file out with a warning. Built
 in: `general`, `explore` and `reviewer` (read-only: tools `read, bash, codemode, tool_search`, `mcp:
 readonly`), `worker` (own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
-`parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides.
+`parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides. It also tells the main
+agent that subagents cannot start subagents, parallel runs or swarms (fan out from the main conversation), and that a
+subagent's answer comes back on its own, so a message that needs no answer goes with `expectReply: false`.
 
 - `/agents` lists them (enter puts `/agents spawn <name> ` in the editor), `/agents show <name>`
   shows one, and `/agents spawn <agent> <task>` starts a background subagent of the shown
@@ -1509,7 +1554,9 @@ blocking call (never by ending the turn, which hands the parent a "still waiting
 `read`; parents repeated the same git and GitHub rules in most tasks (`gc.auto=0` against ref-lock
 noise in shared object stores, no `--help` pager, never push), so the bodies carry them; codex-reviewer streamed
 acknowledgements to its parent (117 messages), so reviewers send nothing until their one final report; and the
-parent chose Opus `explore` and `general` for read-only audits a Sonnet scout handled as well.
+parent chose Opus `explore` and `general` for read-only audits a Sonnet scout handled as well. The prompt itself now
+tells every subagent how to wait and not to acknowledge (How subagents wait and talk, under Tools), so the bodies'
+waiting paragraphs repeat it with their own detail.
 
 **Profiles** (`src/profiles.ts`, `src/capabilities.ts`) are capability sets, no persona: which
 skills, MCP servers and tools, slash commands and tools a conversation has. The human's main
@@ -1772,10 +1819,11 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   output may be large (filter or aggregate in the script, instead of `cat`, whole or paged reads), polling (a loop
   over a bash `sleep` and a check, or over `swarm_wait`/`read_board`, returning only the final or new state; scripts
   have no timers), the same change across many files, independent calls (`Promise.all`), and many images to judge
-  (`models.classify`); plain tools for a single simple call. The worker agents (`opus-worker`, `sonnet-worker`,
-  `codex-worker`) say the same in brief, except for polling: they wait in one blocking bash call, since a polling
-  script holds one of the few codemode workers every subagent shares, and a subagent that ends its turn to wait on
-  `watch` hands its parent a "still waiting" answer as its result.
+  (`models.classify`); plain tools for a single simple call. A subagent (not a swarm member) gets the rule without
+  polling, and is told never to poll in a script and to wait in one blocking bash call instead, since a polling script
+  holds one of the few codemode workers every subagent shares, and a subagent that ends its turn to wait on `watch`
+  hands its parent a "still waiting" answer as its result (How subagents wait and talk, under Tools). The worker
+  agents (`opus-worker`, `sonnet-worker`, `codex-worker`) say the same in brief, polling included.
 
 Tests (`tests/codemode.test.ts`): the `defaultTools` rules, the setting from real global and project settings
 files (an untrusted project's ignored) and the environment, `inlineBudget`, installing with models and no MCP,

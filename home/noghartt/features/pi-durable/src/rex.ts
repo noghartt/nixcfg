@@ -178,14 +178,28 @@ export const USE_REX = [
 	"Quick, quiet commands stay in plain bash. Open panes with --focus=false and close the ones you no longer need.",
 ].join("\n");
 
-/**
- * What a subagent hears about Rex: none of Rex's session-start text, which tells the agent to name the tab, and that tab
- * belongs to the conversation the user talks to. It may still read panes and run jobs where the user can see them.
- */
-export const SUBAGENT_REX = [
+const SUBAGENT_REX_HEAD = [
 	"You run inside Rex, as a subagent of the session in the user's pane (`$REX_BLOCK`; scope Rex commands with",
 	'`-s "${REX_SESSION:-$REX_BLOCK}"`). Never rename, focus or type into that pane or its tab. You may read other',
 	"panes (`rex block call -s ... -b BLOCK format '{\"trim\":true,\"unwrap\":true}'`), check other agents'",
+];
+
+/**
+ * What a subagent hears about Rex: none of Rex's session-start text, which tells the agent to name the tab, and that tab
+ * belongs to the conversation the user talks to. It may still read panes and run a server where the user can see it,
+ * but waits for its own jobs in one blocking bash call: its turn ending is its answer (`answersToParent`).
+ */
+export const SUBAGENT_REX = [
+	...SUBAGENT_REX_HEAD,
+	"`program_status`, and run a server the user may want to watch beside your work in a tab of its own (`watch` with",
+	"`pane: true` and a name that says it is yours, reused for reruns). Wait for tests and builds in one blocking bash",
+	"call, as your rules say, never in a watcher. Open nothing else unless your task asks. The rex skill has the",
+	"commands.",
+].join("\n");
+
+/** A swarm member's: it waits on the board, so a long job it may want to watch runs in a pane watcher. */
+export const MEMBER_REX = [
+	...SUBAGENT_REX_HEAD,
 	"`program_status`, and run a long job the user may want to watch in a tab of its own (`watch` with `pane: true` and",
 	"a name that says it is yours, reused for reruns); only for jobs worth watching live, never for each quick check.",
 	"Close it when you are done unless it shows a failure. Open nothing else unless your task asks. The rex skill has",
@@ -215,8 +229,8 @@ export async function readRexContext(): Promise<string | undefined> {
 /**
  * Rex's session-start context, as its hook gives Claude Code and Codex: the session and pane IDs and how to use the
  * `rex` CLI. Read once per process from the installed `rex`, so a Rex upgrade updates it. Subagents get
- * {@link SUBAGENT_REX} instead: Rex's text tells the agent to name its Rex tab, which belongs to the conversation the
- * user talks to.
+ * {@link SUBAGENT_REX} (swarm members {@link MEMBER_REX}) instead: Rex's text tells the agent to name its Rex tab,
+ * which belongs to the conversation the user talks to.
  */
 export function createRexContext(): ((input: PromptInput, context: Context) => Promise<string | undefined>) | undefined {
 	if (!inRex()) return undefined;
@@ -224,7 +238,7 @@ export function createRexContext(): ((input: PromptInput, context: Context) => P
 	let text: Promise<string | undefined> | undefined;
 	return async (input, context) => {
 		const identity = await input.read.snapshot(Identity, input.conversationId, context);
-		if (identity?.parent !== undefined) return SUBAGENT_REX;
+		if (identity?.parent !== undefined) return identity.swarm === true ? MEMBER_REX : SUBAGENT_REX;
 		return (text ??= readRexContext());
 	};
 }

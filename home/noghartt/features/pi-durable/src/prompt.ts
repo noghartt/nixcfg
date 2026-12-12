@@ -12,15 +12,50 @@ import type { PiResources } from "./resources.ts";
 import { createRexContext, inRex } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy } from "./shell-env.ts";
+import { answersToParent, Identity } from "./state.ts";
 
 /**
  * When a code mode script beats plain tool calls: whenever the calls depend on each other's output, would flood the
- * context, wait for something, or repeat over many items.
+ * context, wait for something, or repeat over many items. A subagent is told never to poll in one: a polling script holds
+ * one of the few code mode workers every subagent of the session shares, and it waits in one blocking bash call instead.
  */
-export const CODEMODE_GUIDELINE = [
-	"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); you poll (loop over a bash sleep and a check, or over swarm_wait/read_board, and return only the final or new state; scripts have no timers); the same change goes to many files; calls are independent (Promise.all); or many screenshots or images need judging (models.classify instead of reading each).",
-	"Use plain tool calls for a single simple call.",
-].join(" ");
+function codemodeGuideline(subagent: boolean): string {
+	return [
+		"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); " +
+			(subagent
+				? ""
+				: "you poll (loop over a bash sleep and a check, or over swarm_wait/read_board, and return only the final or new state; scripts have no timers); ") +
+			"the same change goes to many files; calls are independent (Promise.all); or many screenshots or images need judging (models.classify instead of reading each).",
+		"Use plain tool calls for a single simple call.",
+		...(subagent
+			? [
+					"Never poll in a script (a loop over a sleep and a check): it holds one of the few code mode workers all subagents share; wait in one blocking bash call instead.",
+				]
+			: []),
+	].join(" ");
+}
+
+export const CODEMODE_GUIDELINE = codemodeGuideline(false);
+export const SUBAGENT_CODEMODE_GUIDELINE = codemodeGuideline(true);
+
+/**
+ * How a subagent waits (see `answersToParent`): its turn ending is its answer, so ending it to wait on a watcher hands
+ * its parent a "still waiting" answer (a foreground call's result, or a report that wakes a background one's parent), and
+ * a sleep per tool call rereads its whole context each time. Under bash, since many subagents have no watch.
+ */
+const SUBAGENT_WAIT =
+	"You are a subagent: your turn ending is your answer, which reaches your parent at once (as your call's result, or as a report when you run in the background), so never end it to wait for something. " +
+	"Run a long command (a test suite, a build, a CI run) as one blocking bash call with a timeout that fits it, its output in a log and only the tail printed with the command's own exit status: `cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s`. " +
+	"A wait-until-ready loop inside that one call is fine; never poll with a sleep and a check per tool call, nor with a polling codemode script.";
+
+/** A subagent's watch guidelines, in place of main's: watch only what runs beside its work, and stop it before answering. */
+const SUBAGENT_WATCH = [
+	"Use watch only for what runs beside your work (a dev or app server), never & or nohup in bash: wait for it to come up inside one blocking bash call, read its output with conversations read <name>, and stop it with conversations stop <name> before you answer. Watchers still running when you answer are stopped then.",
+];
+
+/** Inside Rex, for a subagent: a pane for a server the user may want to see, not for jobs it waits on. */
+const SUBAGENT_PANE =
+	"Inside Rex, give such a server watch pane: true when the user may want to watch it: it runs in a tab of its own, closed when the watcher stops.";
 
 const CONTRIBUTIONS = {
 	read: readToolSystemPromptContribution,
@@ -139,6 +174,8 @@ export function createPiPrompt(resources: PiResources) {
 	const buildSections = async (input: PromptInput, context: Context): Promise<Record<string, string>> => {
 		const cwd = input.env?.cwd ?? input.agent.cwd ?? resources.cwd;
 		const selectedTools = input.agent.tools.map((tool) => tool.name);
+		// Main's waiting guidance (end the turn, a watcher wakes you) is wrong for a subagent, whose turn ending is its answer.
+		const subagent = answersToParent(await input.read.snapshot(Identity, input.conversationId, context));
 		const snippets: Record<string, string> = {};
 		const guidelines: Record<string, string[]> = {};
 		for (const name of selectedTools) {
@@ -147,8 +184,15 @@ export function createPiPrompt(resources: PiResources) {
 			snippets[name] = contribution.snippet;
 			guidelines[name] = [...contribution.guidelines];
 		}
+		if (subagent) {
+			if (guidelines.bash !== undefined) guidelines.bash.push(SUBAGENT_WAIT);
+			if (guidelines.watch !== undefined) guidelines.watch = [...SUBAGENT_WATCH];
+			if (guidelines.codemode !== undefined) guidelines.codemode = [SUBAGENT_CODEMODE_GUIDELINE];
+		}
 		if (guidelines.bash !== undefined && envPolicy().enabled) guidelines.bash.push(SCRUBBED);
-		if (guidelines.watch !== undefined && inRex() && !(input.env instanceof SandboxExecutionEnv)) guidelines.watch.push(PANE);
+		if (guidelines.watch !== undefined && inRex() && !(input.env instanceof SandboxExecutionEnv)) {
+			guidelines.watch.push(subagent ? SUBAGENT_PANE : PANE);
+		}
 		return buildSystemPromptSections({
 			cwd,
 			selectedTools,
