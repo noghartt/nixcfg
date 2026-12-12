@@ -27,13 +27,19 @@ const pointOf = (mark: Mark): Point | undefined => {
 }
 
 /** A comment's numbered pin at `point` (fractions of the pin layer), a button naming its thread. */
-export const pinFor = (mark: Pick<Mark, "id" | "number">, point: Point, active: boolean): HTMLButtonElement => {
+export const pinFor = (
+  mark: Pick<Mark, "id" | "number">,
+  point: Point,
+  active: boolean,
+  missing = false
+): HTMLButtonElement => {
   const pin = document.createElement("button")
   pin.type = "button"
-  pin.className = active ? "pin pin-active" : "pin"
+  pin.className = ["pin", active && "pin-active", missing && "pin-missing"].filter(Boolean).join(" ")
   pin.textContent = String(mark.number)
   pin.dataset.markBadge = mark.id
-  pin.setAttribute("aria-label", `Comment ${mark.number}`)
+  pin.setAttribute("aria-label", missing ? `Comment ${mark.number}, on an element this version no longer has` : `Comment ${mark.number}`)
+  if (missing) pin.title = "Not in this version"
   pin.style.left = `${point.x * 100}%`
   pin.style.top = `${point.y * 100}%`
   return pin
@@ -45,7 +51,14 @@ export interface FigureFrame {
   readonly scroller: () => Element
   /** Content-coordinate rect of a DOM rect, for floating elements. */
   readonly rectOf: (box: DOMRect) => Rect
-  readonly paintPins: (marks: ReadonlyArray<Mark>, active: string | null) => void
+  /** `place` finds a pin's spot again (a diagram's element); by default the anchor's point. */
+  readonly paintPins: (
+    marks: ReadonlyArray<Mark>,
+    active: string | null,
+    place?: (point: Point, mark: Mark) => { point: Point; missing: boolean }
+  ) => void
+  /** The transformed layer pins are fractions of. */
+  readonly layer: HTMLElement
   /** A pin click, or undefined. */
   readonly pinClick: (event: MouseEvent) => ViewEvent | undefined
   /** A point anchor at the click, when no element is under it. */
@@ -82,10 +95,13 @@ export const figureFrame = (node: HTMLElement, noun: string, onZoom: () => void)
     pins,
     scroller,
     rectOf,
-    paintPins: (marks, active) => {
+    layer,
+    paintPins: (marks, active, place) => {
       pins.replaceChildren(...marks.flatMap((mark) => {
         const point = pointOf(mark)
-        return point === undefined ? [] : [pinFor(mark, point, mark.id === active)]
+        if (point === undefined) return []
+        const at = place?.(point, mark) ?? { point, missing: false }
+        return [pinFor(mark, at.point, mark.id === active, at.missing)]
       }))
     },
     pinClick: (event) => {

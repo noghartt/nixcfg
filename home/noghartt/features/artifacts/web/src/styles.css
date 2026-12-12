@@ -760,6 +760,22 @@ textarea, input[type="text"] {
   font: 700 0.75rem/1 var(--sans);
 }
 .pin-active { box-shadow: 0 0 0 3px var(--accent-soft); }
+.pin-missing { opacity: 0.55; border-style: dashed; }
+
+/* Diagram elements open comments point at: outlined, the active one strongest. */
+.diagram-mark:is(.pele-node, .pele-cluster) > :is(rect, path, polygon, circle, ellipse) {
+  stroke: var(--accent);
+  stroke-width: 2px;
+}
+/* An edge's wide, invisible click target (diagram.ts, drawDiagram). */
+.pele-edge-hit { stroke: transparent; stroke-width: 14px; fill: none; pointer-events: stroke; }
+.diagram-mark.pele-edge > path:not(.pele-marker, .pele-edge-hit) { stroke: var(--accent); stroke-width: 2.5px; }
+.diagram-mark.pele-edge > .pele-marker { fill: var(--accent); }
+.diagram-mark-active:is(.pele-node, .pele-cluster) > :is(rect, path, polygon, circle, ellipse) {
+  stroke-width: 3.5px;
+  fill: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+.diagram-mark-active.pele-edge > path:not(.pele-marker, .pele-edge-hit) { stroke-width: 4px; }
 
 /* ----------------------------------------------- zoom, pan and expand */
 

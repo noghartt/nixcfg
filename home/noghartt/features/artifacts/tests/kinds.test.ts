@@ -89,7 +89,7 @@ describe("describeAnchor", () => {
         index: 0,
         inner: { element: "node", nodeId: "auth", label: "Auth service", point: { x: 0.5, y: 0.4 } }
       }),
-      "the node 'Auth service' in the diagram under 'Q3 plan › Architecture'"
+      "the node 'Auth service' (id auth) in the diagram under 'Q3 plan › Architecture'"
     )
     assert.strictEqual(
       describeDocAnchor({
@@ -194,13 +194,17 @@ describe("describeAnchor", () => {
     )
   })
 
-  it("diagram: the node, or a point", () => {
-    assert.strictEqual(describeDiagramAnchor({ label: "Auth service", nodeId: "A", point: { x: 0.1, y: 0.2 } }), "the node 'Auth service'")
+  it("diagram: the node with its Mermaid id, or a point", () => {
+    assert.strictEqual(describeDiagramAnchor({ label: "Auth service", nodeId: "A", point: { x: 0.1, y: 0.2 } }), "the node 'Auth service' (id A)")
     assert.strictEqual(describeDiagramAnchor({ nodeId: "A", point: { x: 0.1, y: 0.2 } }), "the node 'A'")
     assert.strictEqual(describeDiagramAnchor({ point: { x: 0.4, y: 0.62 } }), "a point at 40%,62% of the diagram")
     assert.strictEqual(
       describeDiagramAnchor({ element: "edge", nodeId: "L_C_A_0", label: "Web → Auth service (login)", point: { x: 0, y: 0 } }),
-      "the edge 'Web → Auth service (login)'"
+      "the edge 'Web → Auth service (login)' (id L_C_A_0)"
+    )
+    assert.strictEqual(
+      describeDiagramAnchor({ element: "edge", nodeId: "L_C_A_0", label: "Web → Auth", from: "C", to: "A", point: { x: 0, y: 0 } }),
+      "the edge 'Web → Auth' (C --> A)"
     )
     assert.strictEqual(describeDiagramAnchor({ element: "cluster", nodeId: "Backend", label: "Backend", point: { x: 0, y: 0 } }), "the group 'Backend'")
   })

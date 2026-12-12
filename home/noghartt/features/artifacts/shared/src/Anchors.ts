@@ -16,12 +16,16 @@ export const DiagramElement = Schema.Literals(["node", "edge", "cluster"])
 
 /**
  * `diagram`: the Pele element under the click when there is one (`nodeId` is
- * its Pele id, `element` its type, `label` its text), and always the point.
+ * its Pele id, which is the Mermaid id of a node or subgraph and `L_<from>_<to>_<n>`
+ * for an edge; `element` its type, `label` its text; an edge's `from` and `to`
+ * are its ends' Mermaid ids), and always the point.
  */
 export const DiagramAnchor = Schema.Struct({
   element: Schema.optionalKey(DiagramElement),
   nodeId: Schema.optionalKey(Schema.String),
   label: Schema.optionalKey(Schema.String),
+  from: Schema.optionalKey(Schema.String),
+  to: Schema.optionalKey(Schema.String),
   point: Point
 })
 export type DiagramAnchor = typeof DiagramAnchor.Type

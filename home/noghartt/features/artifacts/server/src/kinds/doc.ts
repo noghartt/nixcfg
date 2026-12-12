@@ -50,7 +50,7 @@ const describeElement = (anchor: DocElementAnchor): string => {
 }
 
 /**
- * `the node 'Auth service' in the diagram under 'Q3 plan › Architecture'`,
+ * `the node 'Auth service' (id A) in the diagram under 'Q3 plan › Architecture'`,
  * `the bar month=Mar, revenue=120 in the chart under 'Q3 plan › Numbers'`.
  */
 const describeEmbed = (anchor: DocEmbedAnchor): string => {

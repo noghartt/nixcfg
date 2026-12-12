@@ -224,7 +224,7 @@ describe("threads, send and chat", () => {
           body: "split this"
         })
       )
-      assert.strictEqual(node.json.thread.where, "the node 'Auth service'")
+      assert.strictEqual(node.json.thread.where, "the node 'Auth service' (id A)")
       const spec = { data: { values: [{ month: "Mar", revenue: 120 }] }, mark: "bar" }
       yield* promise(() =>
         server.agent("POST", "/api/artifacts", { kind: "chart", title: "Revenue", files: { "chart.vl.json": JSON.stringify(spec) } })

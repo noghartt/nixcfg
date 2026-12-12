@@ -518,11 +518,14 @@ an embedded figure:
 The server describes either kind for `where`, for example `the list item under 'Q3 plan › Risks':
 'Effect UI is a preview release.'` or `the table cell (row 3, 'Revenue') under 'Q3 plan ›
 Numbers': '120'`, and uses the block's `text` as the `quote`. A spot inside a figure reads `the
-node 'Auth service' in the diagram under 'Q3 plan › Architecture'` or `the bar month=Mar,
+node 'Auth service' (id A) in the diagram under 'Q3 plan › Architecture'` or `the bar month=Mar,
 revenue=120 in the chart under 'Q3 plan › Numbers'`, quoting the node's label or the mark's
 fields; a standalone chart's mark reads `the bar where month=Mar, revenue=120`. Diagram anchors may name an
-`element` (`node`, `edge` or `cluster`), described as `the edge 'Web → Auth service (login)'` or
-`the group 'Backend'`. The bridge only formats `where` and `quote`, so new anchor shapes need no
+`element` (`node`, `edge` or `cluster`), described as `the edge 'Web → Auth service (login)' (W --> A)` or
+`the group 'Backend' (id Back)`: the parenthesis is the Mermaid source reference, the id of a
+node or subgraph (left out when it equals the label), and for an edge its ends' ids from the anchor's
+`from` and `to` (else its Pele id `L_<from>_<to>_<n>`), so the agent finds the element in the source
+even when labels repeat. The bridge only formats `where` and `quote`, so new anchor shapes need no
 bridge change.
 
 Versions are always numbers in responses (`artifact.head` is the head number). Every `:id` in an
@@ -641,6 +644,37 @@ system sans for the interface and a system serif for prose, with no webfonts.
     DOMPurify, and a figure's source never passes through HTML.
   - A figure's labels and source are not part of the doc's text, so text anchors and their
     context are prose only.
+- **Zoom, pan and expand** (`web/src/kinds/zoom.ts`, no dependency), for doc figures and the
+  `diagram` and `chart` kinds alike:
+  - Buttons − + Fit Expand sit in a doc figure's caption bar, or above a standalone figure.
+  - Inline, the page keeps its scroll: only Ctrl/Cmd+wheel (and trackpad pinch, which browsers
+    send as Ctrl+wheel) zooms, as on GitLab's docs. A focused figure also takes + − 0 and the
+    arrow keys. Zoomed, a drag pans and two fingers pinch. The figure never shrinks below its
+    drawn size inline; the maximum is 8×.
+  - Expand fills the window (`position: fixed`, z-index 30): under the floating composer,
+    popovers and hover outline (35–40), so commenting works expanded. The wheel pans there,
+    the drawing starts fitted to the window, and Escape (not from inside a popover) or Close
+    leaves. The drawing keeps its inline width while expanded, so charts are not drawn again.
+  - One CSS transform moves a layer holding the drawing and its pins, so a pin stays on its
+    node or mark at any scale; pins are counter-scaled (`--pin-scale`) to keep their size.
+    Points stay fractions of the layer's transformed box, so anchors do not change with zoom.
+    A Pele zoom or Vega's scale-bound selections would each move only the drawing, and the
+    latter takes the drag that comment mode needs.
+  - A drag past 4 px swallows the click that follows (a window capture listener, ahead of the
+    doc's own capture listener), so panning never picks a comment target. In comment mode the
+    figure's own buttons still work. A moved view drops the stale hover outline.
+- **Comments on diagram elements** (standalone `diagram` and ```mermaid blocks, `web/src/kinds/diagram.ts`):
+  - Pele's SVG gives every node, edge and group a `data-id` (a node's or subgraph's Mermaid id,
+    `L_<from>_<to>_<n>` for an edge). A comment stores it as `nodeId` with `element`, the label,
+    the point, and for an edge its ends' Mermaid ids `from`/`to`.
+  - Each edge gets a 14 px transparent copy of its line on top (`.pele-edge-hit`), so a click
+    near the hairline picks the edge instead of the group under it.
+  - Open comments outline their element (`.diagram-mark`, the active thread's `.diagram-mark-active`).
+  - Pins are placed again by id on every paint: at the stored point while it still lies on
+    its element (for an edge, on its wide line), else at the element's centre (an edge's middle)
+    when a new version moved it. An edge whose id changed is found by its ends. A comment
+    whose element is gone from this version keeps its old point with a faded, dashed pin
+    ("Not in this version").
 - **Dashboards.** `layout: dashboard` in the frontmatter draws the doc as a dashboard:
   - The H1 and what comes before the first H2 are the header.
   - Each H2 section is a card in a grid (`repeat(auto-fit, minmax(22.5rem, 1fr))`, so one
@@ -666,25 +700,6 @@ system sans for the interface and a system serif for prose, with no webfonts.
   - Copy link, Download, and the Comment mode toggle.
 - **Conversation.**
   - One chronological stream. The owner's messages are bubbles. The agent's messages are serif
-- **Zoom, pan and expand** (`web/src/kinds/zoom.ts`, no dependency), for doc figures and the
-  `diagram` and `chart` kinds alike:
-  - Buttons − + Fit Expand sit in a doc figure's caption bar, or above a standalone figure.
-  - Inline, the page keeps its scroll: only Ctrl/Cmd+wheel (and trackpad pinch, which browsers
-    send as Ctrl+wheel) zooms, as on GitLab's docs. A focused figure also takes + − 0 and the
-    arrow keys. Zoomed, a drag pans and two fingers pinch. The figure never shrinks below its
-    drawn size inline; the maximum is 8×.
-  - Expand fills the window (`position: fixed`, z-index 30): under the floating composer,
-    popovers and hover outline (35–40), so commenting works expanded. The wheel pans there,
-    the drawing starts fitted to the window, and Escape (not from inside a popover) or Close
-    leaves. The drawing keeps its inline width while expanded, so charts are not drawn again.
-  - One CSS transform moves a layer holding the drawing and its pins, so a pin stays on its
-    node or mark at any scale; pins are counter-scaled (`--pin-scale`) to keep their size.
-    Points stay fractions of the layer's transformed box, so anchors do not change with zoom.
-    A Pele zoom or Vega's scale-bound selections would each move only the drawing, and the
-    latter takes the drag that comment mode needs.
-  - A drag past 4 px swallows the click that follows (a window capture listener, ahead of the
-    doc's own capture listener), so panning never picks a comment target. In comment mode the
-    figure's own buttons still work. A moved view drops the stale hover outline.
     prose, rendered as Markdown through the same safe path as docs. Comment threads are cards:
     their number, the anchor (`› Intro · 'Revenue grows 40%'`), the messages, the delivery
     state, a reply box, and Resolve/Reopen.

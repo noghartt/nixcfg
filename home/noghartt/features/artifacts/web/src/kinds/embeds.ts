@@ -10,7 +10,7 @@ import type { ChartAnchor, DiagramAnchor, EmbedType } from "../../../shared/src/
 import type { Mark } from "../domain/Selection.ts"
 import { chartHit, type VegaItem } from "./chart.ts"
 import { chartSpec } from "./chartSpec.ts"
-import { diagramHit, ELEMENT, loadPele, sanitizeSvg } from "./diagram.ts"
+import { diagramHit, diagramPin, drawDiagram, ELEMENT, loadPele, markDiagram } from "./diagram.ts"
 import { normalize } from "./docElements.ts"
 import { pinFor, pointIn } from "./figure.ts"
 import { drawVegaLite } from "./vega.ts"
@@ -142,6 +142,18 @@ export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string,
     figure.classList.add("embed-broken")
   }
 
+  type Pinned = ReadonlyArray<{ readonly mark: Mark; readonly inner: DiagramAnchor | ChartAnchor }>
+  let lastPins: { marks: Pinned; active: string | null } = { marks: [], active: null }
+  // A diagram's pins follow their node, edge or group (and outline it); a chart's sit at their points.
+  const paintPins = (marks: Pinned, active: string | null) => {
+    lastPins = { marks, active }
+    if (!chart) markDiagram(canvas, marks.map(({ inner, mark }) => ({ id: mark.id, anchor: inner as DiagramAnchor })), active)
+    pins.replaceChildren(...marks.map(({ inner, mark }) => {
+      const at = chart ? { point: inner.point, missing: false } : diagramPin(stage, canvas, inner as DiagramAnchor)
+      return pinFor(mark, at.point, mark.id === active, at.missing)
+    }))
+  }
+
   let draw: (dark: boolean) => Promise<void>
   let stop = () => {}
   if (!chart) {
@@ -152,7 +164,9 @@ export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string,
       const pele = await loadPele()
       if (disposed) return
       try {
-        canvas.replaceChildren(sanitizeSvg(pele.render(source, { responsive: true }).svg))
+        drawDiagram(pele, canvas, source)
+        // Pins painted before the drawing existed sat at their stored points: put them on their elements.
+        paintPins(lastPins.marks, lastPins.active)
       } catch (error) {
         fail(`Pele cannot draw this diagram: ${messageOf(error)}`)
       }
@@ -237,8 +251,7 @@ export const buildEmbed = (figure: HTMLElement, type: EmbedType, source: string,
         ? undefined
         : { key: found.item, inner: hit.anchor, label: hit.label, box: found.element.getBoundingClientRect() }
     },
-    paintPins: (marks, active) =>
-      pins.replaceChildren(...marks.map(({ inner, mark }) => pinFor(mark, inner.point, mark.id === active))),
+    paintPins,
     dispose: () => {
       disposed = true
       toggle.removeEventListener("click", onToggle)
