@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { helperEnv } from "./shell-env.ts";
 import type { WorktreeInfo } from "./state.ts";
@@ -58,25 +58,55 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 	}
 }
 
+/** The spellings of `<path>/.git` a worktree's admin `gitdir` file may hold: git writes the resolved one. */
+function gitFileSpellings(path: string): Set<string> {
+	const spellings = new Set([join(path, ".git")]);
+	for (const resolve of [() => realpathSync(path), () => join(realpathSync(dirname(path)), basename(path))]) {
+		try {
+			spellings.add(join(resolve(), ".git"));
+		} catch {
+			// Gone already: the spelling as given is all there is.
+		}
+	}
+	return spellings;
+}
+
 /**
- * `git twig new` makes the same linked worktree as `git worktree add`, but clones tracked files copy-on-write (APFS,
- * reflink), so a worktree per subagent costs little disk; it falls back to plain git by itself where it cannot.
- * PI_DURABLE_TWIG=0 skips it, as does a git without the `twig` subcommand. `--quiet` is twig's and git's: no "Preparing
- * worktree" line, and no checkout progress for a failure's message to be buried in (see {@link gitFailure}).
+ * Undoes a creation that failed. It only touches what this attempt can claim: `path` did not exist before it (the caller
+ * returns an existing one as finished), so a directory or registration there is this attempt's, and the branch is only
+ * deleted while it still points at `base`. Nothing repository-wide runs: `git worktree prune` would also drop the
+ * registrations of the user's other worktrees whose directories are missing for now (an unmounted volume).
  */
 async function discardPartial(top: string, branch: string, path: string, base: string): Promise<void> {
 	await git(top, "worktree", "remove", "--force", path).catch(() => {});
+	// A half-made directory without a valid `.git` file makes `worktree remove` refuse; its registration is then the admin
+	// dir whose `gitdir` names this path, and only that one goes.
+	const common = await git(top, "rev-parse", "--path-format=absolute", "--git-common-dir").catch(() => "");
+	if (common !== "") {
+		const admin = join(common, "worktrees");
+		const ours = gitFileSpellings(path);
+		for (const name of await readdir(admin).catch(() => [] as string[])) {
+			const gitdir = await readFile(join(admin, name, "gitdir"), "utf8").catch(() => "");
+			if (ours.has(gitdir.trim())) await rm(join(admin, name), { recursive: true, force: true }).catch(() => {});
+		}
+	}
 	await rm(path, { recursive: true, force: true }).catch(() => {});
-	await git(top, "worktree", "prune").catch(() => {});
-	// Only a branch still at its base is this attempt's: one with commits is earlier work (its worktree removed by hand).
-	const head = await git(top, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).catch(() => "");
-	if (head === base) await git(top, "branch", "-D", branch).catch(() => {});
+	// Atomic against the expected value: a branch that moved (commits of earlier work, its worktree removed by hand) or
+	// never existed makes this fail, and stays.
+	await git(top, "update-ref", "-d", `refs/heads/${branch}`, base).catch(() => {});
 }
 
+/**
+ * `git twig new` makes the same linked worktree as `git worktree add`, but clones tracked files copy-on-write (APFS,
+ * reflink), so a worktree per subagent costs little disk; it falls back to plain git by itself where it cannot.
+ * PI_DURABLE_TWIG=0 skips it, as does a git without the `twig` subcommand. Twig gets no `--quiet`: it takes an option
+ * it does not know as a reason to fall back to `git worktree add` plus `git reset --hard`, a full checkout instead of its
+ * copy-on-write path. Its progress only reaches a failure's message, and {@link gitFailure} drops it there.
+ */
 async function addWorktree(top: string, branch: string, path: string, base: string): Promise<void> {
 	if (process.env.PI_DURABLE_TWIG !== "0") {
 		try {
-			await git(top, "twig", "new", "--quiet", "-b", branch, path, base);
+			await git(top, "twig", "new", "-b", branch, path, base);
 			return;
 		} catch (error) {
 			// Twig missing (git says it is not a git command) falls through; a real failure is reported as twig's.

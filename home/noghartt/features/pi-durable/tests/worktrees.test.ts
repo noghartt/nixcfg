@@ -1,10 +1,11 @@
 // Subagent worktrees: a failed `git twig new` (or any other helper git) explains itself instead of drowning the reason in
-// checkout progress, and the creation asks git and twig for no progress at all. A stand-in `git` first on PATH fails or
-// records the calls and hands everything else to the real one. No network: package.nix runs this in the install check.
+// checkout progress, twig gets no option it would take as a reason to give up its copy-on-write path, and a failed
+// creation undoes only its own leftovers. A stand-in `git` first on PATH fails or records the calls and hands everything
+// else to the real one. No network: package.nix runs this in the install check.
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -56,7 +57,7 @@ test("a failed git twig new names the command and the reason, not the checkout p
 	await assert.rejects(
 		() => ensureWorktree(repo, join(top, "session"), "1795968931933-test", "t1"),
 		(error: Error) => {
-			assert.match(error.message, /^Command failed: git -C \S*repo twig new --quiet -b pi-durable\/1795968931933-t1 \S*worktrees\/t1 [0-9a-f]{40}\n/u);
+			assert.match(error.message, /^Command failed: git -C \S*repo twig new -b pi-durable\/1795968931933-t1 \S*worktrees\/t1 [0-9a-f]{40}\n/u);
 			assert.match(error.message, /fatal: cannot create directory at 'src\/deep': No space left on device$/u);
 			assert.match(error.message, /Preparing worktree \(new branch/u, "the other lines git printed stay");
 			assert.doesNotMatch(error.message, /Updating files|Filtering content|\d+%|\r/u);
@@ -98,7 +99,7 @@ test("a failure without stderr says what happened: stdout, Node's own message, o
 test("the other helper failures in a worktree are as readable", async () => {
 	const { top, repo, fakeGit } = fixture();
 	const { worktree } = await ensureWorktree(repo, join(top, "session"), "1795968931933-test", "t2");
-	assert.ok(existsSync(join(worktree.path, ".git")), "a worktree is made through a quiet git (twig's or git's)");
+	assert.ok(existsSync(join(worktree.path, ".git")), "a worktree is made (through twig or git)");
 	fakeGit(`case " $* " in *" status "*) ${NO_SPACE} ;; esac`);
 	const summary = await summarizeWorktree(worktree, true);
 	assert.match(summary, /^Could not inspect worktree \S+t2: Command failed: git -C \S+t2 status --porcelain\nPreparing worktree/u);
@@ -106,14 +107,16 @@ test("the other helper failures in a worktree are as readable", async () => {
 	assert.doesNotMatch(summary, /Updating files|\d+%/u);
 });
 
-test("without twig, git worktree add takes over, quietly", async () => {
+test("without twig, git worktree add takes over, quietly; twig itself gets no --quiet", async () => {
 	const { top, repo, fakeGit, calls } = fixture();
 	fakeGit(`case " $* " in *" twig new "*) echo "git: 'twig' is not a git command. See 'git --help'." >&2; exit 1 ;; esac`);
 	const { worktree } = await ensureWorktree(repo, join(top, "session"), "1795968931933-test", "t3");
 	assert.ok(existsSync(join(worktree.path, ".git")));
 	const made = calls().filter((call) => / (twig new|worktree add) /u.test(call));
 	assert.equal(made.length, 2);
-	assert.match(made[0]!, / twig new --quiet -b pi-durable\/1795968931933-t3 /u);
+	// Twig 0.8 takes an option it does not know as a reason to fall back to a full checkout.
+	assert.match(made[0]!, / twig new -b pi-durable\/1795968931933-t3 /u);
+	assert.doesNotMatch(made[0]!, /--quiet/u);
 	assert.match(made[1]!, / worktree add --quiet -b pi-durable\/1795968931933-t3 /u);
 	// A git worktree add that fails is as readable.
 	const failing = fixture();
@@ -157,4 +160,30 @@ test("a branch with commits of its own survives a failed creation", async () => 
 	await assert.rejects(() => ensureWorktree(repo, join(top, "session"), "1795968931933-test", "t3"), /No space left on device/u);
 	const branches = execFileSync(REAL_GIT, ["-C", repo, "branch", "--list", "pi-durable/*"], { encoding: "utf8" });
 	assert.match(branches, /pi-durable\/1795968931933-t3/u);
+});
+
+test("a registered leftover git cannot remove is cleared without pruning the user's other worktrees", async () => {
+	const { top, repo, fakeGit, calls } = fixture();
+	// Another worktree whose directory is away for now (an unmounted volume): only its owner may prune it.
+	const away = join(top, "away");
+	execFileSync(REAL_GIT, ["-C", repo, "worktree", "add", "-q", "-b", "away", away, "HEAD"]);
+	rmSync(away, { recursive: true, force: true });
+	const session = join(top, "session");
+	const path = join(session, "worktrees", "t5");
+	// Registered, then the checkout dies before the `.git` file is valid: `git worktree remove` refuses such a directory.
+	fakeGit(`case " $* " in *" twig new "*)
+	${JSON.stringify(REAL_GIT)} -C ${JSON.stringify(repo)} worktree add -q -b pi-durable/1795968931933-t5 ${JSON.stringify(path)} HEAD
+	rm -f ${JSON.stringify(join(path, ".git"))}
+	${NO_SPACE} ;; esac`);
+	await assert.rejects(() => ensureWorktree(repo, session, "1795968931933-test", "t5"), /No space left on device/u);
+	assert.equal(existsSync(path), false, "the half-made directory is gone");
+	const list = execFileSync(REAL_GIT, ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+	assert.doesNotMatch(list, /worktrees\/t5/u, "its registration is gone");
+	assert.match(list, /\/away\n/u, "the missing unrelated worktree is still registered");
+	assert.equal(calls().filter((call) => /worktree prune/u.test(call)).length, 0);
+	const branches = execFileSync(REAL_GIT, ["-C", repo, "branch", "--list", "pi-durable/*"], { encoding: "utf8" });
+	assert.equal(branches.trim(), "", "the branch it cut is gone");
+	fakeGit("");
+	const { worktree } = await ensureWorktree(repo, session, "1795968931933-test", "t5");
+	assert.ok(existsSync(join(worktree.path, ".git")), "and a rerun makes a real worktree");
 });

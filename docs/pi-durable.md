@@ -1743,7 +1743,9 @@ result is an ordinary linked worktree. `PI_DURABLE_TWIG=0`, or a git without `tw
 makes through bash. Its result names the branch with a diff stat and how to merge it; a finished foreground subagent
 that changed nothing has its worktree and branch removed.
 
-Both commands run with `--quiet` (twig honours it on its CoW path and its stock-Git fallback), and every git the module runs
+Twig is called with no options beyond `-b`: twig 0.8 takes one it does not know (`--quiet` included) as a reason to fall
+back to stock `git worktree add` plus `git reset --hard`, a full checkout instead of its CoW path (seen with
+`GIT_TRACE=1`). The `git worktree add` fallback runs with `--quiet`, and every git the module runs
 (`gitFailure`) reports a failure as `Command failed: <command line>` and then the last 20 lines of stderr that are not
 git's progress meters (`Updating files: 35% (40207/114875)`, Filtering content, Counting/Compressing/Receiving/Writing
 objects, Resolving deltas: split on `\r` and `\n`, dropped by name). Node's own message holds all of stderr, so a full disk
@@ -1752,13 +1754,19 @@ space left on device" at the very end. The raw `stderr`, `stdout` and `code` sta
 fallback reads `stderr`); a failure with no output says "exit N, no output" or "killed by SIGNAL", and git missing says
 `spawn git ENOENT`. The same helper serves the worktree's other git calls (status, rev-list, `worktree remove`, the
 summary's "Could not inspect worktree ..."). The sandbox module's own git helper (`src/sandbox.ts`, for cheap queries) is
-unchanged. A creation that fails undoes what it made: the half-filled directory, its worktree registration and its
-branch while that is still at its base (a branch with commits is earlier work and stays). A full disk once left a
-half-made directory that a rerun of the same call (same key, same path) would have taken for a finished worktree.
+unchanged. A creation that fails undoes what it made, and only that: the path did not exist before (an existing one is
+returned as finished), so the directory and its registration are the attempt's. It runs `git worktree remove --force
+<path>`; when git refuses (a half-made directory without a valid `.git` file), it deletes only the admin dir under
+`<git-common-dir>/worktrees/` whose `gitdir` names `<path>/.git` (as given or resolved), never a repository-wide
+`git worktree prune`, which would also drop the user's other worktrees whose directories are away for now. The branch
+goes with `git update-ref -d refs/heads/<branch> <base>`, atomic against its base, so a branch that moved (earlier work
+with commits) stays. A full disk once left a half-made directory that a rerun of the same call (same key, same path)
+would have taken for a finished worktree.
 Tests: `tests/worktrees.test.ts` (a stand-in `git` first on PATH that prints progress with `\r`, then a fatal
 line, and exits 128; the long-output cut; failures without stderr; the summary; the `git worktree add` fallback and the
-arguments of both; a checkout that dies half-way leaving nothing behind and a rerun that succeeds; a branch with
-commits surviving).
+arguments of both, twig's without `--quiet`; a checkout that dies half-way leaving nothing behind and a rerun that
+succeeds; a registered leftover with no `.git` file cleared while a missing unrelated worktree stays registered; a
+branch with commits surviving).
 
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
 agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or

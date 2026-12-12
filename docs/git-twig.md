@@ -35,9 +35,11 @@ Everything in this config that makes worktrees creates them with twig:
 
 - **pi-durable**: isolated subagents (`src/worktrees.ts`), and its system prompt tells the model
   to use `git twig new` for worktrees it makes through bash. `PI_DURABLE_TWIG=0` uses plain
-  `git worktree add`; `git-twig` is on pi-durable's own PATH. It passes `--quiet` (twig takes it on both paths) and
-  trims a failure to the command and the last lines of output that are not checkout progress, so "No space left on device"
-  is not buried under thousands of `Updating files` meters.
+  `git worktree add`; `git-twig` is on pi-durable's own PATH. It calls `git twig new -b <branch> <path> <base>` with
+  no other options: twig 0.8 takes one it does not know (`--quiet` included) as a reason to fall back to stock
+  `git worktree add` plus `git reset --hard`, a full checkout instead of its copy-on-write path. The `git worktree add`
+  fallback gets `--quiet`. A failure is trimmed to the command and the last lines of output that are not checkout
+  progress, so "No space left on device" is not buried under thousands of `Updating files` meters.
 - **Pi/OmO extensions**: `worktree-agents` and the orchestrator's worktrees outside Herdr.
 - **Herdr**: `herdr worktree create` (and so the orchestrator's workers inside Herdr) runs
   `git twig new` through `features/herdr/git-twig.patch` on the pinned source. Herdr runs
