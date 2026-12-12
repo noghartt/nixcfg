@@ -1636,7 +1636,7 @@ The feature ships its own agents (`features/pi-durable/agents/*.md`, one link pe
 - Implementation: `sonnet-worker` first for fully specified work (a findings list, ports, tests, pure modules),
   `opus-worker` for work that needs judgment (new designs, root causes, security-sensitive changes), `codex-worker`
   (GPT-5.6 Sol) and `gemini-worker` (Gemini 4 Neon through Antigravity) for alternative attempts.
-- Review: `opus-reviewer` as the first pass, `codex-reviewer` (GPT-6.2 Astra) as the stricter second opinion on the
+- Review: `opus-reviewer` as the first pass, `codex-reviewer` (GPT-6.3 Astra) as the stricter second opinion on the
   same SHA, `security-reviewer` (Codex) for CI trust boundaries, secrets, authorization and data exposure.
 - Read-only: `scout` (Sonnet) for targeted questions, `explore` (a file replacing the built-in, on Sonnet instead of
   the parent's Opus) for whole-area audits, `observability` (Sonnet) for production investigation through the

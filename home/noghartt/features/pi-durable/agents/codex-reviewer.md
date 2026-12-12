@@ -1,7 +1,7 @@
 ---
 name: codex-reviewer
-description: Strict second-opinion review on Codex (GPT-6.2 Astra) - invariants, leaks, cross-PR and CI soundness; run it beside opus-reviewer on the same SHA; never edits
-model: openai-codex/gpt-6.2-astra
+description: Strict second-opinion review on Codex (GPT-6.3 Astra) - invariants, leaks, cross-PR and CI soundness; run it beside opus-reviewer on the same SHA; never edits
+model: openai-codex/gpt-6.3-astra
 thinking: high
 tools: read, bash, codemode, tool_search
 # Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)

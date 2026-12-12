@@ -10,6 +10,9 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: GPT-6.3 Astra (`openai-codex/gpt-6.3-astra`, released 2026-12-11) in `/model` for
+  `pi-durable` and `pi`, through a Nix-linked `models.json` in the agent dir until Pi's catalog lists it; the
+  `codex-reviewer`, `research-critic` and `security-reviewer` agents move to it from GPT-6.2 Astra.
 - **home/noghartt/pi-durable**: Antigravity agents (`gemini`, `gemini-worker`) run in the background: `subagent` with
   `background: true` and `/agents spawn` start one agy run as a background task of the conversation, reported like a
   background subagent's answer (worktree summary included), counted by `/goal` and `/queue`, shown in the agents

@@ -46,5 +46,9 @@ in
     ) (lib.filterAttrs (name: _: lib.hasSuffix ".md" name) (builtins.readDir ./agents))
     // {
       "pi/agent/skills/research".source = ./skills/research;
+      # Models Pi's bundled and pi.dev catalogs do not list yet (GPT-6.3 Astra on the
+      # Codex subscription); an entry replaces the catalog's own once it has that ID.
+      # Shared with `pi`, which reads the same agent dir.
+      "pi/agent/models.json".source = ./models.json;
     };
 }

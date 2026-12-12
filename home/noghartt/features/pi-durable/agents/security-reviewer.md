@@ -1,7 +1,7 @@
 ---
 name: security-reviewer
-description: Security review on Codex (GPT-6.2 Astra) of a change, PR or area - CI and GitHub Actions trust boundaries, secrets, authorization and tenant isolation, data exposure; reports attacks with evidence; never edits
-model: openai-codex/gpt-6.2-astra
+description: Security review on Codex (GPT-6.3 Astra) of a change, PR or area - CI and GitHub Actions trust boundaries, secrets, authorization and tenant isolation, data exposure; reports attacks with evidence; never edits
+model: openai-codex/gpt-6.3-astra
 thinking: high
 tools: read, bash, codemode, tool_search
 # Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
