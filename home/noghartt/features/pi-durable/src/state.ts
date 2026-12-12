@@ -59,6 +59,14 @@ export type IdentityState = {
 	swarm?: boolean;
 };
 
+/**
+ * A subagent whose answer goes to the conversation that started it: its turn ending is that answer, so it cannot end its
+ * turn to wait for a report. Not a swarm member (its answers go nowhere; it waits on the board), nor main or a branch.
+ */
+export function answersToParent(identity: IdentityState | undefined): identity is IdentityState & { parent: number } {
+	return identity?.parent !== undefined && identity.swarm !== true;
+}
+
 export const Identity = defineDoc<IdentityState>({
 	kind: "pi-durable.identity",
 	version: 1,

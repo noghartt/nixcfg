@@ -38,12 +38,15 @@ terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only
   proactively, read the rex-workflows skill" left agents renaming their tab and little else
   (14 days of sessions: ~16k bash calls, ~20 `rex window new`, ~40 `rex capture`). pi-durable
   gives Rex's text to user-facing conversations only, since it tells the agent to name the tab;
-  subagents get `SUBAGENT_REX` instead (read panes and `program_status`, a long job in a tab of
-  its own through `watch`'s `pane`, never rename, focus or type into the user's pane). A
-  conversation in an sbx sandbox gets neither: its commands cannot reach the Rex server.
+  subagents get `SUBAGENT_REX` instead (read panes and `program_status`, a server beside their
+  work in a tab of its own through `watch`'s `pane`, tests and builds waited for in one blocking
+  bash call since a subagent's turn ending is its answer, never rename, focus or type into the
+  user's pane), and swarm members, who wait on the board, `MEMBER_REX` (a long job in a tab of
+  its own through `pane`). A conversation in an sbx sandbox gets neither: its commands cannot
+  reach the Rex server.
 - **Jobs in a Rex tab** (pi-durable). `watch` with `pane: true` runs its command in a tab of its
-  own that wakes the agent on exit; the prompt suggests it for test suites, builds and servers.
-  See `docs/pi-durable.md` Tools.
+  own that wakes the agent on exit; the prompt suggests it for test suites, builds and servers
+  (to a subagent only for servers). See `docs/pi-durable.md` Tools.
 - **`rex` skill** (`features/cli/agents/skills/rex/`), one skill for when and how: background tabs
   for servers and long jobs, tabs for big diffs or output, reading other panes with scrollback
   (`format`, not `capture`), other agents' `program_status`, verifying results where the user can

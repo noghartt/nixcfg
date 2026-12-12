@@ -6,10 +6,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
+	type ConversationId,
 	defineExtension,
 	defineTask,
 	defineTool,
+	type DocumentReader,
 	type Extension,
 	type TaskRuntime,
 	type TaskId,
@@ -457,6 +460,40 @@ export async function watcherOutput(
 	return `${head}\nOutput (${where}):\n${tail.text.trimEnd() || "(none yet)"}`;
 }
 
+/** What stopWatchers reads and writes through: a tool call's API or a task's runtime. */
+export type WatcherCaller = Pick<DocumentReader, "snapshot"> & {
+	getTask(id: TaskId, context: Context): Promise<{ state: { status: string } } | undefined>;
+	memo?<T extends JsonValue>(name: string, candidate: T, context: Context): Promise<T>;
+};
+
+/**
+ * Stop the watchers `conversationId` still has running, as `conversations stop` does (a command's log stays readable with
+ * `conversations read`), and return their names. For a subagent that answered: nobody waits on what they would report,
+ * and each report would wake it to answer again. With a `key`, the names found are the caller's memo, so a rerun after a
+ * crash stops and names the same ones, already ended by then.
+ */
+export async function stopWatchers(
+	caller: WatcherCaller,
+	abort: (taskId: TaskId, context: Context) => Promise<unknown>,
+	conversationId: ConversationId,
+	key: string | undefined,
+	context: Context,
+): Promise<string[]> {
+	const running: { taskId: number; name: string }[] = [];
+	for (const watcher of Object.values((await caller.snapshot(Background, conversationId, context))?.watchers ?? {})) {
+		const task = await caller.getTask(watcher.taskId, context);
+		if (task !== undefined && task.state.status !== "terminal") running.push({ taskId: watcher.taskId, name: watcher.name });
+	}
+	const stopped = key === undefined || caller.memo === undefined ? running : await caller.memo(key, running, context);
+	for (const watcher of stopped) await abort(watcher.taskId as TaskId, context).catch(() => undefined);
+	return stopped.map((watcher) => watcher.name);
+}
+
+/** The line a parent gets after a subagent's answer when its watchers were stopped. */
+export function stoppedWatchersNote(names: readonly string[]): string | undefined {
+	return names.length === 0 ? undefined : `Stopped its watchers still running: ${names.join(", ")}.`;
+}
+
 /** Watch a file or directory until the watcher stops (or after the first change, `once`). */
 async function runFile(task: { input: WatchInput; id: TaskId }, runtime: Runtime, context: Context): Promise<void> {
 	const { name, path, once } = task.input;
@@ -587,9 +624,12 @@ export function createWatchExtension(defaultCwd: string): Extension {
 		name: "watch",
 		description:
 			"Start a background watcher that wakes you with a message: when a command exits or prints a matching line " +
-			"(a test run, a build, a dev server becoming ready), when files change, or when a timer fires. Returns at once; " +
-			"keep working or end your turn, and the report arrives as a new message. A command is also how to run a " +
-			"background process (a server, a long build): read what it printed so far with conversations read <name>, " +
+			"(a test run, a build, a dev server becoming ready), when files change, or when a timer fires. Returns at once, " +
+			"and the report arrives as a new message: keep working, or in the main conversation end your turn to wait for " +
+			"it. A subagent's turn ending is its answer, so a subagent waits for a command in one blocking bash call " +
+			"instead and watches only what runs beside its work (a server); its watchers stop when it answers. " +
+			"A command is also how to run a background process (a server, a long build): read what it printed so far with " +
+			"conversations read <name>, " +
 			"list watchers with conversations list, end one with conversations stop <name>. " +
 			"A timer is a one-off reminder to you; a prompt at a time or on a recurrence (a check every hour, a report at " +
 			"18:00) is the schedule tool's job, where you have it.",
