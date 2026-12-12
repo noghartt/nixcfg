@@ -1481,13 +1481,35 @@ Such a subagent has no conversation (nothing for `/switch`, `conversations send`
 background mode (nor `/agents spawn`); `parallel` runs it like any other.
 
 The feature ships its own agents (`features/pi-durable/agents/*.md`, one link per file into
-`<agent dir>/agents/`): Anthropic first for implementation (`opus-worker`, the default;
-`sonnet-worker` for contained edits; `scout` and `opus-reviewer` read-only), Codex for second
-opinions and alternative attempts (`codex-reviewer` on GPT-6.2 Astra, `codex-worker` on GPT-5.6
-Sol), and Antigravity on Gemini 4 Neon (`gemini` read-only, `gemini-worker` writing). `researcher`
-(Sonnet) and `research-critic` (Codex) serve `/research`. The read-only ones and the researchers
-set `mcp: readonly` and list `codemode, tool_search` among their tools, which is how they reach servers whose
-tools are not `direct`.
+`<agent dir>/agents/`, so hand-added files beside them survive):
+
+- Implementation: `sonnet-worker` first for fully specified work (a findings list, ports, tests, pure modules),
+  `opus-worker` for work that needs judgment (new designs, root causes, security-sensitive changes), `codex-worker`
+  (GPT-5.6 Sol) and `gemini-worker` (Gemini 4 Neon through Antigravity) for alternative attempts.
+- Review: `opus-reviewer` as the first pass, `codex-reviewer` (GPT-6.2 Astra) as the stricter second opinion on the
+  same SHA, `security-reviewer` (Codex) for CI trust boundaries, secrets, authorization and data exposure.
+- Read-only: `scout` (Sonnet) for targeted questions, `explore` (a file replacing the built-in, on Sonnet instead of
+  the parent's Opus) for whole-area audits, `observability` (Sonnet) for production investigation through the
+  Telepatia MCP, `gemini` for a second opinion from another model family. `researcher` (Sonnet) and
+  `research-critic` (Codex) serve `/research`.
+- `pr-babysitter` (Sonnet) runs the `pr-babysit` skill as a background subagent: CI, conflicts, a stack brought up to
+  date bottom-up, review comments, replies drafted and never posted.
+
+The read-only ones and the researchers list `codemode, tool_search` among their tools, which is how they reach
+servers whose tools are not `direct`, and set `mcp: readonly`, except `observability`: the Telepatia gateway marks only
+its analytics tools (bar `execute_sql`) `readOnlyHint`, so `readonly` takes it at its word and drops every Datadog and
+Langfuse tool. It lists the read tools by name instead, with no globs so a tool the gateway adds stays out until
+listed, leaving out what creates, toggles or publishes, incidents, credentials, free SQL and the tools meant for
+clinical or user content; Langfuse traces, LaunchDarkly targeting and PostHog queries stay although they can return
+personal data (the file's comment says which and why).
+
+The bodies come from a review of a week of sessions (45 sessions, 271 conversations): workers polled with `sleep`
+for about 20 hours and read files through `cat`/`sed` in contexts of 270k tokens (median), so they wait in one
+blocking call (never by ending the turn, which hands the parent a "still waiting" answer as the result) and read with
+`read`; parents repeated the same git and GitHub rules in most tasks (`gc.auto=0` against ref-lock
+noise in shared object stores, no `--help` pager, never push), so the bodies carry them; codex-reviewer streamed
+acknowledgements to its parent (117 messages), so reviewers send nothing until their one final report; and the
+parent chose Opus `explore` and `general` for read-only audits a Sonnet scout handled as well.
 
 **Profiles** (`src/profiles.ts`, `src/capabilities.ts`) are capability sets, no persona: which
 skills, MCP servers and tools, slash commands and tools a conversation has. The human's main
@@ -1751,7 +1773,9 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   over a bash `sleep` and a check, or over `swarm_wait`/`read_board`, returning only the final or new state; scripts
   have no timers), the same change across many files, independent calls (`Promise.all`), and many images to judge
   (`models.classify`); plain tools for a single simple call. The worker agents (`opus-worker`, `sonnet-worker`,
-  `codex-worker`) say the same in brief.
+  `codex-worker`) say the same in brief, except for polling: they wait in one blocking bash call, since a polling
+  script holds one of the few codemode workers every subagent shares, and a subagent that ends its turn to wait on
+  `watch` hands its parent a "still waiting" answer as its result.
 
 Tests (`tests/codemode.test.ts`): the `defaultTools` rules, the setting from real global and project settings
 files (an untrusted project's ignored) and the environment, `inlineBudget`, installing with models and no MCP,

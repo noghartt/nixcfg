@@ -10,6 +10,10 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: new agents `pr-babysitter` (Sonnet, the `pr-babysit` skill as a background subagent,
+  stacks bottom-up), `security-reviewer` (Codex: CI trust boundaries, secrets, authorization, data exposure) and
+  `observability` (Sonnet, read-only Datadog, Langfuse, Kubernetes, LaunchDarkly and PostHog tools of the Telepatia
+  MCP listed by name, since the gateway's partial annotations make `mcp: readonly` drop them; no free SQL).
 - **home/noghartt/pi-durable**: the Antigravity (`agy`) integration is back (the `antigravity` tool, `runner:
   antigravity` agents `gemini` and `gemini-worker`, Antigravity swarm members). Google's 2026-12-01 terms allow
   calling the unmodified agy CLI as a subagent or headless from another harness; only reusing its OAuth tokens or
@@ -305,6 +309,14 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: agents reworked from a review of a week of sessions (45 sessions, 271 conversations,
+  `docs/pi-durable.md` Agents). Workers wait on a long command in one blocking call instead of `sleep` polling or
+  ending the turn, read with `read` and edit with `edit`, carry the git rules parents kept repeating (`gc.auto=0`, no
+  `--help` pager, new commits only, never push unless told), stop with a blocked report on open decisions, and end
+  with a fixed report that includes commands the user can run from a fresh shell. `sonnet-worker` is the first choice
+  for fully specified work, `opus-worker` for work that needs judgment. Reviewers send nothing to their parent until
+  one final report (verdict, SHA, ranked findings with evidence, re-review mode). `scout` carries the read-only GitHub
+  rules and checks the shared `gh` rate limit; an `explore` file replaces the built-in on Sonnet.
 - **overlays**: Codex 0.166.0 → 0.177.0.
 - **home/noghartt/git-twig**: 0.6.0 → 0.8.0 (native creation beside large untracked trees takes seconds, not
   minutes), patched so a blobless partial clone keeps copy-on-write when Git must write paths whose blobs are
