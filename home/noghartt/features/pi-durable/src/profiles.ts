@@ -16,8 +16,9 @@ import { parse } from "yaml";
  *   commands: [research, btw]                       # feature commands, prompt templates, skill:<name>
  *   tools: [read, bash, web_*]                      # coding and agent tools (not MCP tools)
  *
- * `mcp` also takes `"*"` (every server), `none`, or `readonly` (every server, only tools marked `readOnlyHint`, and
- * every tool of a server that marks none of its tools either way).
+ * `mcp` also takes `"*"` (every server), `none`, or `readonly` (every server, only tools marked `readOnlyHint` or
+ * listed in the server's `readOnlyTools` in the global mcp.json, and every tool of a server that marks none of its
+ * tools either way and lists none).
  */
 
 /** Names kept by `allow` (every name when absent), minus those matching `deny`. Globs: `*` any run, `?` one character. */
@@ -130,7 +131,8 @@ export type McpToolInfo = {
 	 * Its server marks none of its tools `readOnlyHint` or `destructiveHint` (a gateway such as LiteLLM that drops
 	 * annotations, or a server that never sets them). Such a server says nothing about which tools change things, so
 	 * `readonly` keeps them rather than leaving read-only agents with none of the server; a server that annotates some
-	 * tools is taken at its word for the rest.
+	 * tools is taken at its word for the rest. A server with `readOnlyTools` in the user's mcp.json is never this: the
+	 * list says which of its tools are read-only (`readOnly` is then true for them), and the rest are not.
 	 */
 	readonly unannotated?: boolean;
 };

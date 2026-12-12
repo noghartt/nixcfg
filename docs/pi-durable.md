@@ -1498,7 +1498,8 @@ The feature ships its own agents (`features/pi-durable/agents/*.md`, one link pe
 The read-only ones and the researchers list `codemode, tool_search` among their tools, which is how they reach
 servers whose tools are not `direct`, and set `mcp: readonly`, except `observability`: the Telepatia gateway marks only
 its analytics tools (bar `execute_sql`) `readOnlyHint`, so `readonly` takes it at its word and drops every Datadog and
-Langfuse tool. It lists the read tools by name instead, with no globs so a tool the gateway adds stays out until
+Langfuse tool (the user's `readOnlyTools` in the server's `mcp.json` entry, see MCP, is what lets the other read-only
+agents keep the reads too). It lists the read tools by name instead, with no globs so a tool the gateway adds stays out until
 listed, leaving out what creates, toggles or publishes, incidents, credentials, free SQL and the tools meant for
 clinical or user content; Langfuse traces, LaunchDarkly targeting and PostHog queries stay although they can return
 personal data (the file's comment says which and why).
@@ -1528,8 +1529,10 @@ tools: [read, bash, web_*]                      # every other tool (not MCP tool
 ```
 
 `mcp` also takes `"*"`, `none` and `readonly` (every server, only tools a server marks
-`readOnlyHint`; a server that marks none of its tools `readOnlyHint` or `destructiveHint`, as one behind a
-LiteLLM gateway that drops annotations, says nothing either way, so all its tools are kept rather than none); a field takes `"*"` (everything) and `none` too. Built in: `main`, everything,
+`readOnlyHint` or the user lists in that server's `readOnlyTools`; a server that marks none of its tools
+`readOnlyHint` or `destructiveHint` and has no `readOnlyTools`, as one behind a LiteLLM gateway that drops
+annotations, says nothing either way, so all its tools are kept rather than none). `readOnlyTools` is how the user
+vouches for the reads of a server whose annotations are missing or partial (see MCP); a field takes `"*"` (everything) and `none` too. Built in: `main`, everything,
 today's behaviour; a file named `main` replaces it, and everything extending it inherits from it.
 Unknown fields, unknown `extends`, loops and malformed values (a list member that is not a string, a
 number where a list goes, a non-string `name`) are warnings, and the profile is left out; nothing is
@@ -1811,6 +1814,24 @@ and the `/mcp` manager view. So it reads the same files as `pi`, and either can 
   browser (not over SSH, where the screen takes the redirected URL pasted from the browser instead). Tokens land
   in `<agent dir>/mcp-auth.json`, shared with `pi`, refreshed when they expire. A sign-in done elsewhere (`pi-durable
   mcp login` run by the agent) is picked up before the next prompt. `/mcp logout <server>` deletes them.
+- Read-only tools: `"readOnlyTools": ["get_*", "list_*", "query_logs"]` on a server entry of the **global**
+  `mcp.json`: the server's own tool names (not the `mcp__<server>__` ones), with the profiles' globs (`*`, `?`).
+  Listed tools count as read-only wherever `readOnlyHint` would make them so: the `readonly` filter of the read-only
+  agents (`mcp: readonly`) and safe replay after a crash (`replay: "safe"`). It is for servers that annotate nothing or
+  only some tools, such as a LiteLLM gateway that passes annotations through for a few tools: without it `readonly`
+  keeps only the annotated tools of a partly annotated server, and every tool of one with no annotations at all. With
+  a list, the user is taken at their word instead: the tools it names and the annotated ones are read-only, the rest
+  are not, annotated server or not (an empty list is as if absent). The list wins over a server's own
+  `readOnlyHint: false` or `destructiveHint` too, so it names only tools the user knows to be reads. The key is
+  pi-durable's: pi's validator (`validateMcpServerConfig`, which hands the entry to pi-mcp's
+  `validateMcpServerFields`) keeps keys it does not know and checks only its own, so `pi` accepts the same file,
+  ignores the list, and `/mcp`'s saves leave it in the entry (`pi mcp add` of an existing name replaces the whole entry, list included). Only the global file may set it,
+  since a repository must not decide which tools read-only agents get: a trusted project's `.pi/mcp.json` entry that
+  carries it keeps its server but loses the list, with a config warning (the same "MCP servers need attention" notice
+  as other config problems), and an override of a global server cannot set it either (pi refuses overrides with keys
+  beyond `enabled`, `exposure` and `toolExposure`, and its own error says so). A value that is not a list of
+  non-empty strings is a warning too, and the field is ignored. `/reload` applies an edit; `/mcp`'s server view says
+  how many of the connected server's tools the list covers (`pi mcp list` is pi's and does not show it).
 
 **Tools.** Each enabled server with any tool not hidden is a Durable extension `mcp:<server>` whose code mode namespace is
 `mcp__<server>` (description from the config, else the server's instructions), re-installed whenever its tools
@@ -1836,8 +1857,8 @@ compile its schema (else its text); a `structuredContent` that breaks the server
 out rather than failing the call, since pi never checks it. Calls with `readOnlyHint` replay safely after a crash; others are reported
 interrupted. Servers run on this machine, like the research tools, also when the session's tools are in a
 sandbox. Which servers and tools a conversation gets is its profile's `mcp` (see Profiles), never its `tools`;
-the read-only agents get only tools marked `readOnlyHint` (`mcp: readonly`), or every tool of a server that
-annotates none (see Profiles).
+the read-only agents get only tools marked `readOnlyHint` or listed in the server's `readOnlyTools` (`mcp:
+readonly`), or every tool of a server that annotates none and lists none (see Profiles).
 
 **Startup.** Servers connect in the background as the session opens. pi's MCP runtime is loaded only once a server is
 enabled, after the first frame. The first prompt waits up to 10 s for the first attempts of servers with tools
@@ -1859,7 +1880,9 @@ authorization server: the exposure mapping, a Harness turn whose faux model call
 script that calls codemode-exposed tools (one breaking its own output schema), an `Authorization` header from the environment, a 401 server shown as
 needing sign-in, `/mcp login` through registration, an approved authorization and the loopback callback to a
 connected server with stored tokens, `/mcp logout`, enable/disable saved to `mcp.json`, `/reload` dropping a
-removed server; with the session's code mode on, the same turn through it, which MCP neither replaces nor removes
+removed server; `readOnlyTools` (a partly annotated and a fully unannotated server kept by name and glob, the
+`/mcp` count, pi's own loader accepting the key, a project file's full entry and override unable to set it, malformed
+values warned and ignored, an edit applied by `/reload`); with the session's code mode on, the same turn through it, which MCP neither replaces nor removes
 when no server needs it; with it off, MCP's own (no `models`) while a server needs it, replaced by the session's
 when it is turned on again.
 
