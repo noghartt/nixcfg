@@ -31,7 +31,7 @@ import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
  *   thinking: high
  *   profile: research                    # a capability profile; default: its parent's
  *   tools: read, bash                    # narrowing, as in profiles: skills, mcp, commands, tools
- *   mcp: readonly                        # only MCP tools marked readOnlyHint
+ *   mcp: readonly                        # only MCP tools marked readOnlyHint (or in a server's readOnlyTools)
  *   isolation: worktree                  # its own git worktree and branch; default none
  *                                        # sandbox[:kind]: its own sbx sandbox VM; keepSandbox: true keeps it
  *   maxTurns: 40

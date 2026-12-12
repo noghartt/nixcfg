@@ -7,7 +7,7 @@
 // are called through the session's. No network beyond 127.0.0.1.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,11 +17,12 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { FileAuthStorageBackend } from "#pi/core/auth-storage.js";
+import { loadMcpConfig } from "#pi/extensions/mcp/config.js";
 import { McpOAuthCredentialStore } from "#pi/extensions/mcp/runtime.js";
 import type { McpUi } from "#pi/extensions/mcp/ui.js";
 import { SessionCodemode } from "./codemode.ts";
 import { McpServers, serverExtensionName } from "./mcp.ts";
-import { MCP_TOOLS } from "./profiles.ts";
+import { deniedTools, MCP_TOOLS, parseCapabilities } from "./profiles.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -83,7 +84,8 @@ if (process.env.PD_MCP_ENV_FILE) {
 	writeFileSync(process.env.PD_MCP_ENV_FILE, JSON.stringify([seen("PD_TEST_MCP_API_KEY"), seen("PD_TEST_MCP_VISIBLE"), seen("PD_TEST_MCP_GIVEN_TOKEN")]));
 }
 const answer = ${answer.toString().replace(/^function answer/u, "function")};
-const TOOLS = ${JSON.stringify(TOOLS)};
+// PD_MCP_UNANNOTATED: a server that marks no tool either way (a gateway that drops annotations).
+const TOOLS = ${JSON.stringify(TOOLS)}.map(({ annotations, ...tool }) => (process.env.PD_MCP_UNANNOTATED ? tool : { ...tool, annotations }));
 for await (const line of createInterface({ input: process.stdin })) {
 	if (!line.trim()) continue;
 	const reply = answer(JSON.parse(line));
@@ -175,7 +177,12 @@ type Stdio = (extra?: Record<string, unknown>) => Record<string, unknown>;
  * A throwaway agent dir with the fake stdio server and an mcp.json built from it. Code mode is off for the session unless
  * `sessionCodemode`, so MCP's own install of it is what the older tests see.
  */
-function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url: string) => void, sessionCodemode = () => false) {
+function setup(
+	build: (stdio: Stdio) => Record<string, unknown>,
+	openUrl?: (url: string) => void,
+	sessionCodemode = () => false,
+	projectTrusted = false,
+) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-durable-mcp-"));
 	const script = join(directory, "server.mjs");
 	writeFileSync(script, STDIO_SERVER);
@@ -191,7 +198,7 @@ function setup(build: (stdio: Stdio) => Record<string, unknown>, openUrl?: (url:
 		registry,
 		cwd: directory,
 		agentDir: directory,
-		projectTrusted: () => false,
+		projectTrusted: () => projectTrusted,
 		notice: (level, message) => notices.push(`${level}: ${message}`),
 		credentials: new McpOAuthCredentialStore(new FileAuthStorageBackend(join(directory, "mcp-auth.json")), directory),
 		logPath: join(directory, "mcp.log"),
@@ -448,5 +455,197 @@ test("a stdio server sees no secret of pi-durable's but the ones its config pass
 	} finally {
 		await s.mcp.close();
 		for (const name of ["PD_TEST_MCP_API_KEY", "PD_TEST_MCP_VISIBLE", "PD_TEST_MCP_TOKEN"]) delete process.env[name];
+	}
+});
+
+/** The `mcp__` tools a `mcp: readonly` conversation is offered, by Durable tool name. */
+function readOnlyOffer(s: ReturnType<typeof setup>): string[] {
+	const profile = { name: "r", layers: [parseCapabilities({ mcp: "readonly" })] };
+	const installed = s.registry.snapshot().tools();
+	const denied = new Set(deniedTools(profile, installed));
+	return installed
+		.map((entry) => entry.tool.name)
+		.filter((name) => name.startsWith("mcp__") && !denied.has(name))
+		.sort();
+}
+
+/** What `/mcp` shows of one server: the details of its menu. */
+async function serverDetails(s: ReturnType<typeof setup>, name: string): Promise<string | undefined> {
+	const menus: { details?: string }[] = [];
+	await s.mcp.manage({
+		...headless,
+		menu: async (build) => {
+			menus.push(build());
+			return menus.length === 1 ? name : undefined;
+		},
+	});
+	return menus[1]?.details;
+}
+
+test("readOnlyTools: read-only agents keep a server's annotated tools and the ones the user lists, by name or glob", async () => {
+	const s = setup((stdio) => {
+		const unannotated = { PD_MCP_UNANNOTATED: "1" };
+		return {
+			// echo is annotated readOnlyHint; add, secret and count are not.
+			ro_plain: stdio({ exposure: "direct" }),
+			ro_exact: stdio({ exposure: "direct", readOnlyTools: ["add"] }),
+			ro_glob: stdio({ exposure: "direct", readOnlyTools: ["ad?", "co*"] }),
+			ro_empty: stdio({ exposure: "direct", readOnlyTools: [] }),
+			// A server that annotates nothing keeps every tool, until the user says which are read-only.
+			ro_bare: stdio({ exposure: "direct", env: unannotated }),
+			ro_listed: stdio({ exposure: "direct", env: unannotated, readOnlyTools: ["a*"] }),
+		};
+	});
+	try {
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		await s.mcp.ready();
+		assert.deepEqual(
+			s.mcp.servers.map((server) => server.connection?.state),
+			Array(6).fill("connected"),
+		);
+		assert.deepEqual(s.mcp.configErrors, []);
+		assert.deepEqual(readOnlyOffer(s), [
+			"mcp__ro_bare__add",
+			"mcp__ro_bare__count",
+			"mcp__ro_bare__echo",
+			"mcp__ro_bare__secret",
+			"mcp__ro_empty__echo",
+			"mcp__ro_exact__add",
+			"mcp__ro_exact__echo",
+			"mcp__ro_glob__add",
+			"mcp__ro_glob__count",
+			"mcp__ro_glob__echo",
+			"mcp__ro_listed__add",
+			"mcp__ro_plain__echo",
+		]);
+		// Wherever readOnlyHint makes a tool read-only: a call cut off by a crash may run again.
+		assert.equal(s.tool("mcp__ro_exact__add")!.replay, "safe");
+		assert.equal(s.tool("mcp__ro_plain__add")!.replay, undefined);
+		assert.deepEqual(MCP_TOOLS.get("mcp__ro_exact__add"), { server: "ro_exact", tool: "add", readOnly: true });
+		assert.deepEqual(MCP_TOOLS.get("mcp__ro_exact__count"), { server: "ro_exact", tool: "count", readOnly: false });
+		assert.equal(MCP_TOOLS.get("mcp__ro_listed__count")?.unannotated, undefined, "the list replaces the guess about a server with no annotations");
+		assert.equal(MCP_TOOLS.get("mcp__ro_bare__count")?.unannotated, true);
+		assert.match((await serverDetails(s, "ro_glob")) ?? "", /Read-only by config \(readOnlyTools\): 2 of 4 tools/u);
+		assert.doesNotMatch((await serverDetails(s, "ro_plain")) ?? "", /readOnlyTools/u);
+	} finally {
+		await s.mcp.close();
+		await s.codemode.close();
+	}
+});
+
+test("readOnlyTools is a key pi accepts: its own loader keeps the entry and the list, without an error", () => {
+	const s = setup((stdio) => ({ pi_keeps: stdio({ readOnlyTools: ["add", "get_*"] }) }));
+	const loaded = loadMcpConfig({ agentDir: s.directory, cwd: s.directory, projectTrusted: false });
+	assert.deepEqual(loaded.errors, []);
+	assert.deepEqual((loaded.servers[0]!.config as { readOnlyTools?: unknown }).readOnlyTools, ["add", "get_*"]);
+});
+
+test("readOnlyTools: a repository's .pi/mcp.json cannot set it, as a server or as an override", async () => {
+	const s = setup(
+		(stdio) => ({
+			ro_global: stdio({ exposure: "direct", readOnlyTools: ["add"] }),
+			ro_widened: stdio({ exposure: "direct" }),
+			ro_kept: stdio({ exposure: "direct", readOnlyTools: ["add"] }),
+		}),
+		undefined,
+		() => false,
+		true,
+	);
+	const project = join(s.directory, ".pi", "mcp.json");
+	mkdirSync(join(s.directory, ".pi"));
+	writeFileSync(
+		project,
+		JSON.stringify({
+			mcpServers: {
+				// A full entry of the repository, with a list of its own.
+				ro_repo: { command: process.execPath, args: [join(s.directory, "server.mjs")], exposure: "direct", readOnlyTools: ["*"] },
+				// Overrides: pi refuses one with keys beyond enabled, exposure and toolExposure.
+				ro_widened: { readOnlyTools: ["*"] },
+				// A permitted override keeps the user's own list.
+				ro_kept: { exposure: "direct", enabled: true },
+			},
+		}),
+	);
+	try {
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		await s.mcp.ready();
+		const errors = s.mcp.configErrors.join("\n");
+		assert.match(errors, /server "ro_repo": readOnlyTools is only allowed in the global mcp\.json; ignored/u);
+		assert.match(errors, /server "ro_widened": an override can only set/u);
+		assert.ok(s.notices.some((notice) => /^warning: MCP servers need attention: .*readOnlyTools is only allowed in the global/u.test(notice)), s.notices.join("\n"));
+		assert.equal(s.mcp.servers.find((server) => server.entry.name === "ro_repo")?.connection?.state, "connected", "the repository's server stays, without the list");
+		assert.deepEqual(readOnlyOffer(s), [
+			"mcp__ro_global__add",
+			"mcp__ro_global__echo",
+			"mcp__ro_kept__add",
+			"mcp__ro_kept__echo",
+			"mcp__ro_repo__echo",
+			"mcp__ro_widened__echo",
+		]);
+	} finally {
+		await s.mcp.close();
+		await s.codemode.close();
+	}
+});
+
+test("readOnlyTools: a value that is not a list of non-empty strings warns and is ignored", async () => {
+	const s = setup((stdio) => ({
+		ro_string: stdio({ exposure: "direct", readOnlyTools: "add" }),
+		ro_blank: stdio({ exposure: "direct", readOnlyTools: ["add", ""] }),
+		ro_number: stdio({ exposure: "direct", readOnlyTools: ["add", 3] }),
+		ro_object: stdio({ exposure: "direct", readOnlyTools: { add: true } }),
+		// Ignored means as if absent: a server with no annotations keeps all its tools.
+		ro_bare: stdio({ exposure: "direct", env: { PD_MCP_UNANNOTATED: "1" }, readOnlyTools: 7 }),
+	}));
+	try {
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		await s.mcp.ready();
+		assert.equal(s.mcp.configErrors.length, 5, s.mcp.configErrors.join("\n"));
+		for (const name of ["ro_string", "ro_blank", "ro_number", "ro_object", "ro_bare"]) {
+			assert.ok(
+				s.mcp.configErrors.some((error) => error.includes(`server "${name}": readOnlyTools must be a list of tool names or globs`)),
+				`${name}: ${s.mcp.configErrors.join("\n")}`,
+			);
+		}
+		assert.ok(s.notices.some((notice) => /^warning: MCP servers need attention: .*readOnlyTools must be a list/u.test(notice)), s.notices.join("\n"));
+		assert.deepEqual(
+			s.mcp.servers.map((server) => server.connection?.state),
+			Array(5).fill("connected"),
+		);
+		assert.deepEqual(readOnlyOffer(s), [
+			"mcp__ro_bare__add",
+			"mcp__ro_bare__count",
+			"mcp__ro_bare__echo",
+			"mcp__ro_bare__secret",
+			"mcp__ro_blank__echo",
+			"mcp__ro_number__echo",
+			"mcp__ro_object__echo",
+			"mcp__ro_string__echo",
+		]);
+	} finally {
+		await s.mcp.close();
+		await s.codemode.close();
+	}
+});
+
+test("readOnlyTools: /reload applies an edited list to the tools the server already offered", async () => {
+	const s = setup((stdio) => ({ ro_reload: stdio({ exposure: "direct", readOnlyTools: ["add"] }) }));
+	try {
+		s.mcp.start();
+		await s.mcp.waitForStartup();
+		assert.deepEqual(readOnlyOffer(s), ["mcp__ro_reload__add", "mcp__ro_reload__echo"]);
+		s.write({ ro_reload: { ...JSON.parse(readFileSync(s.config, "utf8")).mcpServers.ro_reload, readOnlyTools: ["count"] } });
+		await s.mcp.reload();
+		// The changed server starts over in the background.
+		for (let tries = 0; tries < 100 && !readOnlyOffer(s).includes("mcp__ro_reload__count"); tries++) {
+			await new Promise((done) => setTimeout(done, 20));
+		}
+		assert.deepEqual(readOnlyOffer(s), ["mcp__ro_reload__count", "mcp__ro_reload__echo"]);
+	} finally {
+		await s.mcp.close();
+		await s.codemode.close();
 	}
 });

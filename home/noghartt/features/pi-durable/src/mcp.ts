@@ -32,7 +32,7 @@ import type { McpMenu, McpUi } from "#pi/extensions/mcp/ui.js";
 import type { McpSignInPrompt } from "#pi/extensions/mcp/oauth.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileOf } from "./capabilities.ts";
-import { allowsMcpServer, MCP_SERVERS, MCP_TOOLS } from "./profiles.ts";
+import { allowsMcpServer, globMatch, MCP_SERVERS, MCP_TOOLS } from "./profiles.ts";
 import { envPolicy, scrubbedEnv } from "./shell-env.ts";
 
 /**
@@ -100,6 +100,53 @@ const configuredExposures = (entry: McpServerEntry): Set<McpExposure> =>
 	new Set([exposureOf(entry), ...Object.values(entry.config.toolExposure ?? {})]);
 /** Whether some of the server's tools are reachable; a server with every tool hidden offers nothing. */
 const offersTools = (entry: McpServerEntry): boolean => [...configuredExposures(entry)].some((exposure) => exposure !== "hidden");
+
+/**
+ * `readOnlyTools` is pi-durable's own key of a global server entry: the server's tool names (or globs, as profiles take
+ * them) that count as read-only wherever `readOnlyHint` would make them so (`mcp: readonly`, safe replay). pi's
+ * validator keeps keys it does not know and nothing in pi reads this one, so `pi` accepts the same file.
+ */
+const isNameList = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0);
+
+/** The entry's `readOnlyTools` once `checkReadOnlyTools` passed it; undefined when absent or empty. */
+function readOnlyGlobs(entry: McpServerEntry): readonly string[] | undefined {
+	const value = (entry.config as Record<string, unknown>).readOnlyTools;
+	return isNameList(value) && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Drops `readOnlyTools` where it may not stand, saying why: a project's `.pi/mcp.json` must not decide which tools
+ * read-only agents get, and a malformed value would make a typo grant or withhold tools unnoticed. (A project
+ * override of a global server cannot carry it either: pi's loader refuses overrides with keys other than `enabled`,
+ * `exposure` and `toolExposure`, and says so in its own error.) The server stays, without the list.
+ */
+function checkReadOnlyTools(loaded: LoadedMcpConfig): LoadedMcpConfig {
+	const errors = [...loaded.errors];
+	const servers = loaded.servers.map((entry) => {
+		const { readOnlyTools, ...config } = entry.config as Record<string, unknown>;
+		if (readOnlyTools === undefined) return entry;
+		const reason =
+			entry.scope !== "global"
+				? "readOnlyTools is only allowed in the global mcp.json; ignored"
+				: isNameList(readOnlyTools)
+					? undefined
+					: "readOnlyTools must be a list of tool names or globs (non-empty strings); ignored";
+		if (reason === undefined) return entry;
+		errors.push(`${entry.source}: server "${entry.name}": ${reason}`);
+		return { ...entry, config: config as unknown as McpServerEntry["config"] };
+	});
+	return { ...loaded, servers, errors };
+}
+
+/** What `/mcp` says about the server's `readOnlyTools`: how many of its tools they cover once it is connected. */
+function describeReadOnlyTools(server: McpServerState): string | undefined {
+	const globs = readOnlyGlobs(server.entry);
+	if (globs === undefined) return undefined;
+	const tools = server.connection?.state === "connected" ? server.connection.tools : undefined;
+	const covered = tools?.filter((tool) => globs.some((glob) => globMatch(glob, tool.name))).length;
+	return `Read-only by config (readOnlyTools): ${covered === undefined ? `${globs.length} entries` : `${covered} of ${tools!.length} tools`}`;
+}
 
 /** Short state for lists and notices; `withError` appends the first line of a failure. */
 export function describeState(server: McpServerState, withError = true): string {
@@ -291,13 +338,13 @@ export class McpServers {
 	}
 
 	#loadConfig(): LoadedMcpConfig {
-		return (
+		return checkReadOnlyTools(
 			this.#options.loadConfig?.() ??
-			loadMcpConfig({
-				agentDir: this.#options.agentDir,
-				cwd: this.#options.cwd,
-				projectTrusted: this.#options.projectTrusted(),
-			})
+				loadMcpConfig({
+					agentDir: this.#options.agentDir,
+					cwd: this.#options.cwd,
+					projectTrusted: this.#options.projectTrusted(),
+				}),
 		);
 	}
 
@@ -598,10 +645,15 @@ export class McpServers {
 		const current = new Set<string>();
 		// As pi and Codex: every tool whose name sanitizes to a shared one gets the hash suffix, whatever the order.
 		const plain = [...new Set(offered.map((tool) => tool.name))].map((tool) => createMcpToolName(name, tool));
-		// A server that marks no tool either way gives `mcp: readonly` nothing to go on (`McpToolInfo.unannotated`).
-		const unannotated = !offered.some(
-			(tool) => tool.annotations?.readOnlyHint !== undefined || tool.annotations?.destructiveHint !== undefined,
-		);
+		// The user's own list of read-only tools (`readOnlyTools`), for servers whose annotations are missing or partial.
+		const listed = readOnlyGlobs(server.entry);
+		// A server that marks no tool either way gives `mcp: readonly` nothing to go on (`McpToolInfo.unannotated`),
+		// unless the user says which of its tools are read-only: then that list is what `readonly` goes by.
+		const unannotated =
+			listed === undefined &&
+			!offered.some(
+				(tool) => tool.annotations?.readOnlyHint !== undefined || tool.annotations?.destructiveHint !== undefined,
+			);
 		for (const tool of offered) {
 			const owner = `${name}\0${tool.name}`;
 			const toolName = createMcpToolName(name, tool.name, (candidate) => {
@@ -630,7 +682,7 @@ export class McpServers {
 				server.message = `Tool ${tool.name} left out: Durable cannot compile its input schema.`;
 				continue;
 			}
-			const readOnly = tool.annotations?.readOnlyHint === true;
+			const readOnly = tool.annotations?.readOnlyHint === true || (listed?.some((glob) => globMatch(glob, tool.name)) ?? false);
 			// Profiles filter by the server's own tool name and its read-only hint, not the sanitized Durable name.
 			MCP_TOOLS.set(toolName, { server: name, tool: tool.name, readOnly, ...(unannotated ? { unannotated } : {}) });
 			tools.push(durableTool(definition, exposure, readOnly));
@@ -858,11 +910,13 @@ export class McpServers {
 						? "Auth: Authorization header"
 						: "Auth: OAuth when the server asks for it"
 				: undefined;
+		const readOnlyLine = describeReadOnlyTools(server);
 		const details = [
 			describeTransport(entry),
 			`${entry.scope ?? "config"}: ${entry.source}`,
 			...(entry.override ? [`project override: ${entry.override}`] : []),
 			...(auth === undefined ? [] : [auth]),
+			...(readOnlyLine === undefined ? [] : [readOnlyLine]),
 			`State: ${describeState(server, false)}`,
 		];
 		const error = [server.message, connection?.state === "connected" ? undefined : connection?.error]
