@@ -22,9 +22,9 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import { type AgyOutcome, DEFAULT_MODEL as AGY_DEFAULT_MODEL, execAgy } from "./antigravity.ts";
 import { type Host, oneLine } from "./host.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentDefinition } from "./agents.ts";
+import { type AgentDefinition, agySubagentModel } from "./agents.ts";
 import { Identity, MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
-import { Anchor, type ChildSpec, createChild, parentOf, prepareChild, wrapUp } from "./subagent.ts";
+import { Anchor, type ChildSpec, createChild, inherited, parentOf, prepareChild, wrapUp } from "./subagent.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 import { rootOf, TodoDoc, type TodoItem, todoSummary } from "./todo.ts";
 
@@ -65,7 +65,7 @@ Start it:
 Pick each member's model:
 - Every member runs on its agent's model; the agents list names them. general copies your own model, the dearest choice when you run on a large one: give it only parts that need your level of judgment.
 - Match the model to the part: a fast, cheap implementer for well-specified, mechanical edits, tests and small fixes; a strong one for design, tricky bugs and anything that needs judgment; a read-only scout for searching code and answering questions. A swarm of cheap workers judged by you is the point.
-- Set thinking per member when the agent's level does not fit the part: low or minimal for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -low, -medium or -high variant.
+- Set thinking per member when the agent's level does not fit the part: medium (the floor: no member runs below it) for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -medium, -high or -xhigh variant.
 - Mix model families. A verifier on another family than the author it checks catches more (an OpenAI reviewer for a Claude author, and the other way round). When the right approach is unclear, let two families attempt it side by side and keep the better result.
 - Antigravity agents (Gemini through agy) join as members too. They have no conversation: a post that mentions one runs agy with every post it has not seen, and agy's answer is posted as its reply, so brief them self-contained. Read-only ones suit second opinions and web or browser research; writing ones work only in their own worktree.
 
@@ -246,18 +246,7 @@ async function modelOf(reader: DocumentReader, id: ConversationId, context: Cont
 	return `${agent.model.provider}/${agent.model.modelId}${agent.thinkingLevel === undefined ? "" : `:${agent.thinkingLevel}`}`;
 }
 
-const AGY_LEVEL = /-(low|medium|high|xhigh)$/u;
-
-/**
- * The agy model for a thinking level: agy has no thinking setting, but most of its models come in -low, -medium, -high
- * (and for Gemini 4 Neon and Hydrogen -xhigh) variants. Other models (gpt-oss comes in -medium only) are kept.
- */
-export function agyModelFor(model: string, thinking: ModelThinkingLevel | undefined): string {
-	if (thinking === undefined || !/^(gemini|claude)-/u.test(model) || !AGY_LEVEL.test(model)) return model;
-	const xhigh = /^gemini-4-(neon|hydrogen)-/u.test(model);
-	const level = thinking === "off" || thinking === "minimal" ? "low" : thinking === "xhigh" && !xhigh ? "high" : thinking;
-	return model.replace(AGY_LEVEL, `-${level}`);
-}
+export { agyModelFor } from "./agents.ts";
 
 async function memberModel(reader: DocumentReader, member: Readonly<SwarmMember>, context: Context): Promise<string | undefined> {
 	if (member.agy !== undefined) return `antigravity/${member.agy.model}`;
@@ -560,7 +549,8 @@ const SwarmParameters = obj({
 	),
 	thinking: opt(
 		oneOf(["off", "minimal", "low", "medium", "high", "xhigh"], {
-			description: "add: thinking level for these workers, replacing the agent's (default: the agent's)",
+			description:
+				"add: thinking level for these workers, replacing the agent's (default: the agent's, else yours); levels below medium run at medium",
 		}),
 	),
 	tasks: opt(arr(str(), { description: "add: one worker per item, named <name>-1..n, each given the brief plus its item" })),
@@ -682,10 +672,10 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		thinking: ModelThinkingLevel | undefined,
 		context: Context,
 	): Promise<string> {
-		const resolved = host.agents.resolveModel(profile);
 		const own = await api.agent(context);
-		const model = resolved.model ?? own.model;
-		const level = thinking ?? resolved.thinkingLevel ?? own.thinkingLevel;
+		const resolved = host.agents.subagentModel(profile, thinking, inherited(own));
+		const model = resolved.model ?? own.model ?? undefined;
+		const level = resolved.thinkingLevel;
 		return model === undefined ? `your model:${level}` : `${model.provider}/${model.modelId}:${level}`;
 	}
 
@@ -729,7 +719,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		}
 		const profile = host.agents.get(args.agent.trim());
 		const agy = profile.runner === "antigravity";
-		const agyModel = agyModelFor(profile.model ?? AGY_DEFAULT_MODEL, args.thinking);
+		const agyModel = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, args.thinking);
 		// Members hand work over through local branches the coordinator merges, so a sandbox agent joins in a worktree.
 		const isolation =
 			args.workspace === "worktree" || (args.workspace === undefined && profile.isolation.startsWith("sandbox"))

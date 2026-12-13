@@ -680,7 +680,7 @@ async function harnessWith(
 		sessionId: "1795802865031-test",
 		sessionDir: mkdtempSync(join(tmpdir(), "pi-durable-host-")),
 		cwd: work,
-		agents: { get: () => profile, resolveModel: () => ({}), describe: () => "", all: [profile] } as unknown as Agents,
+		agents: { get: () => profile, resolveModel: () => ({}), subagentModel: () => ({ thinkingLevel: "medium" }), describe: () => "", all: [profile] } as unknown as Agents,
 		profiles: new Profiles({ agentDir: tmpdir(), cwd: tmpdir(), trusted: false }),
 		sandboxes,
 		harness: undefined,

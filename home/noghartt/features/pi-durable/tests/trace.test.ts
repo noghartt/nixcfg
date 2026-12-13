@@ -38,7 +38,7 @@ async function session(script: { main: Step[]; child: Step[] }) {
 		sessionId: "1795802865031-trace",
 		sessionDir: directory,
 		cwd: directory,
-		agents: { get: () => profile, resolveModel: () => ({}), describe: () => "", all: [profile] } as unknown as Agents,
+		agents: { get: () => profile, resolveModel: () => ({}), subagentModel: () => ({ thinkingLevel: "medium" }), describe: () => "", all: [profile] } as unknown as Agents,
 		profiles: new Profiles({ agentDir: tmpdir(), cwd: tmpdir(), trusted: false }),
 		sandboxes: new Sandboxes(),
 		harness: undefined,

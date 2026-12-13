@@ -16,6 +16,7 @@ import {
 	type EntryId,
 	type Extension,
 	type JsonObject,
+	type ModelRef,
 	section,
 	type SettledSubmissionRecord,
 	SubmissionSettled,
@@ -28,7 +29,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { AgyBackground, type AgyBackgroundInput } from "./agy-background.ts";
 import { AGY_SUBAGENT_TOOL, DEFAULT_MODEL as AGY_DEFAULT_MODEL } from "./antigravity.ts";
-import { type AgentDefinition, agentProfile, DEFAULT_AGENT } from "./agents.ts";
+import { type AgentDefinition, agentProfile, agySubagentModel, DEFAULT_AGENT, parseThinking } from "./agents.ts";
 import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
 import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
@@ -76,13 +77,33 @@ export interface ParentRef {
 	readonly conversationId: ConversationId;
 	readonly cwd?: string;
 	readonly read: DocumentReader;
+	/** The parent's model and thinking level, which a child whose agent names none runs on. */
+	readonly model?: ModelRef;
+	readonly thinkingLevel?: ModelThinkingLevel;
+}
+
+/** A conversation's agent fields a child inherits. */
+export function inherited(agent: {
+	cwd?: string;
+	model?: ModelRef | null;
+	thinkingLevel?: ModelThinkingLevel;
+}): Pick<ParentRef, "cwd" | "model" | "thinkingLevel"> {
+	return {
+		...(agent.cwd === undefined ? {} : { cwd: agent.cwd }),
+		...(agent.model == null ? {} : { model: agent.model }),
+		...(agent.thinkingLevel === undefined ? {} : { thinkingLevel: agent.thinkingLevel }),
+	};
 }
 
 /** A tool call's conversation as a child's parent. */
 export async function parentOf(api: ToolExecutionApi, context: Context): Promise<ParentRef> {
-	const cwd = (await api.agent(context)).cwd;
-	return { conversationId: api.conversationId, ...(cwd === undefined ? {} : { cwd }), read: api };
+	return { conversationId: api.conversationId, ...inherited(await api.agent(context)), read: api };
 }
+
+const THINKING_DESCRIPTION =
+	"Thinking level for this task: medium (default floor; lookups, mechanical edits), high (designs, debugging, reviews) " +
+	"or xhigh (the hardest reasoning). Default: the agent's level, else yours; never below medium. On an Antigravity " +
+	"agent it picks the model's -medium, -high or -xhigh variant";
 
 /** What prepareChild makes: the child's agent, identity and profile, and notes for its result. */
 export type PreparedChild = {
@@ -187,8 +208,7 @@ export async function prepareChild(
 	const change: AgentChange = {
 		// Nor schedules: once a subagent has answered, nobody waits on what a fire would do (removed by name).
 		extensions: { remove: [orchestration, defineExtension({ name: SCHEDULES_EXTENSION })] },
-		...host.agents.resolveModel(agent),
-		...(spec.thinking === undefined ? {} : { thinkingLevel: spec.thinking }),
+		...host.agents.subagentModel(agent, spec.thinking, parent),
 		// Names only: Durable stores the filter by name, so a tool that is not installed yet is left out when it is.
 		tools: denied.length === 0 ? null : { remove: denied.map((name) => ({ name }) as ToolRegistration) },
 		...(extra.length === 0 ? {} : { modelTools: { add: extra } }),
@@ -516,6 +536,7 @@ const SubagentParameters = obj({
 		}),
 	),
 	keepSandbox: opt(bool({ description: "Sandbox isolation: keep the sandbox after its work is pulled back" })),
+	thinking: opt(str({ description: THINKING_DESCRIPTION })),
 	background: opt(
 		bool({
 			description:
@@ -533,6 +554,7 @@ const ParallelParameters = obj({
 			name: opt(str({ description: "A short name for it" })),
 			isolation: opt(str({ description: "none | worktree | sandbox | sandbox:<kind>" })),
 			keepSandbox: opt(bool()),
+			thinking: opt(str({ description: "medium | high | xhigh for this task; default the agent's level" })),
 		}),
 		{ description: `1 to ${MAX_PARALLEL_TASKS} independent tasks` },
 	),
@@ -595,8 +617,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			if (state !== undefined) {
 				return finish(api, "value" in state ? state.value : undefined, context);
 			}
-			// A bad isolation fails before anything is made.
+			// A bad isolation or thinking level fails before anything is made.
 			if (args.isolation !== undefined) parseIsolation(args.isolation);
+			const thinking = parseThinking(args.thinking);
 			const agent = host.agents.get(args.agent);
 			if (agent.runner === "antigravity") {
 				return args.background === true ? startAgyBackground(api, agent, args, context) : runAntigravity(api, agent, args, context);
@@ -607,6 +630,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				agent: agent.name,
 				...(args.isolation === undefined ? {} : { isolation: args.isolation as Isolation }),
 				...(args.keepSandbox === undefined ? {} : { keepSandbox: args.keepSandbox }),
+				...(thinking === undefined ? {} : { thinking }),
 				background: args.background === true,
 			};
 			if (args.background === true) return startBackground(api, spec, args.task, context);
@@ -688,10 +712,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	async function runAntigravity(
 		api: ToolExecutionApi,
 		profile: AgentDefinition,
-		args: { task: string; name?: string; isolation?: string },
+		args: { task: string; name?: string; isolation?: string; thinking?: string },
 		context: Context,
 	) {
 		const name = args.name?.trim() || profile.name;
+		const model = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, parseThinking(args.thinking));
 		const { prompt: task, cwd, allowWrites, worktree } = await prepareAgy(
 			profile,
 			args.task,
@@ -701,7 +726,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		);
 		const call = await api.executeTool(
 			AGY_SUBAGENT_TOOL,
-			{ task, cwd, allowWrites, ...(profile.model === undefined ? {} : { model: profile.model }) },
+			// The default model stays implicit, so a call made before thinking levels replays with the same arguments.
+			{ task, cwd, allowWrites, ...(profile.model === undefined && model === AGY_DEFAULT_MODEL ? {} : { model }) },
 			context,
 			{ key: "agy", wait: false },
 		);
@@ -733,10 +759,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	async function startAgyBackground(
 		api: ToolExecutionApi,
 		agent: AgentDefinition,
-		args: { task: string; name?: string; isolation?: string },
+		args: { task: string; name?: string; isolation?: string; thinking?: string },
 		context: Context,
 	) {
 		const name = args.name?.trim() || (await uniqueName(api, agent.name, true, context));
+		const thinking = parseThinking(args.thinking);
 		const known = (await api.snapshot(Background, api.conversationId, context))?.agents[name];
 		if (known !== undefined && known.createdBy !== api.taskId) {
 			throw new Error(`A background subagent named ${name} exists; pick another name.`);
@@ -748,6 +775,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				api.conversationId,
 				name,
 				agent,
+				thinking,
 				await prepareAgy(agent, args.task, args.isolation, (await api.agent(context)).cwd ?? host.cwd, `bg${api.taskId}`),
 				api.taskId,
 				context,
@@ -780,11 +808,12 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		parent: ConversationId,
 		name: string,
 		agent: AgentDefinition,
+		thinking: ModelThinkingLevel | undefined,
 		plan: { prompt: string; cwd: string; allowWrites: boolean; worktree?: WorktreeInfo },
 		createdBy: TaskId | undefined,
 		context: Context,
 	): Promise<{ task: TaskId; model: string; worktree?: WorktreeInfo }> {
-		const model = agent.model?.trim() || AGY_DEFAULT_MODEL;
+		const model = agySubagentModel(agent.model?.trim() || AGY_DEFAULT_MODEL, thinking);
 		const input: AgyBackgroundInput = {
 			name,
 			agent: agent.name,
@@ -967,16 +996,17 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		const taken = (await harness.snapshot(Background, from, context))?.agents ?? {};
 		let name = agent.name;
 		for (let index = 1; Object.hasOwn(taken, name); index++) name = `${agent.name}-${index}`;
-		const cwd = (await harness.snapshot(AgentDoc, from, context))?.cwd;
+		const fromAgent = await harness.snapshot(AgentDoc, from, context);
+		const cwd = fromAgent?.cwd;
 		if (agent.runner === "antigravity") {
 			const plan = await prepareAgy(agent, task, undefined, cwd ?? host.cwd, `ui${Date.now().toString(36)}`);
-			const started = await startAgy(harness, from, name, agent, plan, undefined, context);
+			const started = await startAgy(harness, from, name, agent, undefined, plan, undefined, context);
 			return (
 				`Started ${name} (agent ${agent.name}, Antigravity ${started.model}) as background task #${started.task}; ` +
 				"its answer comes back here as a report."
 			);
 		}
-		const parent: ParentRef = { conversationId: from, ...(cwd === undefined ? {} : { cwd }), read: harness };
+		const parent: ParentRef = { conversationId: from, ...inherited(fromAgent ?? {}), read: harness };
 		const spec: ChildSpec = { name, agent: agent.name, background: true };
 		const { child, warnings } = await makeBackground(parent, harness, spec, task, `ui${Date.now().toString(36)}`, undefined, context);
 		return (
@@ -1004,6 +1034,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			const specs = args.tasks.map((item, index) => {
 				const agent = host.agents.get(item.agent).name;
 				if (item.isolation !== undefined) parseIsolation(item.isolation);
+				parseThinking(item.thinking);
 				return {
 					agent,
 					name: item.name?.trim() || `${agent}-${index + 1}`,
@@ -1013,6 +1044,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 						name: item.name?.trim() || `${agent}-${index + 1}`,
 						...(item.isolation === undefined ? {} : { isolation: item.isolation }),
 						...(item.keepSandbox === undefined ? {} : { keepSandbox: item.keepSandbox }),
+						...(item.thinking === undefined ? {} : { thinking: item.thinking }),
 					} as JsonObject,
 				};
 			});
@@ -1100,7 +1132,10 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					"ask a subagent to. A subagent's answer comes back to you on its own (the call's result, or a report in the " +
 					"background); send a message that needs no answer (an FYI) with expectReply: false. Subagents that " +
 					"change files at the same time need isolation worktree (or sandbox[:kind], for work that needs its own " +
-					"machine: installs, services, long builds, or untrusted code).",
+					"machine: installs, services, long builds, or untrusted code). Each subagent runs at its own thinking level " +
+					"(the agent's, shown above, else yours; never below medium): set thinking per task when the agent's level " +
+					"does not fit it, medium for lookups and mechanical edits, high for design, debugging and reviews, xhigh " +
+					"only for the hardest reasoning.",
 			),
 		],
 	});

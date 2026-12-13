@@ -10,11 +10,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, type FauxResponseStep, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, type EntryRecord, Harness, LiveDoc, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import {
+	createModels,
+	fauxAssistantMessage,
+	type FauxResponseStep,
+	fauxProvider,
+	fauxToolCall,
+	type Message,
+	type ModelThinkingLevel,
+} from "@earendil-works/pi-ai";
+import {
+	AgentDoc,
+	type ConversationId,
+	createRegistry,
+	type EntryRecord,
+	Harness,
+	LiveDoc,
+	type ToolExecutionApi,
+} from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { Agents } from "./agents.ts";
+import { Agents, agySubagentModel, parseThinking, subagentFloor } from "./agents.ts";
 import { createCapabilities } from "./capabilities.ts";
 import { SessionCodemode } from "./codemode.ts";
 import type { Host } from "./host.ts";
@@ -39,7 +55,7 @@ const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
  * A Harness with the coding, watch, messaging, orchestration, prompt and code mode extensions; faux model per side: a
  * subagent whose name has a script runs that one, so subagents working at once each keep their order.
  */
-async function session(script: Record<Who, Step[]>) {
+async function session(script: Record<Who, Step[]>, thinkingLevel?: ModelThinkingLevel) {
 	const directory = mkdtempSync(join(tmpdir(), "pi-durable-subagent-"));
 	process.env.PI_DURABLE_WATCH_LOGS = join(directory, "logs");
 	const sources = { agentDir: directory, cwd: directory, trusted: false };
@@ -79,7 +95,9 @@ async function session(script: Record<Who, Step[]>) {
 	faux.setResponses(Array.from({ length: 200 }, () => route));
 	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "session.sqlite")), { models, registry }, context);
 	host.harness = harness;
-	const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
+	const root = await harness.root(context, {
+		agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" }, ...(thinkingLevel === undefined ? {} : { thinkingLevel }) },
+	});
 	harness.resume();
 	const ask = async (content: string) => (await root.submit({ type: "input", content }, context)).wait(context);
 	const close = async () => {
@@ -568,4 +586,44 @@ test("stopWatchers names only the watchers it stopped, and leaves those at or ab
 	assert.deepEqual(await stopWatchers(caller, abort as never, 5 as ConversationId, { before: 15 }, context), ["old"]);
 	assert.deepEqual(aborted, [10], "12 failed, 20 is newer than the bound");
 	assert.deepEqual(await stopWatchers(caller, abort as never, 5 as ConversationId, {}, context), ["old", "new"]);
+});
+
+test("subagent thinking: never below medium; agy variants follow it; unknown levels fail", () => {
+	assert.equal(subagentFloor("off"), "medium");
+	assert.equal(subagentFloor("low"), "medium");
+	assert.equal(subagentFloor("high"), "high");
+	assert.equal(parseThinking(undefined), undefined);
+	assert.equal(parseThinking(" XHigh "), "xhigh");
+	assert.throws(() => parseThinking("huge"), /Unknown thinking level/u);
+	assert.equal(agySubagentModel("gemini-4-neon-high", undefined), "gemini-4-neon-high", "the agent's own variant");
+	assert.equal(agySubagentModel("gemini-4-neon-low", undefined), "gemini-4-neon-medium");
+	assert.equal(agySubagentModel("gemini-4-neon-high", "low"), "gemini-4-neon-medium");
+	assert.equal(agySubagentModel("claude-opus-5-5-medium", "xhigh"), "claude-opus-5-5-high");
+});
+
+test("a subagent runs at the level its task asks, else its parent's, never below medium", async () => {
+	const s = await session(
+		{
+			main: [
+				call("subagent", { agent: "general", name: "plain", task: "look" }),
+				call("subagent", { agent: "general", name: "deep", task: "think", thinking: "xhigh" }),
+				call("subagent", { agent: "general", name: "bad", task: "think", thinking: "huge" }),
+				fauxAssistantMessage("main done"),
+			],
+			child: [fauxAssistantMessage("done"), fauxAssistantMessage("done")],
+		},
+		"low",
+	);
+	try {
+		await s.ask("delegate");
+		const levels: Record<string, string | undefined> = {};
+		for (const record of (await s.harness.commit((tx) => tx.scanConversations({}, 50), context)).items) {
+			const name = (await s.harness.snapshot(Identity, record.id, context))?.name;
+			if (name !== undefined) levels[name] = (await s.harness.snapshot(AgentDoc, record.id, context))?.thinkingLevel;
+		}
+		assert.deepEqual(levels, { plain: "medium", deep: "xhigh" });
+		assert.match((await results(s.harness, s.root.id, "subagent")).join("\n"), /Unknown thinking level "huge"/u);
+	} finally {
+		await s.close();
+	}
 });

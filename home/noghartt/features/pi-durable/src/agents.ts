@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { parseFrontmatter } from "#pi/index.js";
 import { resolveCliModel } from "#pi/core/model-resolver.js";
@@ -64,7 +64,49 @@ export interface AgentDefinition {
 	readonly source: string;
 }
 
-const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const THINKING = new Set<string>(LEVELS);
+
+/**
+ * The least thinking a subagent or swarm member runs at: delegated work is read by nobody until it comes back, so a
+ * cheap, shallow pass costs more in wrong answers than it saves.
+ */
+export const MIN_SUBAGENT_THINKING: ModelThinkingLevel = "medium";
+
+/** `level` raised to MIN_SUBAGENT_THINKING. */
+export function subagentFloor(level: ModelThinkingLevel): ModelThinkingLevel {
+	return LEVELS.indexOf(level) < LEVELS.indexOf(MIN_SUBAGENT_THINKING) ? MIN_SUBAGENT_THINKING : level;
+}
+
+const AGY_LEVEL = /-(low|medium|high|xhigh)$/u;
+
+/**
+ * The agy model for a thinking level: agy has no thinking setting, but most of its models come in -low, -medium, -high
+ * (and for Gemini 4 Neon and Hydrogen -xhigh) variants. Other models (gpt-oss comes in -medium only) are kept.
+ */
+export function agyModelFor(model: string, thinking: ModelThinkingLevel | undefined): string {
+	if (thinking === undefined || !/^(gemini|claude)-/u.test(model) || !AGY_LEVEL.test(model)) return model;
+	const xhigh = /^gemini-4-(neon|hydrogen)-/u.test(model);
+	const level = thinking === "off" || thinking === "minimal" ? "low" : thinking === "xhigh" && !xhigh ? "high" : thinking;
+	return model.replace(AGY_LEVEL, `-${level}`);
+}
+
+/**
+ * The agy model an Antigravity subagent or swarm member runs: the asked level picks the model's variant, and none goes
+ * below MIN_SUBAGENT_THINKING (an agent written as -low runs -medium).
+ */
+export function agySubagentModel(model: string, thinking: ModelThinkingLevel | undefined): string {
+	if (thinking !== undefined) return agyModelFor(model, subagentFloor(thinking));
+	return model.endsWith("-low") ? agyModelFor(model, MIN_SUBAGENT_THINKING) : model;
+}
+
+/** A thinking level a tool call asked for; an unknown one fails the call. */
+export function parseThinking(value: string | undefined): ModelThinkingLevel | undefined {
+	if (value === undefined || value.trim() === "") return undefined;
+	const level = value.trim().toLowerCase();
+	if (!THINKING.has(level)) throw new Error(`Unknown thinking level "${value}": use medium, high or xhigh`);
+	return level as ModelThinkingLevel;
+}
 
 /**
  * Read-only agents: their tools, and only MCP tools that say they change nothing, reached directly, through code mode
@@ -299,6 +341,26 @@ export class Agents {
 		};
 	}
 
+	/**
+	 * A subagent's model and thinking level: the agent's model (else its parent's); the level the task asked for, else
+	 * the agent's, else its parent's, raised to MIN_SUBAGENT_THINKING and fitted to what the model supports.
+	 */
+	subagentModel(
+		agent: AgentDefinition,
+		asked: ModelThinkingLevel | undefined,
+		parent: { model?: ModelRef; thinkingLevel?: ModelThinkingLevel },
+	): { model?: ModelRef; thinkingLevel: ModelThinkingLevel } {
+		const resolved = this.resolveModel(agent);
+		const level = subagentFloor(asked ?? resolved.thinkingLevel ?? parent.thinkingLevel ?? MIN_SUBAGENT_THINKING);
+		const ref = resolved.model ?? parent.model;
+		// Optional: tests make registries without a model runtime, whose levels then go unclamped.
+		const model = ref === undefined ? undefined : this.#models?.getModel(ref.provider, ref.modelId);
+		return {
+			...(resolved.model === undefined ? {} : { model: resolved.model }),
+			thinkingLevel: model === undefined ? level : clampThinkingLevel(model, level),
+		};
+	}
+
 	/** The agent list the main agent sees in its system prompt. */
 	describe(): string {
 		return this.all
@@ -307,6 +369,7 @@ export class Agents {
 				const traits = [
 					agy ? `Antigravity agy, model ${agent.model ?? "default"}` : undefined,
 					!agy && agent.model !== undefined ? `model ${agent.model}` : undefined,
+					!agy && agent.thinking !== undefined ? `thinking ${agent.thinking}` : undefined,
 					...(agy ? [] : capabilityTraits(agent)),
 					agy ? (agent.allowWrites === true ? "may write files" : "read-only") : undefined,
 					agy ? "runs agy once, foreground or background, and takes no messages; joins swarms" : undefined,

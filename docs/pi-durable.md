@@ -1216,11 +1216,11 @@ guide says how to pick one:
   reading to read-only scouts.
 - Model families are mixed: a verifier runs on a different family from the author it checks, and an
   unclear approach can be tried on two families side by side.
-- `add`'s `thinking` replaces the agent's thinking level for those members: low for mechanical
-  parts, high or xhigh for reasoning and reviews. agy has no thinking setting, so on an Antigravity
-  member it picks the model's `-low`/`-medium`/`-high` variant. Off and minimal map to `-low`, and
-  `-xhigh` applies only to Gemini 4 Neon and Hydrogen. Models without variants, such as gpt-oss,
-  are left unchanged.
+- `add`'s `thinking` replaces the agent's thinking level for those members: medium for mechanical
+  parts, high or xhigh for reasoning and reviews. No member runs below medium (see Subagent
+  thinking): lower levels are raised to it. agy has no thinking setting, so on an Antigravity
+  member it picks the model's `-medium`/`-high`/`-xhigh` variant; `-xhigh` applies only to Gemini 4
+  Neon and Hydrogen. Models without variants, such as gpt-oss, are left unchanged.
 
 Models show as `provider/model:thinking` in `add`'s result, `swarm status`, the board and the
 coordinator's guide.
@@ -1593,10 +1593,22 @@ subagent's answer comes back on its own, so a message that needs no answer goes 
   Its isolation is not applied to main, and an Antigravity agent is refused.
 - `/reload` re-reads them; a conversation already running keeps what it was made with.
 
+**Subagent thinking** (`subagentModel` in `src/agents.ts`): each subagent and swarm member gets its own thinking
+level instead of running at whatever main runs at. The level is the call's `thinking` (`subagent`, each `parallel`
+task, `swarm add`), else the agent's `thinking` (or its `model`'s `:level`), else the parent's, then raised to
+`MIN_SUBAGENT_THINKING` (medium) and clamped to what the child's model supports (a non-reasoning model stays off).
+The floor is there because a delegated answer is read only once it comes back, so a shallow pass costs more in wrong
+answers than it saves; an unknown `thinking` fails the call before anything is made. The shipped agents set their
+level by role: scouts, researchers, Sonnet implementers and the PR babysitter run at medium, Opus and Codex workers,
+reviewers, `explore` and `observability` at high; `general` keeps its parent's level (at least medium). The agent
+list in main's prompt shows each agent's level. On an Antigravity agent `thinking` picks the agy model's variant
+(`agySubagentModel`): an asked level replaces the agent's suffix, and a model written as `-low` runs as `-medium`.
+
 `runner: antigravity` runs an agent on the Antigravity CLI instead of a Pi conversation: the
 subagent tool makes one nested call to the tools-only `antigravity-subagent` tool (same agy run
 as `antigravity`), with the agent's body and the worktree note prepended to the task. `model`
-is then an agy model ID; profiles, `thinking` and `maxTurns` do not apply (agy has its own tools),
+is then an agy model ID; profiles and `maxTurns` do not apply (agy has its own tools), `thinking` only picks the
+model's level variant (Subagent thinking, above),
 only the persona and isolation (so a read-only main profile must also deny `subagent`, `parallel` and the
 `swarm` command to stay read-only: an Antigravity agent, or swarm member, writes what its `allowWrites` lets
 it). `allowWrites: true`

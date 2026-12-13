@@ -2,6 +2,7 @@
 name: sonnet-worker
 description: First choice for fully specified implementation on Sonnet - a list of review findings to fix, ports, tests, pure modules, mechanical edits; a fraction of opus-worker's cost; commits on its own branch
 model: anthropic/claude-sonnet-5-5
+thinking: medium
 isolation: worktree
 # Opt in to a sandbox VM instead: isolation: sandbox (or sandbox:<kind>), keepSandbox: true to keep it (docs/pi-durable.md)
 ---

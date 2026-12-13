@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: per-subagent thinking levels: `subagent` and each `parallel` task take `thinking`
+  (medium, high or xhigh), else the agent's level, else the parent's; no subagent or swarm member runs below medium,
+  and levels are clamped to the child's model. The shipped agents set theirs by role (scouts, researchers, Sonnet
+  workers medium; Opus/Codex workers and reviewers high), the agent list shows it, and on Antigravity agents it picks
+  the agy model's level variant.
 - **home/noghartt/artifacts**: diagrams and charts zoom, pan and expand, in docs and as standalone kinds:
   − + Fit Expand buttons, Ctrl/Cmd+wheel or pinch to zoom (plain scroll stays the page's), drag to pan, keys
   when focused, and a full-window view (wheel pans, Escape closes) where commenting still works. Comment pins

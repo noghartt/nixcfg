@@ -2,6 +2,7 @@
 name: opus-worker
 description: Implementation that needs judgment on Opus - new designs and subsystems, root-cause fixes, security-sensitive changes, loose specs; commits on its own branch. Prefer sonnet-worker when the task is fully specified
 model: anthropic/claude-opus-5-5
+thinking: high
 isolation: worktree
 # Opt in to a sandbox VM instead: isolation: sandbox (or sandbox:<kind>), keepSandbox: true to keep it (docs/pi-durable.md)
 ---

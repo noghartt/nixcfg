@@ -2,6 +2,7 @@
 name: scout
 description: Fast read-only research on Sonnet - finds files, reads code, git history and GitHub (PRs, runs, checks), answers targeted questions; never edits
 model: anthropic/claude-sonnet-5-5
+thinking: medium
 tools: read, bash, codemode, tool_search
 # Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly
