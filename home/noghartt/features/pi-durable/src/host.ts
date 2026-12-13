@@ -5,9 +5,9 @@ import type { Sandboxes } from "./sandbox.ts";
 
 /** Fan-out bounds: the default number of subagents one `parallel` call runs at once, and the most it may ask for. */
 export const DEFAULT_PARALLEL = 4;
-export const MAX_PARALLEL = 8;
+export const MAX_PARALLEL = 20;
 /** Tasks one `parallel` call takes at most. */
-export const MAX_PARALLEL_TASKS = 16;
+export const MAX_PARALLEL_TASKS = 32;
 
 /**
  * What this process's extensions need beyond the tool API: the session they run in, the agents and profiles, and the

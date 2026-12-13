@@ -8,6 +8,11 @@ whenever it feels like a checkpoint.
 
 ## [Unreleased]
 
+### Changed
+
+- **home/noghartt/pi-durable**: `parallel` runs up to 20 subagents at once (`maxConcurrency`, still 4 by
+  default; was at most 8) and takes up to 32 tasks per call (was 16).
+
 ### Added
 
 - **home/noghartt/pi-durable**: per-subagent thinking levels: `subagent` and each `parallel` task take `thinking`
