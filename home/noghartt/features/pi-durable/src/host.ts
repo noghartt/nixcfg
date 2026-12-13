@@ -6,8 +6,13 @@ import type { Sandboxes } from "./sandbox.ts";
 /** Fan-out bounds: the default number of subagents one `parallel` call runs at once, and the most it may ask for. */
 export const DEFAULT_PARALLEL = 4;
 export const MAX_PARALLEL = 20;
-/** Tasks one `parallel` call takes at most. */
-export const MAX_PARALLEL_TASKS = 32;
+/**
+ * What bounds a `parallel` call instead of a task count: the characters its joined answers may take in the parent's
+ * context. Answers under their fair share stay whole and leave the rest to longer ones; each keeps at least the floor,
+ * so a very wide fan-out still says something per task and points at the full answer.
+ */
+export const PARALLEL_RESULT_CHARS = 48_000;
+export const PARALLEL_ANSWER_FLOOR = 600;
 
 /**
  * What this process's extensions need beyond the tool API: the session they run in, the agents and profiles, and the

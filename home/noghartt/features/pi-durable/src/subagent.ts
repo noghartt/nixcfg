@@ -32,7 +32,14 @@ import { AGY_SUBAGENT_TOOL, DEFAULT_MODEL as AGY_DEFAULT_MODEL } from "./antigra
 import { type AgentDefinition, agentProfile, agySubagentModel, DEFAULT_AGENT, parseThinking } from "./agents.ts";
 import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
-import { DEFAULT_PARALLEL, type Host, MAX_PARALLEL, MAX_PARALLEL_TASKS, requireHarness } from "./host.ts";
+import {
+	DEFAULT_PARALLEL,
+	type Host,
+	MAX_PARALLEL,
+	PARALLEL_ANSWER_FLOOR,
+	PARALLEL_RESULT_CHARS,
+	requireHarness,
+} from "./host.ts";
 import {
 	answersToParent,
 	Background,
@@ -48,6 +55,31 @@ import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sa
 import { SCHEDULES_EXTENSION } from "./schedules.ts";
 import { stoppedWatchersNote, stopWatchers, type WatcherCaller } from "./watch.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
+
+/**
+ * How many characters of each answer fit in `budget`: answers below an even share stay whole and hand what they leave
+ * to the longer ones (water-filling, shortest first); none gets less than `floor`, so the total exceeds the budget only
+ * when tasks × floor does.
+ */
+export function fitAnswers(lengths: readonly number[], budget: number, floor: number): number[] {
+	const sizes = new Array<number>(lengths.length);
+	const order = lengths.map((length, index) => ({ length, index })).sort((a, b) => a.length - b.length);
+	let remaining = budget;
+	for (const [position, { length, index }] of order.entries()) {
+		const share = Math.max(floor, Math.floor(remaining / (order.length - position)));
+		sizes[index] = Math.min(length, share);
+		remaining = Math.max(0, remaining - sizes[index]!);
+	}
+	return sizes;
+}
+
+/** An answer cut to `size` characters, at a line break when one is near, saying how to read the rest. */
+export function cutAnswer(text: string, size: number, more: string): string {
+	if (text.length <= size) return text;
+	const lineBreak = text.lastIndexOf("\n", size);
+	const end = lineBreak >= size * 0.8 ? lineBreak : size;
+	return `${text.slice(0, end).trimEnd()}\n\n[… cut at ${end} of ${text.length} characters; ${more}]`;
+}
 
 export function answerText(message: AssistantMessage | undefined): string {
 	return (message?.content ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
@@ -556,7 +588,7 @@ const ParallelParameters = obj({
 			keepSandbox: opt(bool()),
 			thinking: opt(str({ description: "medium | high | xhigh for this task; default the agent's level" })),
 		}),
-		{ description: `1 to ${MAX_PARALLEL_TASKS} independent tasks` },
+		{ description: "The independent tasks, one subagent each" },
 	),
 	maxConcurrency: opt(
 		int({ description: `How many run at once (default ${DEFAULT_PARALLEL}, at most ${MAX_PARALLEL})` }),
@@ -1022,13 +1054,15 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			"answers. Each subagent sees only its own task. Use it to fan out research, reviews, or changes to separate " +
 			"areas; give changing subagents isolation worktree (or the worker agent) so their edits never collide. " +
 			"Subagents cannot fan out further (no subagent, parallel or swarm tools): split the work into its tasks here. " +
-			`At most ${MAX_PARALLEL_TASKS} tasks; ${DEFAULT_PARALLEL} run at a time unless maxConcurrency says otherwise.`,
+			`${DEFAULT_PARALLEL} run at a time unless maxConcurrency says otherwise (at most ${MAX_PARALLEL}); the rest wait ` +
+			"for a free slot. Every task is a full agent run, so group small steps into one task. The answers share one " +
+			`result of about ${PARALLEL_RESULT_CHARS} characters: long ones are cut and name the conversation that holds ` +
+			"the whole answer (conversations read).",
 		parameters: ParallelParameters,
 		replay: "safe",
 		execute: async (args, api, context) => {
 			const total = args.tasks.length;
 			if (total === 0) throw new Error("parallel needs at least one task");
-			if (total > MAX_PARALLEL_TASKS) throw new Error(`parallel takes at most ${MAX_PARALLEL_TASKS} tasks`);
 			const cap = Math.max(1, Math.min(args.maxConcurrency ?? DEFAULT_PARALLEL, MAX_PARALLEL));
 			// Every agent is checked before anything starts.
 			const specs = args.tasks.map((item, index) => {
@@ -1096,18 +1130,31 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				return { wait: { on: open, policy: "any", checkpoint: { started: calls.length } } };
 			}
 
-			const sections: string[] = [];
-			let failed = 0;
-			for (const [index, call] of calls.entries()) {
+			const answers: { text: string; isError: boolean }[] = [];
+			for (const call of calls) {
 				const result = await call.result(context);
-				const child = children[index]!;
-				if (result.isError) failed++;
 				const text =
 					typeof result.structuredOutput === "string"
 						? result.structuredOutput
 						: JSON.stringify(result.structuredOutput ?? result.diagnostics ?? "no result");
+				answers.push({ text: text.trim(), isError: result.isError === true });
+			}
+			const sizes = fitAnswers(
+				answers.map((answer) => answer.text.length),
+				PARALLEL_RESULT_CHARS,
+				PARALLEL_ANSWER_FLOOR,
+			);
+			const sections: string[] = [];
+			let failed = 0;
+			for (const [index, answer] of answers.entries()) {
+				const child = children[index]!;
+				if (answer.isError) failed++;
+				const more =
+					child.conversationId === undefined
+						? "the rest is in its transcript"
+						: `the whole answer: conversations read #${child.conversationId} with chars ${answer.text.length + 2000}`;
 				sections.push(
-					`## ${index + 1}. ${child.name} (${child.agent})${result.isError ? " — failed" : ""}\n\n${text.trim()}`,
+					`## ${index + 1}. ${child.name} (${child.agent})${answer.isError ? " — failed" : ""}\n\n${cutAnswer(answer.text, sizes[index]!, more)}`,
 				);
 			}
 			const header = `${total - failed} of ${total} subagents answered${failed > 0 ? `, ${failed} failed` : ""}.`;

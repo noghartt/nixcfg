@@ -40,7 +40,7 @@ import { createPiPrompt, subagentCodemodeGuideline } from "./prompt.ts";
 import { PiResources } from "./resources.ts";
 import { Sandboxes } from "./sandbox.ts";
 import { answersToParent, Background, Identity, MESSAGE_KIND, REPORT_KIND } from "./state.ts";
-import { createOrchestration, stopSubagentWatchers } from "./subagent.ts";
+import { createOrchestration, cutAnswer, fitAnswers, stopSubagentWatchers } from "./subagent.ts";
 import { createWatchExtension, stopWatchers } from "./watch.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -626,4 +626,20 @@ test("a subagent runs at the level its task asks, else its parent's, never below
 	} finally {
 		await s.close();
 	}
+});
+
+test("parallel answers share one budget: short ones stay whole, long ones split the rest, none below the floor", () => {
+	assert.deepEqual(fitAnswers([100, 200, 300], 1000, 50), [100, 200, 300]);
+	// The short answer keeps its 100; the two long ones split the 900 left.
+	assert.deepEqual(fitAnswers([5000, 100, 5000], 1000, 50), [450, 100, 450]);
+	// Many tasks: each gets the floor even past the budget.
+	assert.deepEqual(fitAnswers(new Array(10).fill(1000), 1000, 300), new Array(10).fill(300));
+	assert.deepEqual(fitAnswers([], 1000, 50), []);
+});
+
+test("a cut answer ends at a near line break and says where the whole answer is", () => {
+	assert.equal(cutAnswer("short", 100, "x"), "short");
+	const text = `${"a".repeat(90)}\n${"b".repeat(50)}`;
+	assert.equal(cutAnswer(text, 100, "read #3"), `${"a".repeat(90)}\n\n[… cut at 90 of 141 characters; read #3]`);
+	assert.equal(cutAnswer("c".repeat(200), 100, "read #3"), `${"c".repeat(100)}\n\n[… cut at 100 of 200 characters; read #3]`);
 });

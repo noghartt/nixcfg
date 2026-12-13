@@ -1484,9 +1484,12 @@ a subagent writing to its parent, `expectReply: false`, and another session's me
   through Esc). Either way the watchers it left running are stopped then (see How subagents wait and talk).
   An Antigravity agent runs in the background too, as one agy run (see Agents below).
   Names are unique among the conversation's background subagents, Antigravity ones included.
-- **`parallel`** fans out up to 32 tasks as nested `subagent` calls, keyed so a wake finds them
+- **`parallel`** fans out any number of tasks as nested `subagent` calls, keyed so a wake finds them
   again, starting at most `maxConcurrency` (default 4, at most 20) and parking until any ends.
-  It returns every answer in one result; failures are listed, not fatal.
+  It returns every answer in one result; failures are listed, not fatal. No task count bounds a call:
+  the result does. Its answers share about 48,000 characters of the parent's context (`PARALLEL_RESULT_CHARS`):
+  answers under an even share stay whole and leave the rest to longer ones, none gets less than 600
+  characters, and a cut answer ends at a line break with `conversations read #<n>` for the whole of it.
 - **`watch`** starts a background watcher task: a command (reports output lines matching a
   pattern, and its exit with the last 40 lines; its process group is killed when stopped), a
   file or directory (reports changes), or a timer (a durable sleep that fires across restarts).

@@ -11,7 +11,9 @@ whenever it feels like a checkpoint.
 ### Changed
 
 - **home/noghartt/pi-durable**: `parallel` runs up to 20 subagents at once (`maxConcurrency`, still 4 by
-  default; was at most 8) and takes up to 32 tasks per call (was 16).
+  default; was at most 8) and takes any number of tasks (was at most 16). The result is bounded instead: answers
+  share about 48,000 characters, short ones whole, long ones cut at a line break with the conversation to read
+  for the rest.
 
 ### Added
 
