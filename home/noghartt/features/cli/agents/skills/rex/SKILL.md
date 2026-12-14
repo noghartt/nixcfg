@@ -21,8 +21,9 @@ they can scroll, a diff they can read, a server they can hit, beats "tests pass"
   that set `REX_SESSION` reject a block ID in `-s` ("is a block ID, not a session"); Rex 0.1
   sets only `REX_BLOCK`, whose full ID selects its session there. Your own pane is
   `$REX_BLOCK`. If a target is not found, `rex whoami --json` says where you are.
-- **Name your tab, never the session.** One session holds many tabs, often one agent each;
-  this overrides the guide's "Name the session". `window=$(rex whoami --json | jq -r .window_id)`,
+- **Name your tab, never the session.** One session holds many tabs, often one agent each,
+  so the label goes on the tab (window) you work in, never `rex session rename`, whatever an
+  upstream guide says. `window=$(rex whoami --json | jq -r .window_id)`,
   then `rex window rename -s "$scope" "$window" fix-login-redirect` (two to four lowercase
   words). Rename when the task changes; keep a label that already fits. Subagents never
   rename anything: the tab belongs to the conversation the user talks to.

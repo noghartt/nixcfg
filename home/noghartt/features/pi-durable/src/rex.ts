@@ -142,7 +142,8 @@ export class RexStatus {
 }
 
 // Rex's context tells the agent to rename the Rex session, but one session holds many tabs (one agent each), so the
-// agent names its own tab instead. Matches Rex's paragraph by its opening; if Rex rewords it, ours is appended.
+// agent names its own tab instead, as the rex skill (features/cli/agents/skills/rex) also says. Matches Rex's paragraph
+// by its opening; if Rex rewords it, ours is appended.
 const SESSION_NAMING = /^Name the session\b[\s\S]*?(?=\n\s*\n|$(?![\s\S]))/m;
 
 export function nameTab(text: string, window: string | undefined): string {
@@ -152,7 +153,7 @@ export function nameTab(text: string, window: string | undefined): string {
 		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_SESSION:-$REX_BLOCK}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
-		"same work. This overrides the rex skill's \"Name the session\" section.",
+		"same work.",
 		"",
 		USE_REX,
 	].join("\n");

@@ -24,7 +24,7 @@ function nameTab(text: string, window: string | undefined): string {
 		`the Rex session, which holds other tabs. Run \`rex window rename -s "\${REX_SESSION:-$REX_BLOCK}" ${target} <label>\``,
 		"without waiting for the user to ask and before loading the skill. Use two to four lowercase words joined by",
 		"hyphens, such as `fix-login-redirect`. Name the task. Keep the existing label if it already describes the",
-		"same work. This overrides the rex skill's \"Name the session\" section.",
+		"same work.",
 		"",
 		USE_REX,
 	].join("\n");

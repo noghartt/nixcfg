@@ -31,7 +31,8 @@ terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only
   `rex`, so a Rex upgrade updates it. Its session-naming paragraph is swapped for one that names
   the agent's own tab (`rex window rename`, window ID resolved with `rex whoami --json`) and
   forbids renaming the session, since one session holds many tabs; if Rex rewords the paragraph
-  the tab one is appended instead. After it comes `USE_REX`: when to use Rex, as triggers the
+  the tab one is appended instead. The `rex` skill gives the same rule, so the section and the
+  skill agree. After it comes `USE_REX`: when to use Rex, as triggers the
   model can match against what it is about to do (long jobs and servers in a visible tab, output
   over ~40 lines in a tab, reading a pane the user mentions, `program_status` before touching
   another agent's checkout, reporting a result with the pane it is in), since the earlier "use Rex
@@ -51,8 +52,9 @@ terminal (`REX_BLOCK` set; Rex before 0.1 set `REX_SESSION`) and, for `pi`, only
   for servers and long jobs, tabs for big diffs or output, reading other panes with scrollback
   (`format`, not `capture`), other agents' `program_status`, verifying results where the user can
   see them, remote hosts (`-S`), driving shells, API-only layouts and Lua, with the commands for
-  each; the full command guide stays upstream (`rex skill show`), so it follows Rex upgrades. It
-  overrides the guide's session naming. `skills.nix` links it exactly where Rex puts its stub,
+  each; the full command guide stays upstream (`rex skill show`), so it follows Rex upgrades. Like
+  the prompt section, it has the agent label the tab it works in and never `rex session rename`,
+  whatever the upstream guide says. `skills.nix` links it exactly where Rex puts its stub,
   `~/.claude/skills/rex` and `~/.agents/skills/rex` (not `~/.codex/skills` or Pi's agent dir,
   which would load it twice), and an activation step removes Rex's stub first (only a file
   carrying Rex's "Installed by" marker, which would block the link). `rex skill setup` leaves a
