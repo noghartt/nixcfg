@@ -28,8 +28,9 @@ in
     providers = [ "cloudflare" ];
     edge = {
       enable = true;
-      # Pending decision: commit the zone name (it is public in DNS) or keep this reference.
-      zone.reference = "op://Infra/cloudflare/zone";
+      # Committed: a handle-based domain, public in DNS anyway, and hosts need the hostnames at
+      # evaluation to render their cloudflared ingress.
+      zone.name = "noghartt.dev";
       hosts = lib.filterAttrs (_: h: h.endpoints != { }) (
         fromHosts "nixos" flake.nixosConfigurations // fromHosts "darwin" flake.darwinConfigurations
       );

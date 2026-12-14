@@ -205,7 +205,7 @@ Stacks as code (`docs/infra.md`); the agent harness on Cloudflare is the first u
 - [x] `bootstrap` (R2 state bucket) and `edge` (tunnel, DNS, Access from hosts' `infra.endpoints`) stacks
 - [x] Harness Worker spike (`infra/services/harness`): GitHub ingress with HMAC and caps, routines, Queue router, `SessionDO` on Durable 1.6.0 with alarms, faux model; 32 tests in workerd (review fixes: sender trust, body-hash dedupe, DLQ)
 - [ ] Bootstrap: create the Infra vault items (docs/infra.md), `nix run .#infra -- apply bootstrap`, R2 S3 credentials
-- [ ] Decide: commit the zone name or keep it a reference
+- [x] Zone: `noghartt.dev`, committed in the edge stack (public in DNS; hosts need hostnames at evaluation)
 - [ ] Edge host side: opnix system secrets on NixOS, `hosts/common/global/edge.nix` cloudflared unit (declared ingress only, Access JWT check, 404 default), credentials JSON written to 1Password by `apply edge`, `outputs.json`; VM test
 - [ ] First endpoint: the agent forum on mellon through Access
 - [ ] Scope the `service` Access policy to service tokens this layer creates (today: any valid token in the account)

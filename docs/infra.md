@@ -80,7 +80,7 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 
 | Vault / item | Field | Used for |
 | --- | --- | --- |
-| `Infra/cloudflare` | `account-id`, `zone` | account variable; the zone while it is not committed |
+| `Infra/cloudflare` | `account-id` | account variable |
 | `Infra/cloudflare-tofu-read` | `credential` | API token for plan (read permissions) |
 | `Infra/cloudflare-r2-state` | `endpoint` | the R2 S3 endpoint |
 | `Infra/cloudflare-r2-state-read` | `access-key-id`, `secret-access-key` | R2 token: object read on the state bucket |
@@ -121,6 +121,9 @@ infra.endpoints.forum = { port = 7410; access = "owner"; };
 Options: `port`, `protocol` (`http`, `https`), `bind` (default `127.0.0.1`), `label` (default
 `<name>-<host>`), `access` (`owner`, `service`, `public` with `publicReason`), `via` (`cloudflare`).
 Labels are one level deep because Cloudflare's Universal SSL certificate covers only `*.<zone>`.
+The zone is `noghartt.dev`, committed (public in DNS, and hosts need the hostnames at evaluation),
+so mellon's forum would be `forum-mellon.noghartt.dev`. `zone.reference` remains for a zone that
+must stay out of the repository.
 
 Checks: every final label is a DNS label (63 characters at most) and unique across hosts; public
 endpoints carry a non-blank reason; endpoints only on NixOS hosts (Darwin has no cloudflared
