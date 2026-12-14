@@ -64,7 +64,7 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 - `plan` holds only read credentials: the read Cloudflare token and an R2 token that can read
   state but not write or delete it (hence no lock). It still needs the state passphrase to read
   state.
-- `apply` uses the write token and state credentials, kept in the apply vault (`Infra-Write`),
+- `apply` uses the write token and state credentials, kept in the apply vault (`Homelab`),
   which is never shared with the opnix service account: its token file is readable by anything
   running as the user, agents included, while the apply vault needs the owner's own `op` session
   (desktop app, unlocked). That session reads both vaults once unlocked, so it is not a fresh
@@ -81,23 +81,24 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 ### 1Password items
 
 Vault names live in one place, `infra/common.nix` (imported into every stack): `infra.vaults.plan`
-(default `Infra`) and `infra.vaults.apply` (default `Infra-Write`); every reference below is built
-from them, so moving to another vault (say `Homelab`) is that one line. The tunnel items follow
+and `infra.vaults.apply` (module defaults `Infra` and `Infra-Write`; both set to `Homelab` there,
+which must stay shared with no service account); every reference below is built from them, so
+moving to another vault is one line. The tunnel items follow
 `infra.edge.vault`, set to `Nix` there: hosts' opnix service account already reads that vault and
 will need the tunnel credentials, while the plan vault (it holds the state passphrase) is shared
 with no service account.
 
 | Vault / item | Field | Used for |
 | --- | --- | --- |
-| `Infra/cloudflare` | `account-id` | account variable |
-| `Infra/cloudflare-tofu-read` | `credential` | API token for plan (read permissions) |
-| `Infra/cloudflare-r2-state` | `endpoint` | the R2 S3 endpoint |
-| `Infra/cloudflare-r2-state-read` | `access-key-id`, `secret-access-key` | R2 token: object read on the state bucket |
-| `Infra/tofu-state-encryption` | `password` (16+ characters) | state and plan encryption |
-| `Infra/owner` | `email` | the `owner` Access policy |
+| `Homelab/cloudflare` | `account-id` | account variable |
+| `Homelab/cloudflare-tofu-read` | `credential` | API token for plan (read permissions) |
+| `Homelab/cloudflare-r2-state` | `endpoint` | the R2 S3 endpoint |
+| `Homelab/cloudflare-r2-state-read` | `access-key-id`, `secret-access-key` | R2 token: object read on the state bucket |
+| `Homelab/tofu-state-encryption` | `password` (16+ characters) | state and plan encryption |
+| `Homelab/owner` | `email` | the `owner` Access policy |
 | `Nix/tunnel-<host>` | `secret` (32 random bytes, base64) | each host's tunnel (read by the host's opnix later) |
-| `Infra-Write/cloudflare-tofu-write` | `credential` | API token for apply |
-| `Infra-Write/cloudflare-r2-state-write` | `access-key-id`, `secret-access-key` | R2 token: object read/write on the state bucket |
+| `Homelab/cloudflare-tofu-write` | `credential` | API token for apply |
+| `Homelab/cloudflare-r2-state-write` | `access-key-id`, `secret-access-key` | R2 token: object read/write on the state bucket |
 
 ### Bootstrap (once, by the owner)
 

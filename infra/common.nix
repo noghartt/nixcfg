@@ -1,12 +1,13 @@
 # Imported into every stack (lib/infra `stacks`), like hosts/common/global into every host.
 _: {
+  # Homelab is shared with no service account: it holds the state passphrase and the apply-time
+  # write credentials, which the opnix token (readable by anything running as the user) must
+  # never reach. Plan and apply items share it; the owner's own `op` session reads both anyway.
   infra.vaults = {
-    # What `infra plan` reads: read-only tokens, account ID, state passphrase and endpoint.
-    plan = "Infra";
-    # What only `infra apply` reads; never shared with the opnix service account.
-    apply = "Infra-Write";
+    plan = "Homelab";
+    apply = "Homelab";
   };
   # Tunnel items go where hosts' opnix service account already reads: their cloudflared will need
-  # the credentials, while the plan vault (state passphrase) stays out of that account's reach.
+  # the credentials.
   infra.edge.vault = "Nix";
 }

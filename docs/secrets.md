@@ -14,6 +14,6 @@
   alone does not export it.
 - **Mellon's GitHub key** comes from opnix too: `docs/mellon.md`.
 - **Infra stacks** reference secrets as `op://` strings that `nix run .#infra -- plan|apply` reads
-  with the user's own `op` at run time, for the tofu process alone: plan-time items in the `Infra`
-  vault, apply-time credentials in `Infra-Write`, which the opnix service account cannot read
-  (`docs/infra.md`).
+  with the user's own `op` at run time, for the tofu process alone: plan- and apply-time items in the
+  `Homelab` vault, which is shared with no service account; tunnel items in `Nix`, which hosts'
+  opnix reads (`docs/infra.md`).
