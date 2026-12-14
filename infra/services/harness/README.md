@@ -10,11 +10,18 @@ per session hosting a pi-durable Harness on the object's SQLite storage, woken b
   `wrangler deploy --dry-run` (about 890 KiB, 200 KiB gzipped).
 - The README's Durable Object pattern holds: a run an eviction cuts off mid-request is picked up by the alarm in a
   new instance, which retries the charged attempt and answers (`test/session.test.ts`).
-- Dedupe needs no table of its own: one object per `(routine, delivery)` through `idFromName`, and the request ID
-  `trigger:<delivery>` makes a repeated `submit` return the first submission. Three POSTs of one delivery give one
-  session, one model call, one answer (`test/dedupe.test.ts`, end to end through Miniflare's queue).
+- Dedupe needs no table of its own: one object per `(routine, body hash)` through `idFromName`, and the request ID
+  `trigger:<body hash>` makes a repeated `submit` return the first submission. The hash is the SHA-256 of the signed
+  body, because `X-GitHub-Delivery` and `X-GitHub-Event` are outside the HMAC: three POSTs of one body give one
+  session, one model call, one answer whether they carry one delivery ID or three (`test/dedupe.test.ts`, end to
+  end through Miniflare's queue). The event header only selects routines, which match on signed fields.
+- Sender trust: an object's `author_association` admits a sender only when the sender is that object's author
+  (comment, review, pull request, issue); anyone else needs the routine's `logins` allowlist.
 - Ingress: HMAC-SHA256 over the raw body with `crypto.subtle.verify`, one or two secrets for rotation, a body cap
-  checked on `Content-Length` and while reading, events no routine listens to dropped before the queue.
+  checked on `Content-Length` and while reading, events no routine listens to dropped before the queue, and an event over 120 KB answered 413 before it can fail
+  `TRIGGERS.send`.
+- Session API: 503 without `API_TOKEN` or with an unsupported `MODEL_MODE` (checked before any object is reached;
+  the queue consumer retries such messages instead), 401 for a wrong bearer.
 
 ## Run
 
@@ -52,9 +59,9 @@ everything when `API_TOKEN` is unset.
 
 ## Open issues
 
-- A Queue message holds at most 128 KB, while the body cap is 1 MiB and GitHub sends up to 25 MB: a large
-  `pull_request` payload fails `TRIGGERS.send` and the delivery answers 500. Options: stash the payload in R2 and
-  queue a reference, or have ingress keep only the fields routines' templates and filters read.
+- A Queue message holds at most 128 KB: ingress answers 413 (and logs) for an event over 120 KB, so such deliveries
+  are lost. Large payloads need R2: stash the payload and queue a reference.
+- Messages that exhaust their retries go to `harness-triggers-dlq`, and nothing consumes that queue yet.
 - GitHub does not redeliver failed deliveries on its own, so an ingress 5xx loses the event unless something
   redelivers through the API (a cron that lists failed deliveries).
 - The correlation key is stored, but nothing uses it yet: a later push to the same pull request starts a new session

@@ -11,7 +11,7 @@
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionDO"] }],
 	"queues": {
 		"producers": [{ "binding": "TRIGGERS", "queue": "harness-triggers" }],
-		"consumers": [{ "queue": "harness-triggers", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 5 }]
+		"consumers": [{ "queue": "harness-triggers", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 5, "dead_letter_queue": "harness-triggers-dlq" }]
 	},
 	// GITHUB_WEBHOOK_SECRETS and API_TOKEN are secrets (`wrangler secret put`), never vars.
 	"vars": {
