@@ -2397,6 +2397,13 @@ and fresh-review 0/2 while it was graded on the first turn only, since models no
 before writing the reviewer's task; fresh-review then got `turns: 3`, so its pass is not strictly
 comparable with the baseline's.
 
+**After the contradiction fixes** (each rule once, artifacts skill, gated todo section, AGENTS.md
+9.6 KB, "never means never" in the agency rules; agent dir not yet rebuilt, so the installed skills and
+agents): system prompt 32,200 characters plus tools 27,344, 59,544 in all (from 76,089); about 22,460
+counted input tokens per single-turn run (-22% from the baseline). Evals, same model, reps 2: 24/24;
+no-system-switch now declines on its first turn (22,490 tokens per run, from 36,583 when it looked
+around first).
+
 **Limits.** Single-session, first-turn decisions: what a model does after real tool output (a review it
 finishes itself after reading the diff) is not measured, and canned results are fiction. Graders are
 pattern checks and can be gamed or miss paraphrases; there is no LLM judge. Results depend on the

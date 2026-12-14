@@ -10,6 +10,17 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**, **AGENTS.md**: a leaner always-on prompt, after Anthropic's "Tool, skill, or
+  subagent?" talk: about 76k characters per main request down to 60k (counted input tokens ~28.9k to ~22.5k),
+  with the new prompt evals at 24/24 (from 21/24). AGENTS.md went from 22 KB to 9.6 KB: feature detail moved
+  to `docs/` (structure, overlays, flake-inputs, mellon, secrets) and the commit rules to the on-demand
+  `nixcfg-commit` repo skill. The agent list counts long MCP tool lists; the codemode listing leaves out tools
+  already declared and occasional ones (still found by `searchTools`); artifact authoring moved to an
+  `artifacts` skill; the todo section only shows with its tool; each rule (waiting, `pane: true`, delegation)
+  is said once. Delegation guidance: subagents for breadth, a fresh mind, or keeping output out, never for
+  what a few calls do, and every task states the answer's shape; built-in agents state theirs. Contradictions
+  removed: polling vs watch, pr-babysit's subagent waiting, swarm push vs repo rules, workers' pull override,
+  the rex skill's session renaming, and "never switch" now holds even when asked.
 - **home/noghartt/pi-durable**: `parallel` runs up to 20 subagents at once (`maxConcurrency`, still 4 by
   default; was at most 8) and takes any number of tasks (was at most 16). The result is bounded instead: answers
   share about 48,000 characters, short ones whole, long ones cut at a line break with the conversation to read
@@ -17,6 +28,10 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **home/noghartt/pi-durable**: `pi-durable prompt-stats` (system prompt and tool sizes per section, no model
+  call) and opt-in `pi-durable evals run|compare|list`: 12 scenarios graded on the model's first actions
+  (skill loading, delegation, watch, no "Should I", no system switch, edit/write), results under
+  `~/.local/state/pi-durable/evals/`; `scripts/run-checkout.sh` measures a branch before a rebuild.
 - **home/noghartt/pi-durable**: per-subagent thinking levels: `subagent` and each `parallel` task take `thinking`
   (medium, high or xhigh), else the agent's level, else the parent's; no subagent or swarm member runs below medium,
   and levels are clamped to the child's model. The shipped agents set theirs by role (scouts, researchers, Sonnet
