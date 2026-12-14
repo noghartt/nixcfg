@@ -20,6 +20,8 @@ const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind
        pi-durable mcp add | remove | list | login | logout ...
        pi-durable trace [session] [--no-open] [--port <n>]
        pi-durable follow --session <dir> --conversation <n> [--draft <file>]
+       pi-durable prompt-stats [--cwd <dir>] [--subagent <agent>] [--json]
+       pi-durable evals run | list | compare ...
 
 A durable coding agent on @earendil-works/pi-durable ${VERSION}: every partial answer,
 tool call, and queued message is committed to SQLite, so a killed process resumes
@@ -47,6 +49,10 @@ prompt templates); Pi extensions are not loaded.
   trace                 Web trace of a session's agents and tasks, live while it runs (trace --help)
   follow                One conversation of a session another process runs, live, taking prompts
                         (what /tree opens in a Rex split or tab; follow --help)
+  prompt-stats          The system prompt and tools a new session sends, per section, in characters and
+                        estimated tokens; no model call (prompt-stats --help)
+  evals                 Opt-in behaviour evals of the prompt on a real model (costs money), and what
+                        flipped between two runs (evals --help)
   -h, --help            Show this help
   -v, --version         Show the Pi/Durable version`;
 
@@ -96,6 +102,8 @@ for (const signal of ["SIGHUP", "SIGTERM"] as const) {
 if (process.argv[2] === "accounts") process.exit(await runAccounts(process.argv.slice(3)));
 if (process.argv[2] === "trace") process.exit(await runTrace(process.argv.slice(3)));
 if (process.argv[2] === "follow") process.exit(await runFollow(process.argv.slice(3)));
+if (process.argv[2] === "prompt-stats") process.exit(await (await import("./prompt-stats.ts")).runPromptStats(process.argv.slice(3)));
+if (process.argv[2] === "evals") process.exit(await (await import("./prompt-evals.ts")).runEvalsCli(process.argv.slice(3)));
 if (process.argv[2] === "mcp") {
 	// pi's own `pi mcp`, on the same mcp.json and mcp-auth.json the sessions read (src/mcp.ts).
 	const { runMcpCommand } = await import("#pi/extensions/mcp/cli.js");

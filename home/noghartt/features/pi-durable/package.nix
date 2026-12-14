@@ -81,6 +81,10 @@ let
     "codemode"
     "shell-env"
     "shell"
+    "prompt-capture"
+    "prompt-stats"
+    "prompt-eval-scenarios"
+    "prompt-evals"
   ];
 in
 stdenvNoCC.mkDerivation {
