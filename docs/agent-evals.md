@@ -17,3 +17,6 @@ SFT/preference JSONL from labelled turns only, with a manifest. `aeval replay` r
 or session's task on candidate models in remote-less scratch clones and stores diffs and final answers for side-by-side rating; it never touches the
 real checkout and cannot push. Pool keys come from the orchestrator's `config.json`; the
 package's test suite runs in its build.
+
+For pi-durable's own prompt (system prompt size per section, and opt-in behaviour evals of prompt, tool,
+skill and agent changes on a real model, compared run to run), see `docs/pi-durable.md`, "Prompt evals".
