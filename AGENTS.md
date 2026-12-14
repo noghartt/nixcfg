@@ -144,5 +144,7 @@ before changing a feature, and update it in the same change.
   exact command to run themselves.
 - Never run `nix run .#infra -- apply` (or `tofu apply`, `wrangler deploy`, `nixos-anywhere`, a
   `--target-host` switch): they change real infrastructure. Validate or plan, then give the user
-  the exact command. `apply` refuses without an interactive terminal anyway.
+  the exact command. `apply` refuses without an interactive terminal anyway. The Cloudflare MCP
+  (`cloudflare` in pi's `mcp.json`) is for reading: its `execute` never sends a request that
+  creates, changes or deletes anything, and never one that returns a secret (a new API token).
 - Update this file and TASK.md whenever structure or conventions change.

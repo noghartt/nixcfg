@@ -149,6 +149,21 @@ the host's tunnel); `infra apply edge` writing the tunnel credentials JSON to 1P
 first endpoint (the agent forum). Until then no host declares an endpoint, so the edge stack
 renders no resources.
 
+## Cloudflare MCP
+
+Cloudflare's API MCP (`https://mcp.cloudflare.com/mcp`, code mode: `search`, `execute`, `docs`,
+`whoami`) is configured for pi and pi-durable in the hand-managed `~/.config/pi/agent/mcp.json` as
+`cloudflare`, signed in with OAuth (`pi-durable mcp login cloudflare`; tokens in `mcp-auth.json`).
+It starts with the baseline `user:read` and `account:read` scopes; grant more, read-only, when a
+check needs it. `readOnlyTools` marks `search`, `docs` and `whoami` as reads, so read-only agents
+get those and not `execute`.
+
+Use it to investigate: the account ID, whether R2 and Zero Trust are on, what already exists under
+the zone (to import into a stack rather than recreate), a token's permissions, why a plan or
+apply failed, a Worker's logs. Changes go through the stacks and `infra apply`, never through
+`execute`: a change made on the side drifts from the code, and a created token's value would pass
+through the agent's transcript instead of going straight into 1Password (AGENTS.md, Hard rules).
+
 ## Adding a stack
 
 Create `infra/stacks/<name>/default.nix` returning a module (`{ flake, lib, infraLib, ... }:`
