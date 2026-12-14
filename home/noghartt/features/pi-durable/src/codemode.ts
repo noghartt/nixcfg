@@ -6,6 +6,7 @@
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import type { Agent, Extension, PromptSection, Registry, ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { AGY_SUBAGENT_TOOL } from "./antigravity.ts";
 
 /** The extension's name in the registry; MCP's fallback installs under the same one. */
 export const CODEMODE_EXTENSION = "codemode";
@@ -76,7 +77,7 @@ export const UNLISTED_IN_CODEMODE: ReadonlySet<string> = new Set([
 	"research_verify",
 	"sandbox_run",
 	"sandbox_pull",
-	"antigravity-subagent",
+	AGY_SUBAGENT_TOOL,
 ]);
 
 /** Said under the listing, since the tools declared to the model are left out of it. */
@@ -89,6 +90,10 @@ export const DECLARED_NOTE =
  * model (their schema would be paid twice), unless a script gets something else back from them than their text (`read`'s
  * image block, `bash`'s output object), which their declaration does not say; and none of {@link UNLISTED_IN_CODEMODE}.
  * Only the listing changes: `ALL_TOOLS`, `searchTools()` and `describeTool()` still see every callable tool.
+ *
+ * It relies on `agent.tools` being what the model is actually declared. A request-level mode that hides declared tools
+ * from the model and offers them only through code mode (pi's `codemode.mode: only`, a `hiddenDeclarations`-style
+ * switch) would need those tools kept in the listing, or the model would see them nowhere.
  */
 export function listedInCodemode(agent: Pick<Agent, "tools" | "callable">): ToolRegistration[] {
 	const declared = new Set(agent.tools.map((tool) => tool.name));
@@ -98,18 +103,32 @@ export function listedInCodemode(agent: Pick<Agent, "tools" | "callable">): Tool
 	);
 }
 
-/** The library's `codemode` section over {@link listedInCodemode}, with {@link DECLARED_NOTE} after its first line. */
+/** Code mode's own tools (`models.*`), which the library never lists; its prefix is not exported. */
+const CODEMODE_INTERNAL = "pi.codemode.";
+
+/** The library section's first line, kept when the narrowed listing leaves the library nothing to render. */
+const LISTING_HEADER = "Tools scripts can call (`await tools.<name>(args)`):";
+
+/**
+ * The library's `codemode` section over {@link listedInCodemode}, with {@link DECLARED_NOTE} after its first line. When
+ * the narrowing leaves nothing to list (and no namespace), the header and the note still say that the declared tools
+ * are callable; a conversation with no callable tools at all gets no section, as from the library.
+ */
 function narrowSection(section: PromptSection): PromptSection {
 	return {
 		...section,
 		render: async (input, context) => {
 			const text = await section.render({ ...input, agent: { ...input.agent, callable: listedInCodemode(input.agent) } }, context);
-			if (text === undefined) return undefined;
+			if (text === undefined) {
+				const callable = input.agent.callable.some((tool) => !tool.name.startsWith(CODEMODE_INTERNAL));
+				return callable ? `${LISTING_HEADER}\n${DECLARED_NOTE}` : undefined;
+			}
 			const [first, ...rest] = text.split("\n");
 			return [first, DECLARED_NOTE, ...rest].join("\n");
 		},
 	};
 }
+
 
 /**
  * The session's code mode: one QuickJS sandbox (worker threads, started per script) shared by the session's own

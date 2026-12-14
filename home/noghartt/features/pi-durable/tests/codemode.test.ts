@@ -14,7 +14,7 @@ import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { SettingsManager } from "#pi/core/settings-manager.js";
-import { CODEMODE_ENV, defaultToolsSelectCodemode, listedInCodemode, readCodemodeSetting, SessionCodemode } from "./codemode.ts";
+import { CODEMODE_ENV, DECLARED_NOTE, defaultToolsSelectCodemode, listedInCodemode, readCodemodeSetting, SessionCodemode } from "./codemode.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -129,7 +129,8 @@ test("installed with models and no MCP, removed and put back as the setting chan
 	}
 });
 
-test("the codemode listing leaves out tools declared to the model (bar structured ones) and occasional tools; scripts still call them", async () => {
+/** A Harness turn on a kit of tools: the first request's messages and the script's results, `modelTools` as given. */
+async function listingRun(modelTools?: { remove: string[] }) {
 	const tool = (name: string, extra: object = {}) =>
 		defineTool({
 			name,
@@ -158,7 +159,12 @@ test("the codemode listing leaves out tools declared to the model (bar structure
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const prompts: string[] = [];
-	const code = "return [await tools.lookup({ text: 'a' }), await tools.research_note({ text: 'b' }), await tools.shout({ text: 'c' })].join(' ');";
+	const code = [
+		"const called = [await tools.lookup({ text: 'a' }), await tools.research_note({ text: 'b' }), await tools.shout({ text: 'c' })].join(' ');",
+		"const found = (await searchTools('lookup')).map((t) => t.name).join(',');",
+		"const all = ALL_TOOLS.map((t) => t.name).join(',');",
+		"return `called=${called} found=${found} all=${all}`;",
+	].join("\n");
 	faux.setResponses([
 		(input) => {
 			prompts.push(JSON.stringify(input.messages));
@@ -168,24 +174,62 @@ test("the codemode listing leaves out tools declared to the model (bar structure
 	]);
 	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "s.sqlite")), { models, registry }, context);
 	try {
-		const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
+		const agent = { cwd: directory, model: { provider: "faux", modelId: "faux-1" }, ...(modelTools === undefined ? {} : { modelTools: { remove: registry.snapshot().tools().map((entry) => entry.tool).filter((tool) => modelTools.remove.includes(tool.name)) } }) };
+		const root = await harness.root(context, { agent });
 		harness.resume();
 		await (await root.submit({ type: "input", content: "go" }, context)).wait(context);
-		const prompt = prompts[0]!;
-		assert.match(prompt, /### `helper`/u, "callable but not declared: listed");
-		assert.match(prompt, /### `shaped`/u, "declared, but a script gets an object back: listed");
-		assert.doesNotMatch(prompt, /### `shout`/u, "declared to the model: not listed again");
-		assert.doesNotMatch(prompt, /### `lookup`|### `research_note`/u, "occasional: found with searchTools()");
-		assert.match(prompt, /Your directly declared tools are callable too/u);
 		const results = (await root.entries({}, 50, undefined, context)).items
 			.filter((entry) => entry.kind === "pi.tool-result")
 			.map((entry) => JSON.stringify(entry.model))
 			.join("\n");
-		assert.match(results, /lookup:a research_note:b shout:c/u, results);
+		return { prompt: prompts[0]!, results };
 	} finally {
 		await harness.close(context);
 		await codemode.close();
 	}
+}
+
+test("the codemode listing leaves out tools declared to the model (bar structured ones) and occasional tools; scripts still call and find them", async () => {
+	const { prompt, results } = await listingRun();
+	assert.match(prompt, /### `helper`/u, "callable but not declared: listed");
+	assert.match(prompt, /### `shaped`/u, "declared, but a script gets an object back: listed");
+	assert.doesNotMatch(prompt, /### `shout`/u, "declared to the model: not listed again");
+	assert.doesNotMatch(prompt, /### `lookup`|### `research_note`/u, "occasional: found with searchTools()");
+	assert.match(prompt, /Your directly declared tools are callable too/u);
+	assert.match(results, /called=lookup:a research_note:b shout:c/u, results);
+	assert.match(results, /found=[^ ]*\blookup\b/u, "searchTools finds an unlisted tool");
+	assert.match(results, /all=[^ ]*\bshout\b[^ ]*\blookup\b[^ ]*\bresearch_note\b/u, "ALL_TOOLS has every callable tool");
+});
+
+test("a tool a modelTools filter leaves undeclared is listed, since the model sees it nowhere else", async () => {
+	const { prompt, results } = await listingRun({ remove: ["shout"] });
+	assert.match(prompt, /### `shout`/u);
+	assert.match(results, /called=lookup:a research_note:b shout:c/u, results);
+});
+
+test("a listing the narrowing leaves empty still says the declared tools are callable", async () => {
+	const registry = createRegistry();
+	registry.install(
+		defineExtension({
+			name: "kit",
+			tools: [
+				defineTool({
+					name: "shout",
+					description: "Shouts.",
+					parameters: obj({ text: str() }),
+					execute: async () => ({ output: [{ type: "text", text: "" }] }),
+				}),
+			],
+		}),
+	);
+	const codemode = new SessionCodemode(registry, () => ({ enabled: true }));
+	codemode.apply();
+	const section = registry.snapshot().extension("codemode")!.sections!.find((s) => s.key === "codemode")!;
+	const shout = registry.snapshot().tools().find((entry) => entry.tool.name === "shout")!.tool;
+	const text = await section.render({ agent: { tools: [shout], callable: [shout], extensions: [] } } as never, context);
+	assert.equal(text, `Tools scripts can call (\`await tools.<name>(args)\`):\n${DECLARED_NOTE}`);
+	assert.equal(await section.render({ agent: { tools: [], callable: [], extensions: [] } } as never, context), undefined);
+	await codemode.close();
 });
 
 test("listedInCodemode keeps the rest; codemode.inlineBudget still bounds what is listed", async () => {

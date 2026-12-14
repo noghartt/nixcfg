@@ -1584,14 +1584,15 @@ in: `general`, `explore` and `reviewer` (read-only: tools `read, bash, codemode,
 readonly`), `worker` (own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
 `parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides. An agent's MCP
 narrowing shows there per server, a server with more than five tools named as a count (`telepatia (73 tools)`,
-`LISTED_MCP_TOOLS`), since every request carries the section and `observability` alone named ~70 tools (~3 KB);
+`LISTED_MCP_TOOLS`; `N patterns` when an entry is a glob, which may match any number), since every request carries the section and `observability` alone named ~70 tools (~3 KB);
 `/agents show` and `/profiles` still name every tool. It also tells the main
 agent that subagents cannot start subagents, parallel runs or swarms (fan out from the main conversation), and that a
 subagent's answer comes back on its own, so a message that needs no answer goes with `expectReply: false`.
 
 **When and how to delegate** (the `subagent` tool's guidelines in `src/prompt.ts`, main only, since subagents have no
 orchestration tools). Following Anthropic's "Tool, skill, or subagent?": delegate for breadth (independent pieces at
-once: wide searches, research, exploring a codebase), for a fresh mind (reviewing or verifying one's own work, an
+once: wide searches, research, exploring a codebase, separate changes by workers in their own worktrees), for a
+fresh mind (reviewing or verifying one's own work, an
 analysis that must not inherit the conversation's assumptions), or to keep large output out of the conversation; do
 it directly when a few tool calls would do or the work needs the conversation's context. The usual failure is not the
 subagent's work but the hand-off, an answer that comes back vague or is misread, so every task carries the goal, the
@@ -1599,7 +1600,8 @@ context and constraints the subagent needs (it sees nothing else), and what its 
 (a verdict, findings with path:line, what was verified). Agents that define their own answer need only what the task
 adds; `general`, a copy of main with no instructions, does not (its description says the task decides). The
 subagent's side says to answer with what the task or its agent asks for, in that shape, and what it could not verify.
-Every other agent, built-in or shipped, defines its final answer (`tests/agents.test.ts` checks them all).
+Every other agent, built-in or shipped, defines its final answer (`tests/agents.test.ts` checks
+the built-ins on their own, since the shipped `explore` shadows the built-in one, then the shipped files).
 
 - `/agents` lists them (enter puts `/agents spawn <name> ` in the editor), `/agents show <name>`
   shows one, and `/agents spawn <agent> <task>` starts a background subagent of the shown
@@ -1987,8 +1989,10 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   `research_verify`, `sandbox_run`, `sandbox_pull`, and `antigravity-subagent`, which runs only under `subagent`),
   and says under its first line that directly declared tools are callable with the same arguments and resolve to
   their text. Only the listing changes: `ALL_TOOLS`, `searchTools()` and `describeTool()` read every callable tool,
-  so scripts still call and find them all. It is decided per request from `agent.tools`, so a subagent whose
-  profile hides a tool from the model gets it listed. Marking those tools `deferred` instead would also have taken
+  so scripts still call and find them all. It is decided per request from `agent.tools`, so a tool the request does not
+  declare (a tools-only one, or one a `modelTools` filter leaves out) stays listed. If the narrowing leaves nothing
+  to list, the header and the note still go out. A mode that hides declared tools from the model and offers them only
+  through code mode (pi's `codemode.mode: only`) would need them kept listed; pi-durable has none. Marking those tools `deferred` instead would also have taken
   them off the model's declared tools. Main's section went from ~11.5k to ~1.6k characters.
 - **Profiles.** Code mode follows the `tools` rule alone (not MCP): a subagent whose agent's `tools` list leaves
   out `codemode` is never offered it; the read-only agents list it. A script sees only its conversation's tools,
@@ -2011,7 +2015,8 @@ Tests (`tests/codemode.test.ts`): the `defaultTools` rules, the setting from rea
 files (an untrusted project's ignored) and the environment, `inlineBudget`, installing with models and no MCP,
 removing and reinstalling as the setting changes, a Harness turn whose script runs two tool calls with
 `Promise.all`, and the listing: a declared tool left out, a declared structured one and a tools-only one listed, an
-occasional one left out yet called by a script, and a budget of 0 still listing nothing. MCP's side is in `tests/mcp.test.ts`, profiles' in `tests/profiles.test.ts`.
+occasional one left out yet called by a script and found by `searchTools()` and `ALL_TOOLS`, a tool a `modelTools`
+filter removes listed, an emptied listing keeping its header and note, and a budget of 0 still listing nothing. MCP's side is in `tests/mcp.test.ts`, profiles' in `tests/profiles.test.ts`.
 
 ## MCP
 
