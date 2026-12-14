@@ -25,7 +25,7 @@ in
     };
     endpoint = mkOption {
       type = types.str;
-      default = "op://Infra/cloudflare-r2-state/endpoint";
+      default = "op://${config.infra.vaults.plan}/cloudflare-r2-state/endpoint";
       description = "R2 S3 endpoint (it names the account), as a reference resolved at init.";
     };
     # Two R2 tokens: `plan` (which agents may run) reads state with an object-read token and no
@@ -34,27 +34,27 @@ in
       read = {
         accessKeyId = mkOption {
           type = types.str;
-          default = "op://Infra/cloudflare-r2-state-read/access-key-id";
+          default = "op://${config.infra.vaults.plan}/cloudflare-r2-state-read/access-key-id";
         };
         secretAccessKey = mkOption {
           type = types.str;
-          default = "op://Infra/cloudflare-r2-state-read/secret-access-key";
+          default = "op://${config.infra.vaults.plan}/cloudflare-r2-state-read/secret-access-key";
         };
       };
       write = {
         accessKeyId = mkOption {
           type = types.str;
-          default = "op://Infra-Write/cloudflare-r2-state-write/access-key-id";
+          default = "op://${config.infra.vaults.apply}/cloudflare-r2-state-write/access-key-id";
         };
         secretAccessKey = mkOption {
           type = types.str;
-          default = "op://Infra-Write/cloudflare-r2-state-write/secret-access-key";
+          default = "op://${config.infra.vaults.apply}/cloudflare-r2-state-write/secret-access-key";
         };
       };
     };
     encryption.passphrase = mkOption {
       type = types.str;
-      default = "op://Infra/tofu-state-encryption/password";
+      default = "op://${config.infra.vaults.plan}/tofu-state-encryption/password";
       description = ''
         OpenTofu state and plan encryption (pbkdf2 + AES-GCM), configured through `TF_ENCRYPTION`
         at run time, so secrets that land in state are encrypted at rest.

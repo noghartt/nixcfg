@@ -129,13 +129,17 @@ in
     ;
 
   # Every directory in infra/stacks is a stack, as every directory in hosts/ is a host.
+  # `common` is imported into every stack, as hosts/common/global is into every host.
   stacks =
-    dir:
+    { dir, common }:
     lib.mapAttrs (
       name: _:
       mkStack {
         inherit name;
-        modules = [ (dir + "/${name}") ];
+        modules = [
+          common
+          (dir + "/${name}")
+        ];
       }
     ) (lib.filterAttrs (_: type: type == "directory") (builtins.readDir dir));
 }

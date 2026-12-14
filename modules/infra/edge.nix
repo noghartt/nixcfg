@@ -1,4 +1,4 @@
-{ lib, ... }:
+{ config, lib, ... }:
 let
   inherit (lib) mkOption types;
 in
@@ -22,13 +22,16 @@ in
     };
     owner.email = mkOption {
       type = types.str;
-      default = "op://Infra/owner/email";
+      default = "op://${config.infra.vaults.plan}/owner/email";
       description = "Owner's identity for the `owner` Access policy, as a reference (personal data).";
     };
     vault = mkOption {
       type = types.str;
-      default = "Infra";
-      description = "1Password vault of the per-host tunnel items (`tunnel-<host>`).";
+      default = config.infra.vaults.plan;
+      description = ''
+        1Password vault of the per-host tunnel items (`tunnel-<host>`). Once hosts run cloudflared,
+        their opnix service account reads these items, so this vault must be shared with it.
+      '';
     };
     sessionDuration = mkOption {
       type = types.str;

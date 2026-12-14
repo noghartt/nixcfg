@@ -158,7 +158,7 @@ plan)
   ;;
 apply)
   # A speed bump, not a lock: a pseudo-terminal passes it. What really gates apply is the write
-  # token and state credentials living in their own 1Password vault, each read approved.
+  # token and state credentials living in a vault only the owner's own `op` session can read.
   [ -t 0 ] && [ -t 1 ] || die "apply needs an interactive terminal; agents run \`infra plan\` only"
   dir="$(workdir "$stack")"
   prepare "$stack" write "$dir"

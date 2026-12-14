@@ -64,10 +64,12 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 - `plan` holds only read credentials: the read Cloudflare token and an R2 token that can read
   state but not write or delete it (hence no lock). It still needs the state passphrase to read
   state.
-- `apply` uses the write token and state credentials, kept in a separate `Infra-Write` vault that
-  the opnix service account cannot read, so every apply is a 1Password approval. Its interactive
-  terminal check is only a speed bump against agents (a pseudo-terminal passes it); the rule that
-  agents never apply is in AGENTS.md.
+- `apply` uses the write token and state credentials, kept in the apply vault (`Infra-Write`),
+  which is never shared with the opnix service account: its token file is readable by anything
+  running as the user, agents included, while the apply vault needs the owner's own `op` session
+  (desktop app, unlocked). That session reads both vaults once unlocked, so it is not a fresh
+  approval per apply. The interactive terminal check is only a speed bump against agents (a
+  pseudo-terminal passes it); the rule that agents never apply is in AGENTS.md.
 - Every value is read before it is exported, so a failed 1Password read stops the run instead of
   handing tofu an empty variable. The encryption config is JSON built by `jq`, with template
   sequences escaped, so any passphrase (16+ characters) is data. The R2 endpoint, which names the
@@ -78,6 +80,13 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 
 ### 1Password items
 
+Vault names live in one place, `infra/common.nix` (imported into every stack): `infra.vaults.plan`
+(default `Infra`) and `infra.vaults.apply` (default `Infra-Write`); every reference below is built
+from them, so moving to another vault (say `Homelab`) is that one line. The tunnel items follow
+`infra.edge.vault`, set to `Nix` there: hosts' opnix service account already reads that vault and
+will need the tunnel credentials, while the plan vault (it holds the state passphrase) is shared
+with no service account.
+
 | Vault / item | Field | Used for |
 | --- | --- | --- |
 | `Infra/cloudflare` | `account-id` | account variable |
@@ -86,7 +95,7 @@ nix run .#infra -- apply <stack>        plan, refuse protected deletes, type the
 | `Infra/cloudflare-r2-state-read` | `access-key-id`, `secret-access-key` | R2 token: object read on the state bucket |
 | `Infra/tofu-state-encryption` | `password` (16+ characters) | state and plan encryption |
 | `Infra/owner` | `email` | the `owner` Access policy |
-| `Infra/tunnel-<host>` | `secret` (32 random bytes, base64) | each host's tunnel |
+| `Nix/tunnel-<host>` | `secret` (32 random bytes, base64) | each host's tunnel (read by the host's opnix later) |
 | `Infra-Write/cloudflare-tofu-write` | `credential` | API token for apply |
 | `Infra-Write/cloudflare-r2-state-write` | `access-key-id`, `secret-access-key` | R2 token: object read/write on the state bucket |
 

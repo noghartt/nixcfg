@@ -15,6 +15,26 @@ in
       };
     };
 
+    vaults = {
+      plan = mkOption {
+        type = types.str;
+        default = "Infra";
+        description = ''
+          1Password vault of what `infra plan` reads: the read-only tokens, the account, the state
+          passphrase and endpoint. Every reference default is built from these two names.
+        '';
+      };
+      apply = mkOption {
+        type = types.str;
+        default = "Infra-Write";
+        description = ''
+          1Password vault of what only `infra apply` reads (write token, state write credentials).
+          Never share it with the opnix service account: its token file is readable by anything
+          running as the user, agents included.
+        '';
+      };
+    };
+
     providers = mkOption {
       type = types.listOf (
         types.enum [

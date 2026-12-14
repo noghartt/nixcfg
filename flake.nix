@@ -138,7 +138,10 @@
 
       # Infra stacks (infra/stacks/<stack>), auto-discovered like hosts: evaluated, checked and
       # rendered to OpenTofu JSON; `nix run .#infra -- plan <stack>` (docs/infra.md).
-      infraConfigurations = infraLib.stacks ./infra/stacks;
+      infraConfigurations = infraLib.stacks {
+        dir = ./infra/stacks;
+        common = ./infra/common.nix;
+      };
 
       # User factories (home/<user>/user.nix), auto-discovered. Host specs
       # pick from these via their `users` field, optionally with per-host
