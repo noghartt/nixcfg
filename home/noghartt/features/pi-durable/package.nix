@@ -144,6 +144,8 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$check"
     ln -s "$out"/lib/pi-durable/* "$check/"
     cp ${./tests}/*.test.ts "$check/"
+    # The shipped agent files, which a test checks for an answer contract.
+    ln -s ${./agents} "$check/agents"
     # The sandbox tests seed and pull real git repositories through sbx's fake provider.
     export PATH="$PATH:${lib.makeBinPath [ git ]}" XDG_CONFIG_HOME="$TMPDIR/config"
     PI_CODING_AGENT_DIR="$TMPDIR/agent" ${lib.getExe nodejs_24} --disable-warning=ExperimentalWarning \

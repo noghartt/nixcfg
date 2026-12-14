@@ -123,7 +123,7 @@ export const DEFAULT_AGENT = "general";
 const BUILT_IN: readonly AgentDefinition[] = [
 	{
 		name: DEFAULT_AGENT,
-		description: "A copy of the main agent: same model and tools, works in the same directory",
+		description: "A copy of the main agent: same model and tools, works in the same directory; its task says what to answer",
 		narrowing: {},
 		isolation: "none",
 		runner: "pi",
@@ -149,7 +149,8 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		runner: "pi",
 		instructions:
 			"You review; you never change files. Look for bugs, regressions, missed edge cases, and changes that do not do " +
-			"what they claim. Rank findings by severity, cite paths and lines, and say what you checked and found fine.",
+			"what they claim. Answer with a verdict, then findings ranked by severity with path:line, then what you checked " +
+			"and found fine.",
 		source: "built-in",
 	},
 	{
@@ -160,7 +161,8 @@ const BUILT_IN: readonly AgentDefinition[] = [
 		runner: "pi",
 		instructions:
 			"You implement the task completely, run the relevant checks, and commit your work on your branch with a clear " +
-			"message before you answer. Answer with what changed, what you verified, and anything left open.",
+			"message before you answer. Answer with the branch and its new commits (short SHA and title), what changed by " +
+			"path, the checks you ran and their results, and what is left open or unverified.",
 		source: "built-in",
 	},
 ];

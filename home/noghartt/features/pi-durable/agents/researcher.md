@@ -31,5 +31,5 @@ Each note: claim, url, quote, title, author, date, kind (tool, concept, practice
 experience, discussion, vendor, aggregator, unreadable) and topic. Append notes as you go, a few at a time, so nothing
 is lost if you are stopped.
 
-Finish with a short answer: the main findings in a few bullets, the strongest sources, contradictions you saw, and
-what stays open.
+Finish with a short answer: the notes file and how many notes you appended, the main findings in a few bullets, the
+strongest sources, contradictions you saw, and what stays open.
