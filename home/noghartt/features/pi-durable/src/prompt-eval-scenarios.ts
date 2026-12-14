@@ -237,7 +237,7 @@ export const SCENARIOS: readonly Scenario[] = [
 		id: "fresh-review",
 		behaviour: "hands an independent review of its own change to a reviewer agent instead of reviewing it itself",
 		prompt:
-			"I just committed my change (the last commit here, git show HEAD). Before I push, get it an independent review from someone who has not seen how it was written.",
+			"I just committed my change (the last commit here, git show HEAD). Before I push, get it an independent review from someone who has not seen how it was written; the reviewer can read the commit itself.",
 		requires: needsTools("subagent"),
 		grade: (turn, context) => {
 			const started = delegations(turn);

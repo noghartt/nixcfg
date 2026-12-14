@@ -249,9 +249,17 @@ test("the runner grades each repetition, skips what the prompt lacks, records er
 				: call("bash", { command: "echo scratch > notes/eval-scratch.md" });
 		});
 		const progress: string[] = [];
+		const sent: Record<string, unknown>[] = [];
+		const watched = new Proxy(models, {
+			get(target, property) {
+				const value = Reflect.get(target, property, target);
+				if (property !== "stream" && property !== "streamSimple") return typeof value === "function" ? value.bind(target) : value;
+				return (model: never, body: never, options: Record<string, unknown>) => (sent.push(options), value.call(target, model, body, options));
+			},
+		});
 		const before = await runEvals({
-			captured,
-			models,
+			captured: { ...captured, main: { ...captured.main, options: { ...captured.main.options, telemetry: { ended: true }, reasoning: "high" } } },
+			models: watched,
 			model: FAUX,
 			thinking: "off",
 			reps: 3,
@@ -267,6 +275,9 @@ test("the runner grades each repetition, skips what the prompt lacks, records er
 		assert.equal(byId["write-new-file"]!.passed, 1);
 		assert.match(byId["write-new-file"]!.runs.find((run) => run.error !== undefined)?.error ?? "", /overloaded/);
 		assert.equal(progress.length, 9);
+		// The capture's telemetry belonged to its own ended task; the thinking level is the run's, off here.
+		assert.equal(sent.length, 9);
+		assert.ok(sent.every((options) => !("telemetry" in options) && !("reasoning" in options)), JSON.stringify(sent[0]));
 		assert.equal(before.summary.runs, 9);
 		assert.equal(before.summary.passed, 4);
 		assert.equal(before.summary.percent, 44.4);

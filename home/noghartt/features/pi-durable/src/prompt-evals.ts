@@ -157,6 +157,9 @@ export async function runEvals(options: RunEvalsOptions): Promise<EvalResults> {
 	if (model === undefined) throw new Error(`no model ${options.model.provider}/${options.model.modelId}`);
 	const streamOptions: Record<string, unknown> = { ...request.options };
 	delete streamOptions.reasoning;
+	// The Harness's telemetry belongs to the capture's own generation task, ended by now: a request carrying it fails.
+	delete streamOptions.telemetry;
+	for (const [key, value] of Object.entries(streamOptions)) if (typeof value === "function") delete streamOptions[key];
 	if (options.thinking !== "off") streamOptions.reasoning = options.thinking;
 
 	const runnable = scenarios.map((scenario) => ({ scenario, skipped: scenario.requires?.(context) }));
