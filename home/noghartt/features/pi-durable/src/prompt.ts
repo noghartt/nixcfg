@@ -67,6 +67,8 @@ const CONTRIBUTIONS = {
 		guidelines: [
 			...bashToolSystemPromptContribution.guidelines,
 			"To make a git worktree yourself, use `git twig new` (same arguments as `git worktree add`, copy-on-write files) instead of `git worktree add`.",
+			// Prompt evals (write-new-file): models otherwise create files with `mkdir -p && printf >`, which skips write's checkpoint and card.
+			"Create and change files with write and edit, not through bash (no redirection, heredocs, tee or sed -i into files you are authoring).",
 		],
 	},
 	edit: editToolSystemPromptContribution,

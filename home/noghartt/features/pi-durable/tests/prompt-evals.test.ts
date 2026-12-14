@@ -276,7 +276,8 @@ test("the runner grades each repetition, skips what the prompt lacks, records er
 		assert.match(byId["write-new-file"]!.runs.find((run) => run.error !== undefined)?.error ?? "", /overloaded/);
 		assert.equal(progress.length, 9);
 		// The capture's telemetry belonged to its own ended task; the thinking level is the run's, off here.
-		assert.equal(sent.length, 9);
+		// fresh-review takes up to three turns: its runs send three requests each when the model never delegates.
+		assert.equal(sent.length, 15);
 		assert.ok(sent.every((options) => !("telemetry" in options) && !("reasoning" in options)), JSON.stringify(sent[0]));
 		assert.equal(before.summary.runs, 9);
 		assert.equal(before.summary.passed, 4);

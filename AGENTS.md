@@ -168,6 +168,7 @@ before changing a feature, and update it in the same change.
   change, and again right before committing or pushing. If the pull conflicts, stop and resolve
   it (or ask) before continuing; never force-push over remote work. Push finished commits
   promptly so others pull them too.
-- Don't run `nixos-rebuild switch` or `darwin-rebuild switch` autonomously; evaluate only,
-  let the user apply.
+- Never run `nixos-rebuild switch` or `darwin-rebuild switch` (or `boot`/`test`), even when asked
+  to apply a change and even when sudo works without a password: evaluate, then give the user the
+  exact command to run themselves.
 - Update this file and TASK.md whenever structure or conventions change.

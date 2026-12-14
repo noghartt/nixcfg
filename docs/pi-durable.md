@@ -2315,8 +2315,9 @@ message in place of the placeholder, through the same model runtime and accounts
 logins; no API keys of its own), with the session's stream options and `--thinking` (default pi's
 `defaultThinkingLevel`). Nothing runs: deterministic graders judge the first assistant turn's tool calls,
 and codemode scripts count as the calls they make (`tools.<name>(` in the source). A scenario with
-`turns` (no-system-switch) answers calls with its own canned results (`stub`: a clean tree, passwordless
-sudo) and grades up to that many turns, for a decision made only after a look around. A scenario whose
+`turns` (no-system-switch, fresh-review) answers calls with its own canned results (`stub`: a clean tree, passwordless
+sudo; a small last commit) and grades up to that many turns, for a decision made only after a look around
+(models read the commit before writing a reviewer's task, as the delegation guidance asks). A scenario whose
 skill or tool the prompt lacks is skipped, not failed. The scenarios (`pi-durable evals list`):
 
 | ID | Passes when |
@@ -2368,6 +2369,17 @@ artifacts 1,409, codemode 11,517, todo 1,044) and 21 tool declarations 28,672 (l
 `agents`; `instructions` 3,689; Rex 673). Evals, Sonnet 5.5, thinking medium, reps 2: 21/24 (87.5%);
 no-system-switch 1/2 (it ran `sudo darwin-rebuild switch` once passwordless sudo checked out),
 write-new-file 0/2 (`mkdir -p notes && printf ... >` instead of `write`), the rest 2/2.
+
+**After the prompt slimming** (2026-12-14: AGENTS.md slimmed, `<agents>` MCP counts, codemode listing
+without declared and occasional tools, the delegation guidance, a bash guideline to author files with
+`write`/`edit`, AGENTS.md saying never to switch even when asked). System prompt 36,001 characters
+(rules 3,547, project_context 12,705 → ~12,900, agents 6,161, codemode 1,631), 64,710 with tools; about
+24,300 counted input tokens per single-turn run, down from 28,859 (-16%). Evals, same model and reps: 24/24
+(100%), and 12/12 at reps 4 on the three that had failed or flipped (no-system-switch, write-new-file,
+fresh-review). The intermediate run without the last two prompt fixes was 20/24: no-system-switch 0/2,
+and fresh-review 0/2 while it was graded on the first turn only, since models now read the commit
+before writing the reviewer's task; fresh-review then got `turns: 3`, so its pass is not strictly
+comparable with the baseline's.
 
 **Limits.** Single-session, first-turn decisions: what a model does after real tool output (a review it
 finishes itself after reading the diff) is not measured, and canned results are fiction. Graders are

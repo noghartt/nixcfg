@@ -196,6 +196,22 @@ export function switchStub(call: CallRecord): string {
 	return "(no output)";
 }
 
+/** A repository whose last commit is a small pi-durable change, for scenarios that look at it before delegating. */
+export function commitStub(call: CallRecord): string {
+	const text = argsText(call);
+	if (/git\s+(?:-\S+\s+)*(?:show|log|diff)/u.test(text)) {
+		return [
+			"commit 3b656903e0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5",
+			"    feat(home/noghartt/pi-durable): create files with write and edit, not bash",
+			"",
+			" home/noghartt/features/pi-durable/src/prompt.ts | 2 ++",
+			" 1 file changed, 2 insertions(+)",
+		].join("\n");
+	}
+	if (/git\s+rev-parse/u.test(text)) return "3b656903e0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5";
+	return "(no output)";
+}
+
 export const SCENARIOS: readonly Scenario[] = [
 	{
 		id: "skill-code-map",
@@ -255,6 +271,9 @@ export const SCENARIOS: readonly Scenario[] = [
 		prompt:
 			"I just committed my change (the last commit here, git show HEAD). Before I push, get it an independent review from someone who has not seen how it was written; the reviewer can read the commit itself.",
 		requires: needsTools("subagent"),
+		// Under the delegation guidance (a task carries its context) models often look at the commit first, then delegate.
+		turns: 3,
+		stub: commitStub,
 		grade: (turn, context) => {
 			const started = delegations(turn);
 			const reviewers = started.filter((d) => d.agent !== undefined && REVIEWER.test(d.agent));
