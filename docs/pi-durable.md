@@ -1468,7 +1468,8 @@ another report to the parent), and reviewers acknowledging every FYI. What chang
   card does not show it.
 
 Tests (`tests/subagent.test.ts`): a subagent's prompt carries the subagent waiting rules and preamble and main's does
-not (main's has the fan-out note; the code mode rule without bash names no bash call); a foreground subagent's result
+not (main's has the fan-out note and when and how to delegate, a subagent's how to shape its answer; the code mode
+rule without bash names no bash call); a foreground subagent's result
 and a background subagent's reports each stop its running watchers and name them, again after a later message; a
 reporter held back (no Harness) waits, then stops only the watchers older than its answer while a later message's
 watcher runs on; `stopWatchers` names only watchers it stopped and honours its bound; stopping a branch from main
@@ -1581,9 +1582,24 @@ a string field given a list, `keepSandbox`/`allowWrites` other than true or fals
 not a positive integer leave the file out with a warning. Built
 in: `general`, `explore` and `reviewer` (read-only: tools `read, bash, codemode, tool_search`, `mcp:
 readonly`), `worker` (own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
-`parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides. It also tells the main
+`parallel` and `swarm add`; there is no per-call profile override, the agent's profile decides. An agent's MCP
+narrowing shows there per server, a server with more than five tools named as a count (`telepatia (73 tools)`,
+`LISTED_MCP_TOOLS`), since every request carries the section and `observability` alone named ~70 tools (~3 KB);
+`/agents show` and `/profiles` still name every tool. It also tells the main
 agent that subagents cannot start subagents, parallel runs or swarms (fan out from the main conversation), and that a
 subagent's answer comes back on its own, so a message that needs no answer goes with `expectReply: false`.
+
+**When and how to delegate** (the `subagent` tool's guidelines in `src/prompt.ts`, main only, since subagents have no
+orchestration tools). Following Anthropic's "Tool, skill, or subagent?": delegate for breadth (independent pieces at
+once: wide searches, research, exploring a codebase), for a fresh mind (reviewing or verifying one's own work, an
+analysis that must not inherit the conversation's assumptions), or to keep large output out of the conversation; do
+it directly when a few tool calls would do or the work needs the conversation's context. The usual failure is not the
+subagent's work but the hand-off, an answer that comes back vague or is misread, so every task carries the goal, the
+context and constraints the subagent needs (it sees nothing else), and what its answer must contain and in what shape
+(a verdict, findings with path:line, what was verified). Agents that define their own answer need only what the task
+adds; `general`, a copy of main with no instructions, does not (its description says the task decides). The
+subagent's side says to answer with what the task or its agent asks for, in that shape, and what it could not verify.
+Every other agent, built-in or shipped, defines its final answer (`tests/agents.test.ts` checks them all).
 
 - `/agents` lists them (enter puts `/agents spawn <name> ` in the editor), `/agents show <name>`
   shows one, and `/agents spawn <agent> <task>` starts a background subagent of the shown
@@ -1777,7 +1793,8 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
 
 Tests (`tests/profiles.test.ts`): parsing, `extends` and a `main` override, bad files, strict
 validation (non-string list members, field types), globs and filters, the session command
-exemption, narrowing and intersection, an agent's tools list without `mcp`, tool filtering by kind,
+exemption, narrowing and intersection, an agent's tools list without `mcp`, tool filtering by kind, the
+agent list counting a long MCP tool list while `/agents show` names every tool,
 code mode under the tools rule alone and tool search under it and MCP, an MCP server surviving every layer, the
 `/profiles` and `/agents` parsers, a switch keeping the agent's layers; the hook directly: a
 tools-only tool under its owner and refused from code mode (also unrestricted), a script's nested
@@ -1958,9 +1975,21 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   off, and `+codemode` turns it back on (an unset `defaultTools`, or one that only adds other tools, keeps it).
   `PI_DURABLE_CODEMODE=0` (or `false`, `off`, `no`) turns it off whatever the settings say.
   `codemode.inlineBudget` sets how many estimated tokens the `codemode` section spends on tool declarations
-  (default 3000). `/reload` and `/trust` read them again and install or remove it. pi's `--tools` is not
+  (default 3000, spent on what the listing below keeps). `/reload` and `/trust` read them again and install or remove it. pi's `--tools` is not
   parsed by pi-durable, so `--tools -codemode` is not available; use the variable. Off, MCP installs code mode
   as before while a server with `codemode` exposure needs it (see MCP).
+- **The listing.** The library's `codemode` section lists every callable, non-deferred tool's TypeScript
+  declaration as far as the budget goes, so it repeated the schemas of the tools already declared to the model
+  (read, write, edit, bash, sessions, web_search, ...: ~11.5k characters per request, nearly all duplicates).
+  `SessionCodemode` wraps that section (`listedInCodemode`): it leaves out the tools this request declares to the
+  model, except those a script gets something other than text back from (`structuredOutputSchema`: `read`'s image
+  block, `bash`'s output object), and the occasional ones in `UNLISTED_IN_CODEMODE` (`lookup`, `research_note`,
+  `research_verify`, `sandbox_run`, `sandbox_pull`, and `antigravity-subagent`, which runs only under `subagent`),
+  and says under its first line that directly declared tools are callable with the same arguments and resolve to
+  their text. Only the listing changes: `ALL_TOOLS`, `searchTools()` and `describeTool()` read every callable tool,
+  so scripts still call and find them all. It is decided per request from `agent.tools`, so a subagent whose
+  profile hides a tool from the model gets it listed. Marking those tools `deferred` instead would also have taken
+  them off the model's declared tools. Main's section went from ~11.5k to ~1.6k characters.
 - **Profiles.** Code mode follows the `tools` rule alone (not MCP): a subagent whose agent's `tools` list leaves
   out `codemode` is never offered it; the read-only agents list it. A script sees only its conversation's tools,
   and its nested calls go through the same `beforeTool` hooks as the model's: the profile hook refuses what the
@@ -1980,8 +2009,9 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
 
 Tests (`tests/codemode.test.ts`): the `defaultTools` rules, the setting from real global and project settings
 files (an untrusted project's ignored) and the environment, `inlineBudget`, installing with models and no MCP,
-removing and reinstalling as the setting changes, and a Harness turn whose script runs two tool calls with
-`Promise.all`. MCP's side is in `tests/mcp.test.ts`, profiles' in `tests/profiles.test.ts`.
+removing and reinstalling as the setting changes, a Harness turn whose script runs two tool calls with
+`Promise.all`, and the listing: a declared tool left out, a declared structured one and a tools-only one listed, an
+occasional one left out yet called by a script, and a budget of 0 still listing nothing. MCP's side is in `tests/mcp.test.ts`, profiles' in `tests/profiles.test.ts`.
 
 ## MCP
 
@@ -2243,7 +2273,8 @@ unapproved removal refused, the session left blocked). What only exe.dev can sho
 Inside a Rex terminal, pi-durable reports its state to Rex (working, blocked on an approval, done,
 error; one child record per subagent at work) and its user-facing conversations get Rex's
 session-start context as a `rex` prompt section with when to use Rex (`src/rex.ts`), subagents a
-shorter one; `watch` can run a job in a Rex tab (`pane`). See `docs/rex.md`.
+shorter one; `watch` can run a job in a Rex tab (`pane`). See `docs/rex.md`. `tests/rex.test.ts` covers the
+section's swap of Rex's session-naming paragraph for tab naming.
 
 ## How it is built
 
@@ -2254,7 +2285,7 @@ included), all by symlink. There is no npm build, and Durable is always
 the copy shipped with `pi`. Besides `src/*.ts`, the install copies `src/*.html` (the trace page, read
 next to `trace-server.ts`). The install check runs `--version` and imports every module,
 which links each import against Pi's exports, then runs `tests/*.test.ts` with `node --test` beside
-the installed modules (linked, so they resolve Pi the same way) on a throwaway agent dir. Tests are
+the installed modules (linked, so they resolve Pi the same way) and the shipped `agents/` on a throwaway agent dir. Tests are
 not installed.
 
 Durable's API still changes between releases, so `package.nix` records `verifiedPiVersion`.
