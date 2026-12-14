@@ -1,0 +1,21 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "harness",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-10-01",
+	// pi-durable and pi-ai import node: built-ins (buffer, crypto, events).
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [{ "name": "SESSIONS", "class_name": "SessionDO" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionDO"] }],
+	"queues": {
+		"producers": [{ "binding": "TRIGGERS", "queue": "harness-triggers" }],
+		"consumers": [{ "queue": "harness-triggers", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 5 }]
+	},
+	// GITHUB_WEBHOOK_SECRETS and API_TOKEN are secrets (`wrangler secret put`), never vars.
+	"vars": {
+		"MODEL_MODE": "faux",
+		"MAX_BODY_BYTES": "1048576"
+	}
+}
