@@ -13,3 +13,7 @@
   refresh runs. A new mapping needs configuration activation and a new shell; adding a vault item
   alone does not export it.
 - **Mellon's GitHub key** comes from opnix too: `docs/mellon.md`.
+- **Infra stacks** reference secrets as `op://` strings that `nix run .#infra -- plan|apply` reads
+  with the user's own `op` at run time, for the tofu process alone: plan-time items in the `Infra`
+  vault, apply-time credentials in `Infra-Write`, which the opnix service account cannot read
+  (`docs/infra.md`).

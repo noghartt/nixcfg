@@ -28,6 +28,22 @@ whenever it feels like a checkpoint.
 
 ### Added
 
+- **infra**, **lib**, **modules**: an infra layer for cloud resources as code (`docs/infra.md`). Stacks in
+  `infra/stacks/<stack>` are modules over option-only `modules/infra`, evaluated and checked by `lib/infra` and
+  rendered to OpenTofu JSON (`infraConfigurations`); secrets and identifiers stay `op://` references resolved by
+  `nix run .#infra -- plan|apply <stack>` for the tofu process alone (plan with read-only tokens, apply with
+  credentials in a separate `Infra-Write` vault), state and plans are encrypted, data stores get `prevent_destroy`
+  and apply refuses plans that delete one, and providers come from nixpkgs. `bootstrap` creates the R2 state bucket;
+  `edge` renders a Cloudflare Tunnel, DNS and Access for what hosts declare in the new `infra.endpoints` option
+  (loopback origins, firewall on and the port closed, DNS-safe labels). Checks validate every stack offline against
+  the provider schemas; `infra-tests` covers rendering and refusals, `infra-app` the app itself with a fake `op`.
+  Nothing is applied yet.
+- **infra/harness**: a spike of the agent harness's cloud side (`infra/services/harness`): GitHub webhook ingress
+  (HMAC over the raw body with rotation, size caps, event allowlist), routines admitting senders by login or their own
+  role, a Queue router (with a dead-letter queue) starting one `SessionDO` per routine and signed body, so
+  redeliveries and replays under new delivery IDs start nothing twice, and `SessionDO` hosting Pi's Durable 1.6.0 on
+  Durable Object SQLite with alarm wakeups; 32 tests in workerd cover signatures, sender trust, dedupe and a run
+  finished after an eviction. Faux model, not deployed.
 - **home/noghartt/pi-durable**: `pi-durable prompt-stats` (system prompt and tool sizes per section, no model
   call) and opt-in `pi-durable evals run|compare|list`: 12 scenarios graded on the model's first actions
   (skill loading, delegation, watch, no "Should I", no system switch, edit/write), results under

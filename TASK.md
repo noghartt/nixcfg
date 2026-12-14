@@ -197,6 +197,21 @@ Self-hosted artifacts (docs, sheets, canvases, charts, apps) linked to live pi-d
 - [ ] Phase 3: mellon NixOS service behind `tailscale serve` (identity headers, opnix agent tokens, VM test), MCP + mailbox for other harnesses, per-host runner that reopens closed sessions in Rex
 - [ ] Phase 4 (second step): Tauri desktop shell, `native` artifacts run by the host runner
 
+## Infra
+
+Stacks as code (`docs/infra.md`); the agent harness on Cloudflare is the first user (plan: the `harness-cloud-plan` artifact).
+
+- [x] Stack layer: option-only `modules/infra`, `lib/infra` (evalStack/mkStack, checks, OpenTofu JSON, `prevent_destroy`), `infra` app (list/render/validate/plan/apply; references through `op`, `TF_ENCRYPTION`, apply needs a terminal), offline `tofu validate` checks with nixpkgs providers, `infra-tests`
+- [x] `bootstrap` (R2 state bucket) and `edge` (tunnel, DNS, Access from hosts' `infra.endpoints`) stacks
+- [x] Harness Worker spike (`infra/services/harness`): GitHub ingress with HMAC and caps, routines, Queue router, `SessionDO` on Durable 1.6.0 with alarms, faux model; 32 tests in workerd (review fixes: sender trust, body-hash dedupe, DLQ)
+- [ ] Bootstrap: create the Infra vault items (docs/infra.md), `nix run .#infra -- apply bootstrap`, R2 S3 credentials
+- [ ] Decide: commit the zone name or keep it a reference
+- [ ] Edge host side: opnix system secrets on NixOS, `hosts/common/global/edge.nix` cloudflared unit (declared ingress only, Access JWT check, 404 default), credentials JSON written to 1Password by `apply edge`, `outputs.json`; VM test
+- [ ] First endpoint: the agent forum on mellon through Access
+- [ ] Scope the `service` Access policy to service tokens this layer creates (today: any valid token in the account)
+- [ ] Harness: Worker build and tests in the Nix build (npm 11, workerd patched on NixOS), `harness` stack (D1, Queues, Access, routines from Nix), payloads over 128 KB through R2, correlation to running sessions, real models through the model proxy
+- [ ] Harness hosts: `pi-durable host` daemon + RelayDO, Session Protocol v1, identity layer (docs in the plan)
+
 ## Tooling / CI
 
 - [x] Allow direct-checkout work in this repository and ignore `.worktrees/`
