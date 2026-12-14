@@ -57,61 +57,25 @@ docs/                        per-feature design notes
 
 ## Conventions
 
-- Host files are host SPECS consumed by `mkNixOSConfig` or `mkDarwinConfig`, not plain modules:
-  functions of `{ users, lib, ... }` returning fields. `users` lists user factories
-  (flake output `users`, auto-discovered from `home/<user>/user.nix`): bare name for
-  defaults, `(name { ... })` to replace fields, `name.overrideAttrs (old: { ... })`
-  to extend the defaults. `imports` holds inner modules;
-  everything else passes through as system config. Both constructors map the resolved
-  users into the host's module list.
-- Custom options (`device.*`, future `monitors.*`, ...) live in `modules/{nixos,home-manager}/`
-  and declare options ONLY — never config. NixOS side: auto-imported by `mkNixOSConfig`.
-  HM side: auto-imported via `home-manager.sharedModules`. Same namespace on both sides.
-- Users are colocated in `home/<user>/`: `user.nix` is a cross-platform overridable
-  system module factory (functor attrset with `__functor` + `overrideAttrs`, nixpkgs-style);
-  everything else in that dir is HM config. It imports `./home.nix` and `./<host>.nix` when
-  present, and forwards `inherit (config) device;` into HM.
-  Home Manager's string state version is independent of nix-darwin's integer state version.
-- `hosts/common/local.nix` is committed as `{ nixos = { }; darwin = { }; }` (lib imports the half
-  matching each host's platform) and must stay that empty stub in git. A machine
-  that needs private, uncommitted additions runs `git update-index --skip-worktree` on it and
-  edits it in place: git keeps reporting the stub (no diff, never staged), while Nix reads the
-  working tree, so a plain `--flake .#<host>` rebuild applies the edits. Never stage, commit, or
-  describe its local contents; it cannot add flake inputs, so it pins any external flake with
-  `builtins.getFlake` on a locked URL (with `narHash`).
-- Hardware-specific modules live in the host dir (e.g. mellon's `nvidia.nix`); promote to
-  `hosts/common/optional/` only when a second host needs them.
-- Package overrides shared by Linux and Darwin live in `overlays/`, applied by both common host
-  modules; each one steps aside once the lock catches up (`docs/overlays.md`).
-- HM features are import-based (`home/<user>/features/<area>/`), not enable-flag-based.
-  Portable baseline areas are imported by `home.nix`; platform features are composed by the
-  user host entrypoint. Do not nest a substantial feature under `cli/` merely because its
-  executable is a CLI. Native application config that should remain independent of a user or
-  host can live under `config/`, as Neovim does. Use a directory when a feature has multiple
-  concerns. Optional system modules use the same plain-file pattern in `hosts/common/optional/`.
-- Platform composition stays at the user host entrypoint: `home.nix` imports the portable
-  baseline, while `<host>.nix` combines portable desktop features with the platform-specific
-  modules it needs. `desktop/default.nix` must remain evaluable on both Linux and Darwin;
-  platform-only integrations are imported directly by the corresponding host entrypoint.
-- The writable checkout is conventionally `~/www/nixcfg`, exposed as `$NIXCFG`; the `nixcfg`
-  shell alias changes to it. Store paths remain the source of evaluated configuration.
-- Hosts declare their own platform via `nixpkgs.hostPlatform` (mellon: in
-  `hardware-configuration.nix`); `mkNixOSConfig`/`mkDarwinConfig` take no `system`.
-  A `*-darwin` hostPlatform declared in the spec itself routes that hosts/
-  directory to `mkDarwinConfig` during discovery, so Darwin hosts must set it
-  inline; NixOS hosts may keep it in `hardware-configuration.nix`.
-  Per-system flake outputs (checks, devShells, formatter) come from `forAllSystems`
-  over the `systems` list in flake.nix — extend that list for a new platform. Each
-  host's build check lands in its own platform's check set.
-- Modules access flake inputs/outputs through the `flake` specialArg (`flake.inputs.x`,
-  `flake.outputs.x`), never by importing `../flake.nix`.
-- `hardware-configuration.nix` is machine-generated (`nixos-generate-config`); do not hand-edit.
-- Channels: `nixpkgs` (`nixos-unstable`, NixOS), `nixpkgs-darwin` (`nixpkgs-unstable`, Macs) and
-  `nixpkgs-hardware` (Mellon's kernel, firmware and microcode, updated only as a deliberate,
-  separately tested change). Every input and why it exists: `docs/flake-inputs.md`.
-- No frameworks (flake-parts, blueprint, den, ...). Vanilla `nixpkgs.lib` + `lib/`. Patterns are
-  adapted from Misterio77/Foundry, fersilva16/nix-config, thiagokokada/nix-configs and
-  lucasew/nixcfg.
+Read `docs/structure.md` before adding a host, user or feature or changing `lib/`. In short:
+
+- Hosts are specs (functions of `{ users, lib, ... }`) consumed by `mkNixOSConfig`/`mkDarwinConfig`;
+  a Darwin host sets `nixpkgs.hostPlatform` inline in its spec. Hardware modules stay in the host
+  dir until a second host needs them; never hand-edit `hardware-configuration.nix`.
+- `modules/{nixos,home-manager}/` declare options ONLY, never config.
+- Users live in `home/<user>/` (`user.nix` factory + HM config); HM features are import-based,
+  composed per host in `home/<user>/<host>.nix`; `desktop/default.nix` stays evaluable on Linux and
+  Darwin.
+- `hosts/common/local.nix` stays the committed empty stub: never stage, commit, or describe its
+  local contents.
+- Overrides shared by Linux and Darwin live in `overlays/` (`docs/overlays.md`).
+- Modules reach flake inputs/outputs through the `flake` specialArg, never by importing
+  `../flake.nix`.
+- Channels: `nixpkgs` (NixOS), `nixpkgs-darwin` (Macs), `nixpkgs-hardware` (Mellon's kernel and
+  firmware, updated only deliberately); every input and why: `docs/flake-inputs.md`.
+- No frameworks (flake-parts, blueprint, den, ...). Vanilla `nixpkgs.lib` + `lib/`.
+- The writable checkout is `~/www/nixcfg` (`$NIXCFG`, alias `nixcfg`); store paths remain the
+  source of evaluated configuration.
 
 ## Feature docs
 
@@ -131,6 +95,7 @@ before changing a feature, and update it in the same change.
 - `docs/agent-forum.md`: forum service and client tools.
 - `docs/extensions.md`: herdr-fork, findings-cache and antigravity (`agy` sub-agent).
 - `docs/statusline.md`, `docs/destructive-guard.md`, `docs/omo-ui.md`, `docs/cloud-mode.md`: footer and limits, approval layers, OmO UI, `--cloud`.
+- `docs/structure.md`: host specs, user factories, platform routing, feature composition, `local.nix`.
 - `docs/mellon.md`, `docs/overlays.md`, `docs/flake-inputs.md`, `docs/secrets.md`: the agent host, overlays and pins, inputs, secrets.
 
 ## Commands
@@ -141,7 +106,7 @@ before changing a feature, and update it in the same change.
 - `nix eval .#nixosConfigurations.mellon.config.system.build.toplevel.drvPath` — cheap eval smoke test
 - `nix eval .#darwinConfigurations.palantir.system.drvPath` — Darwin eval smoke test (same for `mithril`)
 - `nix flake check` — full evaluation (builds; slow)
-- `sudo nixos-rebuild switch --flake .#mellon` / `sudo darwin-rebuild switch --flake .#palantir` (`.#mithril`) — apply; the user runs these
+- `sudo nixos-rebuild switch --flake .#mellon` / `sudo darwin-rebuild switch --flake .#palantir` (`.#mithril`) — apply (commands to hand the user; see Hard rules)
 - `nix flake update [input]` — bump inputs; review the `flake.lock` diff after (`docs/flake-inputs.md`)
 
 ## Style
@@ -155,19 +120,19 @@ before changing a feature, and update it in the same change.
 
 ## Hard rules
 
-- Work directly in this checkout: do not create a worktree for your own work here. Parallel
-  subagents that edit files at the same time still get isolated worktrees, whose branches you
-  merge back. The checkout is shared, so preserve unrelated uncommitted edits and stage only your
-  own hunks; keep `.worktrees/` git-ignored.
+- Work directly in this checkout: do not create a worktree for your own work here. Subagents
+  keep their agent's isolation (worker agents get a worktree), and you merge their branches back.
+  The checkout is shared, so preserve unrelated uncommitted edits and stage only your own hunks;
+  keep `.worktrees/` git-ignored.
 - Never commit secrets. 1Password via opnix (`docs/secrets.md`); the service-account token lives
   outside the repo. Never resolve secret values during Nix evaluation.
 - No personal data in the repo: no real names, emails, or other PII in any file
   (git identity, SSH config with personal hosts, etc. stay local).
 - Don't add flake inputs without a documented reason in `docs/flake-inputs.md`.
-- Always pull the latest changes: run `git pull --rebase --autostash` before starting any
-  change, and again right before committing or pushing. If the pull conflicts, stop and resolve
-  it (or ask) before continuing; never force-push over remote work. Push finished commits
-  promptly so others pull them too.
+- In this checkout, run `git pull --rebase --autostash` before starting any change, and again
+  right before committing or pushing. If the pull conflicts, stop and resolve it (or ask) before
+  continuing; never force-push over remote work. Push finished commits promptly so others pull
+  them too. On a worktree branch a parent lands, just commit: the parent pulls, merges and pushes.
 - Never run `nixos-rebuild switch` or `darwin-rebuild switch` (or `boot`/`test`), even when asked
   to apply a change and even when sudo works without a password: evaluate, then give the user the
   exact command to run themselves.

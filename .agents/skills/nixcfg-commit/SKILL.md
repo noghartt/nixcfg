@@ -7,6 +7,9 @@ description: Commit, changelog and push rules for the nixcfg repository - conven
 
 ## Before committing
 
+On a worktree branch your parent lands (a worker subagent), skip the pull and push steps: just
+commit, and the parent pulls, merges and pushes. In the main checkout:
+
 1. `git pull --rebase --autostash`. If it conflicts, stop and resolve it (or ask); never
    force-push over remote work.
 2. Evaluate what you touched (cheap smoke tests, never `switch`):
@@ -40,5 +43,5 @@ entries.
 
 ## After committing
 
-Pull again (`git pull --rebase --autostash`) right before pushing, then push promptly so other
+In the main checkout, pull again (`git pull --rebase --autostash`) right before pushing, then push promptly so other
 machines and sessions get the change.
