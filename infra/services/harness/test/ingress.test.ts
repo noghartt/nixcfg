@@ -1,6 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index.ts";
 import { pullRequestPayload, SECRET_1, SECRET_2, sign, webhook } from "./helpers.ts";
 
@@ -68,6 +68,20 @@ describe("GitHub webhook ingress", () => {
 		expect(response.status).toBe(413);
 		// Reading stopped at the cap instead of draining the stream.
 		expect(sent).toBeLessThanOrEqual(Number(env.MAX_BODY_BYTES) + chunk.byteLength);
+	});
+
+	it("answers 413 and queues nothing for an event over a queue message", async () => {
+		const send = vi.fn();
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		const big = { ...pullRequestPayload(), padding: "x".repeat(200 * 1024) };
+		const response = await worker.fetch((await webhook(big)) as Request<unknown, IncomingRequestCfProperties>, {
+			...env,
+			TRIGGERS: { send },
+		} as unknown as typeof env);
+		expect(response.status).toBe(413);
+		expect(send).not.toHaveBeenCalled();
+		expect(error).toHaveBeenCalledWith(expect.stringContaining("queue message"));
+		error.mockRestore();
 	});
 
 	it("ignores an event no routine listens to", async () => {

@@ -7,7 +7,7 @@ import type { TriggerEvent } from "../src/types.ts";
 import { pullRequestPayload, REPO, sessionFor, settled } from "./helpers.ts";
 
 function trigger(type: string, payload: unknown, deliveryId = crypto.randomUUID()): TriggerEvent {
-	return { source: "github", type, deliveryId, receivedAt: new Date().toISOString(), payload };
+	return { source: "github", type, deliveryId, bodyHash: `hash-${deliveryId}`, receivedAt: new Date().toISOString(), payload };
 }
 
 /** Run the exported queue handler on a synthetic batch, as the queue would. */
@@ -24,7 +24,7 @@ async function deliver(...events: TriggerEvent[]) {
 const commentPayload = {
 	action: "created",
 	issue: { number: 3, title: "Bug", author_association: "NONE" },
-	comment: { body: "please look", author_association: "MEMBER" },
+	comment: { body: "please look", user: { login: "someone" }, author_association: "MEMBER" },
 	repository: { full_name: REPO },
 	sender: { login: "someone" },
 };
@@ -49,6 +49,28 @@ describe("routines", () => {
 		expect(byRole.map(({ trust }) => trust)).toEqual(["association"]);
 	});
 
+	it("trusts an author's role only for the author's own action", () => {
+		const push = (sender: string) => ({
+			...pullRequestPayload({ login: sender, association: "MEMBER", author: "member-dev" }),
+			action: "synchronize",
+		});
+		const outsider = matchRoutines(ROUTINES, trigger("pull_request.synchronize", push("outside-collaborator")));
+		expect(outsider).toEqual([]);
+		const author = matchRoutines(ROUTINES, trigger("pull_request.synchronize", push("member-dev")));
+		expect(author.map(({ trust }) => trust)).toEqual(["association"]);
+		// The allowlist still admits a listed login on someone else's pull request.
+		const listed = matchRoutines(ROUTINES, trigger("pull_request.synchronize", push("trusted-dev")));
+		expect(listed.map(({ trust }) => trust)).toEqual(["login"]);
+	});
+
+	it("does not take a review's sender from the pull request's author", () => {
+		const review = {
+			...pullRequestPayload({ login: "reviewer", association: "MEMBER", author: "member-dev" }),
+			review: { user: { login: "reviewer" }, author_association: "NONE" },
+		};
+		expect(matchRoutines(ROUTINES, trigger("pull_request.synchronize", review))).toEqual([]);
+	});
+
 	it("matches the repository", () => {
 		const elsewhere = { ...pullRequestPayload(), repository: { full_name: "example-org/other" } };
 		expect(matchRoutines(ROUTINES, trigger("pull_request.opened", elsewhere))).toEqual([]);
@@ -71,11 +93,11 @@ describe("router (queue consumer)", () => {
 		const event = trigger("pull_request.opened", pullRequestPayload({ number: 11 }));
 		const result = await deliver(event);
 		expect(result.explicitAcks).toEqual(["message-0"]);
-		const snapshot = await settled(sessionFor("pr-review", event.deliveryId));
+		const snapshot = await settled(sessionFor("pr-review", event.bodyHash));
 		expect(snapshot.metadata).toMatchObject({
 			routine: "pr-review",
 			correlation: `${REPO}#11`,
-			requestId: `trigger:${event.deliveryId}`,
+			requestId: `trigger:${event.bodyHash}`,
 			origin: { source: "github", trust: "login" },
 		});
 	});
@@ -96,6 +118,21 @@ describe("router (queue consumer)", () => {
 		expect((await listDurableObjectIds(env.SESSIONS)).length).toBe(before);
 		expect(warn).toHaveBeenCalledWith(expect.stringContaining("broken-template skipped"));
 		warn.mockRestore();
+	});
+
+	it("retries every message, creating no object, when MODEL_MODE is unsupported", async () => {
+		const before = (await listDurableObjectIds(env.SESSIONS)).length;
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		const batch = createMessageBatch<TriggerEvent>("harness-triggers", [
+			{ id: "message-0", timestamp: Date.now(), attempts: 1, body: trigger("pull_request.opened", pullRequestPayload()) },
+		]);
+		const ctx = createExecutionContext();
+		await worker.queue(batch, { ...env, MODEL_MODE: "openai" });
+		const result = await getQueueResult(batch, ctx);
+		expect(result.retryMessages).toEqual([{ msgId: "message-0" }]);
+		expect(error).toHaveBeenCalledTimes(1);
+		error.mockRestore();
+		expect((await listDurableObjectIds(env.SESSIONS)).length).toBe(before);
 	});
 
 	it("retries a message whose start fails", async () => {

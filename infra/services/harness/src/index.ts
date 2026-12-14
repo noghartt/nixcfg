@@ -1,5 +1,6 @@
 import type { Env } from "./env.ts";
 import { handleGithubWebhook } from "./ingress/github.ts";
+import { modelModeSupported } from "./model.ts";
 import { routeBatch } from "./router.ts";
 import type { TriggerEvent } from "./types.ts";
 
@@ -24,7 +25,9 @@ function sessionStub(env: Env, id: string) {
 }
 
 async function handleSessions(request: Request, env: Env, id: string, action: string | undefined): Promise<Response> {
+	if (!env.API_TOKEN) return new Response("API_TOKEN is not configured", { status: 503 });
 	if (!authorized(request, env)) return new Response(null, { status: 401 });
+	if (!modelModeSupported(env)) return new Response("MODEL_MODE is not supported", { status: 503 });
 	const stub = sessionStub(env, id);
 	if (stub === undefined) return new Response("invalid session id", { status: 400 });
 	if (request.method === "GET" && action === undefined) {

@@ -3,8 +3,10 @@ export type TriggerEvent = {
 	source: "github";
 	/** `<event>.<action>`, or `<event>` for events without an action. */
 	type: string;
-	/** The source's own delivery ID: redeliveries keep it, so it keys deduplication. */
+	/** The source's delivery ID, for logs only: its header is unsigned, so a replay can carry a fresh one. */
 	deliveryId: string;
+	/** Hex SHA-256 of the signed body: redeliveries and replays share it, so it keys deduplication. */
+	bodyHash: string;
 	receivedAt: string;
 	payload: unknown;
 };

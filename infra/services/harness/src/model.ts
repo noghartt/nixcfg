@@ -1,5 +1,10 @@
 import { createModels, type FauxResponseStep, fauxAssistantMessage, fauxProvider, type Models } from "@earendil-works/pi-ai";
 
+/** `faux` is the only implemented mode; checked before any object is reached, since a failing constructor re-arms its alarm. */
+export function modelModeSupported(env: { MODEL_MODE: string }): boolean {
+	return env.MODEL_MODE === "faux";
+}
+
 /** Synchronous key-value storage of a SQLite-backed Durable Object, where the faux script and call count live. */
 export type Kv = { get<T>(key: string): T | undefined; put<T>(key: string, value: T): void };
 

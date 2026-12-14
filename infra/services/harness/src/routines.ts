@@ -44,10 +44,16 @@ export function render(template: string, payload: unknown): string {
 	});
 }
 
-/** The association of the event's actor: a comment's author acts, else the pull request's or issue's. */
+/**
+ * The sender's own association. An object's `author_association` describes its author, so it counts only when the
+ * sender is that author: a push by an outside collaborator to a member's pull request must not borrow the member's role.
+ */
 function association(payload: unknown): string | undefined {
-	for (const path of ["comment.author_association", "pull_request.author_association", "issue.author_association"]) {
-		const value = field(payload, path);
+	const sender = field(payload, "sender.login");
+	if (typeof sender !== "string") return undefined;
+	for (const object of ["comment", "review", "pull_request", "issue"]) {
+		if (field(payload, `${object}.user.login`) !== sender) continue;
+		const value = field(payload, `${object}.author_association`);
 		if (typeof value === "string") return value;
 	}
 	return undefined;

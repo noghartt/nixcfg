@@ -6,7 +6,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import { AssistantEntry, type Conversation, createRegistry, Harness, LiveDoc, type Wake } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type { Env } from "./env.ts";
-import { createFauxModels, FAUX_CALLS, FAUX_MODEL, FAUX_SCRIPT, type FauxScript } from "./model.ts";
+import { createFauxModels, modelModeSupported, FAUX_CALLS, FAUX_MODEL, FAUX_SCRIPT, type FauxScript } from "./model.ts";
 import type { SessionMetadata, SessionSnapshot, StartInput } from "./types.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -17,7 +17,7 @@ const STARTS = "session.starts";
 export const HEARTBEAT_MS = 60_000;
 
 function modelsFor(env: Env, kv: SessionDO["ctx"]["storage"]["kv"], onHang: () => void): Models {
-	if (env.MODEL_MODE === "faux") return createFauxModels(kv, onHang);
+	if (modelModeSupported(env)) return createFauxModels(kv, onHang);
 	throw new Error(`MODEL_MODE ${env.MODEL_MODE} is not implemented in the spike`);
 }
 

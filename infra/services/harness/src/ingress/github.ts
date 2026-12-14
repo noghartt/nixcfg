@@ -5,7 +5,15 @@ import type { TriggerEvent } from "../types.ts";
 // GitHub's own cap is 25 MB, but the events routines listen to are far smaller, and a Queue message holds 128 KB.
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
+// Under the 128 KB message limit with room for the envelope.
+export const MAX_EVENT_BYTES = 120 * 1024;
+
 const encoder = new TextEncoder();
+
+async function sha256Hex(body: Uint8Array): Promise<string> {
+	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+	return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 class TooLarge extends Error {}
 
@@ -94,6 +102,8 @@ export async function handleGithubWebhook(
 	}
 	if (!(await verifySignature(body, signature, webhookSecrets(env)))) return status(401);
 
+	// Neither header is covered by the HMAC. The event only selects routines, which then match on signed fields
+	// (repository, action, sender); the delivery ID is for logs, since a captured body can be replayed under a new one.
 	const deliveryId = request.headers.get("X-GitHub-Delivery");
 	const event = request.headers.get("X-GitHub-Event");
 	if (!deliveryId || !event) return status(400, "missing X-GitHub-Delivery or X-GitHub-Event");
@@ -108,7 +118,19 @@ export async function handleGithubWebhook(
 	const type = typeof action === "string" ? `${event}.${action}` : event;
 	if (!listenedTypes(routines, "github").has(type)) return status(204);
 
-	const trigger: TriggerEvent = { source: "github", type, deliveryId, receivedAt: new Date().toISOString(), payload };
+	const trigger: TriggerEvent = {
+		source: "github",
+		type,
+		deliveryId,
+		bodyHash: await sha256Hex(body),
+		receivedAt: new Date().toISOString(),
+		payload,
+	};
+	const size = encoder.encode(JSON.stringify(trigger)).byteLength;
+	if (size > MAX_EVENT_BYTES) {
+		console.error(`delivery ${deliveryId} (${type}) is ${size} bytes, over the ${MAX_EVENT_BYTES} a queue message allows`);
+		return status(413, "event too large to queue");
+	}
 	await env.TRIGGERS.send(trigger, { contentType: "json" });
 	return status(202);
 }

@@ -1,5 +1,7 @@
-import { evictDurableObject, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { evictDurableObject, listDurableObjectIds, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import worker from "../src/index.ts";
 import { fauxAnswer } from "../src/model.ts";
 import type { StartInput } from "../src/types.ts";
 import { eventually, inside, sessionFor, settled } from "./helpers.ts";
@@ -82,6 +84,24 @@ describe("SessionDO", () => {
 		});
 		expect(answered.lastAssistantText).toBe(fauxAnswer("And again"));
 		expect(await stub.fauxCalls()).toBe(2);
+	});
+
+	it("answers 503 when API_TOKEN is not configured", async () => {
+		const id = sessionFor("pr-review", "delivery-no-token").id.toString();
+		for (const API_TOKEN of [undefined, ""]) {
+			const request = new Request(`https://harness.example/sessions/${id}`, { headers: { Authorization: "Bearer " } });
+			const response = await worker.fetch(request as Request<unknown, IncomingRequestCfProperties>, { ...env, API_TOKEN });
+			expect(response.status).toBe(503);
+		}
+	});
+
+	it("answers 503 and creates no object for an unsupported MODEL_MODE", async () => {
+		const before = (await listDurableObjectIds(env.SESSIONS)).length;
+		const id = env.SESSIONS.newUniqueId().toString();
+		const request = new Request(`https://harness.example/sessions/${id}`, { headers: { Authorization: "Bearer test-api-token" } });
+		const response = await worker.fetch(request as Request<unknown, IncomingRequestCfProperties>, { ...env, MODEL_MODE: "openai" });
+		expect(response.status).toBe(503);
+		expect((await listDurableObjectIds(env.SESSIONS)).length).toBe(before);
 	});
 
 	it("does not submit to a session that was never started", async () => {

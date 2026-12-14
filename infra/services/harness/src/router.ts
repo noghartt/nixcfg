@@ -1,10 +1,11 @@
 import type { Env } from "./env.ts";
+import { modelModeSupported } from "./model.ts";
 import { matchRoutines, ROUTINES, type Routine } from "./routines.ts";
 import type { StartInput, TriggerEvent } from "./types.ts";
 
-/** One session per (routine, delivery): a redelivered event names the same object, and its request ID dedupes there. */
-export function sessionName(routine: string, deliveryId: string): string {
-	return `${routine}:${deliveryId}`;
+/** One session per (routine, signed body): a redelivery or replay names the same object, and its request ID dedupes there. */
+export function sessionName(routine: string, bodyHash: string): string {
+	return `${routine}:${bodyHash}`;
 }
 
 export async function routeBatch(
@@ -12,6 +13,12 @@ export async function routeBatch(
 	env: Env,
 	routines: readonly Routine[] = ROUTINES,
 ): Promise<void> {
+	if (!modelModeSupported(env)) {
+		// Retrying until the retries run out dead-letters the messages instead of waking objects that cannot open.
+		console.error(`MODEL_MODE ${env.MODEL_MODE} is not supported; retrying ${batch.messages.length} message(s)`);
+		for (const message of batch.messages) message.retry();
+		return;
+	}
 	for (const message of batch.messages) {
 		const event = message.body;
 		try {
@@ -22,10 +29,10 @@ export async function routeBatch(
 						routine: match.routine.name,
 						prompt: match.prompt,
 						correlation: match.correlation,
-						requestId: `trigger:${event.deliveryId}`,
+						requestId: `trigger:${event.bodyHash}`,
 						origin: { source: event.source, trust: match.trust },
 					};
-					const stub = env.SESSIONS.get(env.SESSIONS.idFromName(sessionName(match.routine.name, event.deliveryId)));
+					const stub = env.SESSIONS.get(env.SESSIONS.idFromName(sessionName(match.routine.name, event.bodyHash)));
 					return stub.start(input);
 				}),
 			);
