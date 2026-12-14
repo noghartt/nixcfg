@@ -29,6 +29,7 @@ const {
 	allowsSkill,
 	allowsTool,
 	deniedTools,
+	describeCapabilities,
 	globMatch,
 	intersect,
 	MCP_TOOLS,
@@ -36,7 +37,7 @@ const {
 	Profiles,
 	UNRESTRICTED,
 } = await import("./profiles.ts");
-const { parseAgentsCommand, parseProfilesCommand, profilesCompletions } = await import("./profiles-view.ts");
+const { agentLines, parseAgentsCommand, parseProfilesCommand, profilesCompletions } = await import("./profiles-view.ts");
 const { PROFILE_KIND, ProfileDoc } = await import("./state.ts");
 const { createOrchestration } = await import("./subagent.ts");
 const { createMessaging } = await import("./messaging.ts");
@@ -205,6 +206,22 @@ test("profiles: narrowing and intersection never give more than the parent; tool
 		["mcp__github__get_pr", "mcp__linear__create_issue", "mcp__linear__list_issues"],
 		"code mode stays without MCP: its scripts call the coding tools too",
 	);
+});
+
+test("the prompt's agent list counts a long MCP tool list; /profiles and /agents still name every tool", () => {
+	const many = Array.from({ length: 12 }, (_, i) => `    - telepatia_eng_tool_${i}`).join("\n");
+	const sources = definitions({
+		"agents/watcher.md": `---\nname: watcher\ndescription: Watches\ntools: read\nmcp:\n  telepatia:\n${many}\n  linear: [list_issues, get_issue]\n---\nWatch.\n`,
+		"agents/five.md": `---\nname: five\ndescription: Five\nmcp:\n  gw: [a, b, c, d, e]\n---\nFive.\n`,
+	});
+	const agents = new Agents(sources, undefined as never);
+	const listed = agents.describe();
+	assert.match(listed, /- watcher: Watches \(tools read; MCP telepatia \(12 tools\), linear \(list_issues, get_issue\)\)/u);
+	assert.match(listed, /- five: Five \(MCP gw \(a, b, c, d, e\)\)/u, "a short list stays named");
+	assert.doesNotMatch(listed, /telepatia_eng_tool_/u);
+	const detail = describeCapabilities(agents.get("watcher").narrowing).join("\n");
+	assert.match(detail, /telepatia \(telepatia_eng_tool_0, .*telepatia_eng_tool_11\)/u, "detailed views keep every name");
+	assert.match(agentLines(agents.get("watcher")).join("\n"), /telepatia_eng_tool_11/u, "/agents show too");
 });
 
 test("/profiles and /agents parse their arguments and complete names", () => {

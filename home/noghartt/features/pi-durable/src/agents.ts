@@ -9,6 +9,7 @@ import type { ModelRuntime } from "#pi/core/model-runtime.js";
 import {
 	type Capabilities,
 	describeCapabilities,
+	describeMcp,
 	intersect,
 	dedupeLayers,
 	parseCapabilities,
@@ -247,13 +248,19 @@ function agentDirs(sources: ProfileSources): string[] {
 	return dirs;
 }
 
+/**
+ * The most MCP tools of one server the agent list names; beyond that it gives a count. Every request carries the list,
+ * and an agent naming its tools one by one (observability: ~70) would cost kilobytes for a detail /profiles shows.
+ */
+export const LISTED_MCP_TOOLS = 5;
+
 /** The parts of an agent the model list shows: a profile it names and what it gives up. */
 function capabilityTraits(agent: AgentDefinition): string[] {
 	const traits = agent.profile === undefined ? [] : [`profile ${agent.profile}`];
 	const lines = describeCapabilities(agent.narrowing);
 	if (agent.narrowing.tools !== undefined) traits.push(lines[3]!.replace("tools: ", "tools "));
 	if (agent.narrowing.skills !== undefined) traits.push(lines[0]!.replace("skills: ", "skills "));
-	if (agent.narrowing.mcp !== undefined) traits.push(lines[1]!.replace("mcp: ", "MCP "));
+	if (agent.narrowing.mcp !== undefined) traits.push(`MCP ${describeMcp(agent.narrowing.mcp, LISTED_MCP_TOOLS)}`);
 	return traits;
 }
 

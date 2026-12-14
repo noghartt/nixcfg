@@ -513,15 +513,21 @@ function describeFilter(filter: GlobFilter | undefined): string {
 	return (filter.deny ?? []).length === 0 ? allow : `${allow} except ${filter.deny!.join(", ")}`;
 }
 
-function describeMcp(mcp: McpFilter | undefined): string {
+/**
+ * What an MCP filter allows. `maxTools`: a server listing more tools than that shows as a count (`telepatia (68
+ * tools)`), for the system prompt's agent list, which every request carries; views such as /profiles name them all.
+ */
+export function describeMcp(mcp: McpFilter | undefined, maxTools = Number.POSITIVE_INFINITY): string {
 	if (mcp === undefined) return "all";
+	const listed = (tools: readonly string[]): string =>
+		tools.length > maxTools ? `${tools.length} tools` : tools.join(", ");
 	const servers =
 		mcp.servers === undefined
 			? "all servers"
 			: Object.keys(mcp.servers).length === 0
 				? "none"
 				: Object.entries(mcp.servers)
-						.map(([server, tools]) => (tools.length === 1 && tools[0] === "*" ? server : `${server} (${tools.join(", ")})`))
+						.map(([server, tools]) => (tools.length === 1 && tools[0] === "*" ? server : `${server} (${listed(tools)})`))
 						.join(", ");
 	return mcp.readOnly === true ? `${servers}, read-only tools` : servers;
 }
