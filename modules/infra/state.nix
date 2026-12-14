@@ -28,14 +28,28 @@ in
       default = "op://Infra/cloudflare-r2-state/endpoint";
       description = "R2 S3 endpoint (it names the account), as a reference resolved at init.";
     };
+    # Two R2 tokens: `plan` (which agents may run) reads state with an object-read token and no
+    # lock; only `apply` holds the token that can write or delete state.
     credentials = {
-      accessKeyId = mkOption {
-        type = types.str;
-        default = "op://Infra/cloudflare-r2-state/access-key-id";
+      read = {
+        accessKeyId = mkOption {
+          type = types.str;
+          default = "op://Infra/cloudflare-r2-state-read/access-key-id";
+        };
+        secretAccessKey = mkOption {
+          type = types.str;
+          default = "op://Infra/cloudflare-r2-state-read/secret-access-key";
+        };
       };
-      secretAccessKey = mkOption {
-        type = types.str;
-        default = "op://Infra/cloudflare-r2-state/secret-access-key";
+      write = {
+        accessKeyId = mkOption {
+          type = types.str;
+          default = "op://Infra-Write/cloudflare-r2-state-write/access-key-id";
+        };
+        secretAccessKey = mkOption {
+          type = types.str;
+          default = "op://Infra-Write/cloudflare-r2-state-write/secret-access-key";
+        };
       };
     };
     encryption.passphrase = mkOption {

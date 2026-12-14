@@ -4,11 +4,23 @@
 let
   fromHosts =
     platform: configurations:
-    lib.mapAttrs (_: c: {
-      inherit platform;
-      inherit (c.config.infra) endpoints;
-      openPorts = c.config.networking.firewall.allowedTCPPorts or [ ];
-    }) configurations;
+    lib.mapAttrs (
+      _: c:
+      let
+        fw = c.config.networking.firewall or { };
+      in
+      {
+        inherit platform;
+        inherit (c.config.infra) endpoints;
+        # Openings on every interface only: per-interface ones (tailscale0) face the trusted
+        # tailnet, not the internet the tunnel is meant to replace.
+        firewall = {
+          enable = fw.enable or true;
+          ports = fw.allowedTCPPorts or [ ];
+          ranges = fw.allowedTCPPortRanges or [ ];
+        };
+      }
+    ) configurations;
 in
 {
   infra = {

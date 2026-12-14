@@ -53,10 +53,21 @@ in
               type = types.attrsOf types.anything;
               default = { };
             };
-            openPorts = mkOption {
-              type = types.listOf types.port;
-              default = [ ];
-              description = "Ports the host's firewall opens on every interface.";
+            firewall = {
+              enable = mkOption {
+                type = types.bool;
+                default = true;
+              };
+              ports = mkOption {
+                type = types.listOf types.port;
+                default = [ ];
+                description = "TCP ports the host's firewall opens on every interface.";
+              };
+              ranges = mkOption {
+                type = types.listOf (types.attrsOf types.port);
+                default = [ ];
+                description = "TCP port ranges (`{ from; to; }`) the firewall opens on every interface.";
+              };
             };
           };
         }

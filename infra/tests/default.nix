@@ -163,10 +163,76 @@ let
         mellon = {
           platform = "nixos";
           endpoints = endpointsOf { forum.port = 7410; };
-          openPorts = [ 7410 ];
+          firewall.ports = [ 7410 ];
         };
       })
     ] "also open in the host's firewall")
+    (refuses "a port inside a firewall range" [
+      (edgeWith {
+        mellon = {
+          platform = "nixos";
+          endpoints = endpointsOf { forum.port = 7410; };
+          firewall.ranges = [
+            {
+              from = 7000;
+              to = 7999;
+            }
+          ];
+        };
+      })
+    ] "also open in the host's firewall")
+    (refuses "a host with its firewall off" [
+      (edgeWith {
+        mellon = {
+          platform = "nixos";
+          endpoints = endpointsOf { forum.port = 7410; };
+          firewall.enable = false;
+        };
+      })
+    ] "firewall is off")
+    (refuses "an origin bound beyond loopback" [
+      (edgeWith {
+        mellon = nixosHost {
+          forum = {
+            port = 7410;
+            bind = "0.0.0.0";
+          };
+        };
+      })
+    ] "`bind` must be loopback")
+    (refuses "an endpoint name that makes no DNS label" [
+      (edgeWith { mellon = nixosHost { my_api.port = 9000; }; })
+    ] "label `my_api-mellon` is not a DNS label")
+    (refuses "a blank public reason" [
+      (edgeWith {
+        mellon = nixosHost {
+          status = {
+            port = 8080;
+            access = "public";
+            publicReason = "  ";
+          };
+        };
+      })
+    ] "needs `publicReason`")
+    (refuses "a variable name bash cannot export" [
+      { infra.variables."my-var".reference = "op://Infra/x/y"; }
+    ] "names are lowercase letters, digits and underscores")
+    (
+      let
+        v = (stack [ (edgeWith { my-host = nixosHost { forum.port = 7410; }; }) ]).config.infra.variables;
+      in
+      holds "a dashed host name gets an exportable secret variable" (
+        v.tunnel_secret_my_host.reference == "op://Infra/tunnel-my-host/secret"
+      ) (builtins.toJSON (lib.attrNames v))
+    )
+    (
+      let
+        c = (stack [ (edgeWith { }) ]).config.infra;
+      in
+      holds "an edge stack without endpoints resolves only the account and renders no resources" (
+        lib.attrNames c.variables == [ "cloudflare_account_id" ] && !(c.tofu ? resource)
+      ) (builtins.toJSON c.variables)
+    )
     (refuses "two endpoints with the same label" [
       (edgeWith {
         mellon = nixosHost {

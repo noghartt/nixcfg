@@ -17,8 +17,12 @@ in
       };
       write = mkOption {
         type = types.str;
-        default = "op://Infra/cloudflare-tofu-write/credential";
-        description = "API token for `infra apply`, which only the owner runs.";
+        default = "op://Infra-Write/cloudflare-tofu-write/credential";
+        description = ''
+          API token for `infra apply`. Its own vault, outside the opnix service account's reach,
+          so reading it is a separate 1Password approval: `apply`'s terminal check is only a speed
+          bump against agents.
+        '';
       };
     };
     r2.buckets = mkOption {

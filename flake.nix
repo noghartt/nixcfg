@@ -117,6 +117,10 @@
             name = "edge-fixture";
             modules = [ ./infra/tests/fixtures/edge.nix ];
           };
+          appFixture = infraLib.mkStack {
+            name = "bootstrap";
+            modules = [ ./infra/tests/fixtures/app.nix ];
+          };
         };
     in
     {

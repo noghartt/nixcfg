@@ -98,8 +98,9 @@ let
           # What `infra plan|apply` needs besides the tofu JSON: references to resolve and where
           # state lives. References only; values are read at run time.
           meta = {
-            inherit (cfg) providers;
+            inherit (cfg) providers allowDestroy;
             inherit (cfg.stack) description;
+            inherit protectedTypes;
             variables = lib.mapAttrs (_: v: { inherit (v) reference sensitive; }) (
               lib.filterAttrs (_: v: v.reference != null) cfg.variables
             );

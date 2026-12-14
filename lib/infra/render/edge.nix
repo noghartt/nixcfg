@@ -1,7 +1,8 @@
 # Renders the Cloudflare side of the hosts' `infra.endpoints`: one tunnel per host, a proxied
 # CNAME per endpoint, and an Access application on shared owner/service policies for every
-# endpoint that is not public. The host renders its own ingress from the same declarations, so
-# nothing here can route to a port the host did not declare.
+# endpoint that is not public. Tunnels are locally managed (`config_src = "local"`) so that the
+# host, rendering its ingress from the same declarations (planned: hosts/common/global/edge.nix),
+# stays the final gate: nothing configured on Cloudflare's side can reach a port it did not declare.
 {
   config,
   lib,
@@ -22,7 +23,7 @@ let
         e
         // {
           inherit host name;
-          inherit (h) platform openPorts;
+          inherit (h) platform firewall;
           label = if (e.label or null) != null then e.label else "${name}-${host}";
           key = "${host}_${name}";
         }
@@ -33,6 +34,15 @@ let
   hosts = lib.attrNames cfg.hosts;
   fqdn = e: "${e.label}.${zone}";
   labels = map (e: e.label) endpoints;
+  isLabel = l: lib.stringLength l <= 63 && builtins.match "[a-z0-9]([a-z0-9-]*[a-z0-9])?" l != null;
+  # Host names may hold dashes; tofu variables and bash exports may not.
+  secretVar = host: "tunnel_secret_${lib.replaceStrings [ "-" ] [ "_" ] host}";
+  loopback = [
+    "127.0.0.1"
+    "::1"
+    "localhost"
+  ];
+  inRange = port: r: port >= r.from && port <= r.to;
 
   policies = {
     owner = "owner";
@@ -41,24 +51,32 @@ let
 in
 lib.mkIf cfg.enable {
   infra = {
-    variables = {
-      owner_email = {
-        reference = cfg.owner.email;
-        sensitive = true;
-        description = "Owner identity allowed by the `owner` Access policy.";
-      };
-    }
-    // lib.optionalAttrs (cfg.zone.name == null) {
-      zone_name = {
-        inherit (cfg.zone) reference;
-        description = "Zone the endpoints live under.";
-      };
-    }
-    // lib.genAttrs (map (h: "tunnel_secret_${h}") hosts) (v: {
-      reference = "op://${cfg.vault}/tunnel-${lib.removePrefix "tunnel_secret_" v}/secret";
-      sensitive = true;
-      description = "Tunnel secret (32 random bytes, base64) the host's cloudflared also holds.";
-    });
+    # Only with endpoints: a plan of an empty edge stack resolves nothing from 1Password.
+    variables = lib.mkIf (endpoints != [ ]) (
+      {
+        owner_email = {
+          reference = cfg.owner.email;
+          sensitive = true;
+          description = "Owner identity allowed by the `owner` Access policy.";
+        };
+      }
+      // lib.optionalAttrs (cfg.zone.name == null) {
+        zone_name = {
+          inherit (cfg.zone) reference;
+          description = "Zone the endpoints live under.";
+        };
+      }
+      // lib.listToAttrs (
+        map (
+          host:
+          lib.nameValuePair (secretVar host) {
+            reference = "op://${cfg.vault}/tunnel-${host}/secret";
+            sensitive = true;
+            description = "Tunnel secret (32 random bytes, base64) the host's cloudflared also holds.";
+          }
+        ) hosts
+      )
+    );
 
     tofu = lib.mkIf (endpoints != [ ]) {
       data.cloudflare_zone.edge.filter.name = zone;
@@ -70,7 +88,7 @@ lib.mkIf cfg.enable {
           # The host renders its own ingress rules: Cloudflare-side access alone cannot route
           # the tunnel to a port the host did not declare.
           config_src = "local";
-          tunnel_secret = tf.var "tunnel_secret_${host}";
+          tunnel_secret = tf.var (secretVar host);
         });
 
         cloudflare_dns_record = lib.listToAttrs (
@@ -158,15 +176,28 @@ lib.mkIf cfg.enable {
       }
     ]
     ++ map (e: {
-      assertion = e.access != "public" || (e.publicReason or null) != null;
+      assertion = isLabel e.label;
+      message = "edge: ${e.host}.${e.name}: label `${e.label}` is not a DNS label (a-z, 0-9, inner dashes, at most 63); set `label`.";
+    }) endpoints
+    ++ map (e: {
+      assertion =
+        e.access != "public" || (e.publicReason or null) != null && lib.trim e.publicReason != "";
       message = "edge: ${e.host}.${e.name} is public, so it needs `publicReason`.";
+    }) endpoints
+    ++ map (e: {
+      assertion = lib.elem (e.bind or "127.0.0.1") loopback;
+      message = "edge: ${e.host}.${e.name}: `bind` must be loopback, so the origin is reachable only through the tunnel.";
     }) endpoints
     ++ map (e: {
       assertion = e.platform == "nixos";
       message = "edge: ${e.host}.${e.name}: endpoints are supported on NixOS hosts only (no cloudflared service on Darwin yet).";
     }) endpoints
     ++ map (e: {
-      assertion = !(lib.elem e.port e.openPorts);
+      assertion = e.firewall.enable;
+      message = "edge: ${e.host}.${e.name}: the host's firewall is off, so every port is open; endpoints need it on.";
+    }) endpoints
+    ++ map (e: {
+      assertion = !(lib.elem e.port e.firewall.ports || lib.any (inRange e.port) e.firewall.ranges);
       message = "edge: ${e.host}.${e.name}: port ${toString e.port} is also open in the host's firewall; reach it through the tunnel only.";
     }) endpoints;
   };
