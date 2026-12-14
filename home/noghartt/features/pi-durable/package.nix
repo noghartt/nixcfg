@@ -150,6 +150,8 @@ stdenvNoCC.mkDerivation {
     cp ${./tests}/*.test.ts "$check/"
     # The shipped agent files, which a test checks for an answer contract.
     ln -s ${./agents} "$check/agents"
+    # The shipped skills, which a test checks for their frontmatter.
+    ln -s ${./skills} "$check/skills"
     # The sandbox tests seed and pull real git repositories through sbx's fake provider.
     export PATH="$PATH:${lib.makeBinPath [ git ]}" XDG_CONFIG_HOME="$TMPDIR/config"
     PI_CODING_AGENT_DIR="$TMPDIR/agent" ${lib.getExe nodejs_24} --disable-warning=ExperimentalWarning \

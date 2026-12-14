@@ -329,7 +329,8 @@ test("swarm members and the coordinator share the coordinator's list; status and
 		const claimed = (await results(s.harness, member))[0]!;
 		assert.match(claimed.text, /Updated #1: in_progress \(w\)/u, "the member claims the item assigned to it");
 		assert.match(sectionOf(s.requests.member[0]!, "todo")!, /In the list you are "w"/u);
-		assert.match(sectionOf(s.requests.member[0]!, "swarm")!, /Claim the items that are yours/u);
+		assert.match(sectionOf(s.requests.member[0]!, "todo")!, /Claim the items you take on and keep them up to date/u, "the todo section's, not repeated in the swarm guide");
+		assert.doesNotMatch(sectionOf(s.requests.member[0]!, "swarm")!, /todo/u);
 		assert.match(sectionOf(s.requests.main[0]!, "swarm")!, /break the task into todo items with owners/u);
 		const item = (await list(s.harness, s.root.id))!.items[0]!;
 		assert.deepEqual([item.status, item.owner, item.updatedBy, item.note], ["done", "w", "w", "built and ran it"]);
@@ -530,4 +531,12 @@ test("claims are by conversation, not name: a second subagent of the same name c
 	assert.match(applyTodo(doc, { kind: "update", ids: [3], status: "in_progress" }, { name: "main", now: 4 }), /Updated #3/u);
 	assert.throws(() => applyTodo(doc, { kind: "update", ids: [3], status: "in_progress" }, first), /in progress by main;/u);
 	assert.doesNotMatch(formatList(doc), /conversation/u, "the list shows names only");
+});
+
+test("the todo section goes only into requests that offer the todo tool", async () => {
+	const section = createTodo().sections!.find((entry) => entry.key === "todo")!;
+	const noop = Noop.tools![0]!;
+	// Gated before anything is read: a request without the tool needs no session at all.
+	assert.equal(await section.render({ agent: { tools: [noop], callable: [noop], extensions: [] } } as never, context), undefined);
+	assert.equal(await section.render({ agent: { tools: [], callable: [], extensions: [] } } as never, context), undefined);
 });

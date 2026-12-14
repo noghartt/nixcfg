@@ -162,8 +162,9 @@ export function nameTab(text: string, window: string | undefined): string {
 
 /**
  * When to reach for Rex, as triggers the model can match against what it is about to do: a general "use Rex
- * proactively" with a pointer to a skill left agents renaming their tab and nothing else. Mirrored in pi-next's rex
- * extension, which has no `watch` tool.
+ * proactively" with a pointer to a skill left agents renaming their tab and nothing else. The one place `watch`'s `pane`
+ * is suggested (with SUBAGENT_REX and MEMBER_REX; the parameter's description says a rerun under the same name replaces
+ * the finished tab), so a sandbox conversation, which gets no rex section, never hears of it. Mirrored in pi-next's rex extension, which has no `watch` tool.
  */
 export const USE_REX = [
 	"Use Rex unprompted where it lets the user see and check your work; the rex skill has the commands (read it before",
@@ -187,15 +188,14 @@ const SUBAGENT_REX_HEAD = [
 
 /**
  * What a subagent hears about Rex: none of Rex's session-start text, which tells the agent to name the tab, and that tab
- * belongs to the conversation the user talks to. It may still read panes and run a server where the user can see it,
- * but waits for its own jobs in one blocking bash call: its turn ending is its answer (`answersToParent`).
+ * belongs to the conversation the user talks to. It may still read panes and run a server where the user can see it;
+ * how it waits for its own jobs is its bash rules' (SUBAGENT_WAIT in `src/prompt.ts`), not said again here.
  */
 export const SUBAGENT_REX = [
 	...SUBAGENT_REX_HEAD,
 	"`program_status`, and run a server the user may want to watch beside your work in a tab of its own (`watch` with",
-	"`pane: true` and a name that says it is yours, reused for reruns). Wait for tests and builds in one blocking bash",
-	"call, as your rules say, never in a watcher. Open nothing else unless your task asks. The rex skill has the",
-	"commands.",
+	"`pane: true` and a name that says it is yours, reused for reruns; the tab closes when the watcher stops). Open",
+	"nothing else in Rex unless your task asks. The rex skill has the commands.",
 ].join("\n");
 
 /** A swarm member's: it waits on the board, so a long job it may want to watch runs in a pane watcher. */
@@ -203,8 +203,8 @@ export const MEMBER_REX = [
 	...SUBAGENT_REX_HEAD,
 	"`program_status`, and run a long job the user may want to watch in a tab of its own (`watch` with `pane: true` and",
 	"a name that says it is yours, reused for reruns); only for jobs worth watching live, never for each quick check.",
-	"Close it when you are done unless it shows a failure. Open nothing else unless your task asks. The rex skill has",
-	"the commands.",
+	"Close it when you are done unless it shows a failure. Open nothing else in Rex unless your task asks. The rex skill",
+	"has the commands.",
 ].join("\n");
 
 const rex = (args: string[]): Promise<string | undefined> =>

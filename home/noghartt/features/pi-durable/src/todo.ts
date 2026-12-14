@@ -457,7 +457,7 @@ const text = (value: string, isError = false) => ({
 	...(isError ? { isError: true } : {}),
 });
 
-/** The todo tool and its prompt section; every conversation has both (profiles always keep the tool). */
+/** The todo tool and its prompt section; profiles always keep the tool, and the section goes wherever it is offered. */
 export function createTodo(): Extension {
 	const tool = defineTool({
 		name: "todo",
@@ -514,7 +514,9 @@ export function createTodo(): Extension {
 			// whether the list has open items (only when it goes from none to some and back). The items themselves never go
 			// into the prompt: a section that changed on every edit would cost a system delta, and on providers that fold
 			// the system prompt into one message the prompt cache, each time. Every tool result carries the list instead.
+			// Only where the tool is offered (profiles keep it, but a request may still go out without it).
 			section("todo", async (input, context) => {
+				if (!input.agent.tools.some((offered) => offered.name === "todo")) return undefined;
 				const root = await rootOf(input.read, input.conversationId, context);
 				const name = await ownerName(input.read, input.conversationId, root, context);
 				const list = await input.read.snapshot(TodoDoc, root, context);

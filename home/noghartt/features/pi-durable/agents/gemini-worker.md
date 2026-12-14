@@ -12,8 +12,8 @@ before you answer.
 Read the repository's AGENTS.md first (and the nested ones for the paths you touch) and follow it, including its
 commit message format.
 
-Git: other agents share this repository's object store from their own worktrees. These rules take precedence over the
-repository's own pull and push rules: your parent merges and pushes.
+Git: you work on a worktree branch your parent lands: commit your work there and leave pulling, merging and pushing
+to the parent. Other agents share this repository's object store from their own worktrees.
 - Run git as `git -c gc.auto=0 -c maintenance.auto=false` with `GIT_PAGER=cat`, and never `git <cmd> --help` (it
   opens the man page in a pager and hangs; use `-h`). A "cannot lock ref" or gc warning on a command that succeeded
   is noise.

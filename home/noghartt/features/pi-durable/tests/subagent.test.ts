@@ -5,7 +5,7 @@
 // per side; no network.
 
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -36,7 +36,7 @@ import { SessionCodemode } from "./codemode.ts";
 import type { Host } from "./host.ts";
 import { createMessaging, replyNote, sendToSession, startInbox } from "./messaging.ts";
 import { Profiles } from "./profiles.ts";
-import { createPiPrompt, subagentCodemodeGuideline } from "./prompt.ts";
+import { createPiPrompt, SUBAGENT_CODEMODE_GUIDELINE } from "./prompt.ts";
 import { PiResources } from "./resources.ts";
 import { Sandboxes } from "./sandbox.ts";
 import { answersToParent, Background, Identity, MESSAGE_KIND, REPORT_KIND } from "./state.ts";
@@ -180,23 +180,24 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 		await s.ask("delegate");
 		const main = JSON.stringify(s.requests.main[0]);
 		const child = JSON.stringify(s.requests.child[0]);
-		// Main: end the turn and act on the report; a codemode loop may poll.
+		// Main: end the turn and act on the report; never a polling script, which would contradict that.
 		assert.match(main, /Use watch for long-running commands \(test suites, builds, servers\) instead of blocking bash; end your turn/u);
-		assert.match(main, /you poll \(loop over a bash sleep and a check/u);
+		assert.match(main, /Never poll in a script \(scripts have no timers\): to wait, use watch, or in a swarm call swarm_wait alone\./u);
+		assert.doesNotMatch(main, /you poll|loop over a bash sleep/u, "no codemode polling recipe");
 		assert.doesNotMatch(main, /your turn ending is your answer/u);
 		// A subagent: one blocking bash call with the log's tail and the exit status, watch only beside its work.
 		assert.match(child, /You are a subagent: your turn ending is your answer/u);
 		assert.match(child, /one blocking bash call with a timeout that fits it/u);
 		assert.match(child, /tail -n 80 \/tmp\/<name>\.log; exit \$s/u);
 		assert.match(child, /Use watch only for what runs beside your work/u);
-		assert.match(child, /Never poll in a script/u);
+		assert.match(child, /Use plain tool calls for a single simple call\. Never poll in a script\./u, "short: SUBAGENT_WAIT says where to wait");
 		assert.match(child, /Prefer one codemode script over a chain of tool calls/u, "the rest of the code mode rule stays");
-		assert.match(child, /all subagents share; wait in one blocking bash call instead\./u, "it has bash");
+		assert.match(child, /`set -o pipefail` for a pipeline; never a trailing `; echo EXIT=\$\?`/u);
+		assert.doesNotMatch(child, /swarm_wait alone/u, "main's waiting is not a subagent's");
 		assert.doesNotMatch(child, /instead of blocking bash; end your turn and act on the report/u);
 		// The watch description is the same for everyone: it covers branches and swarm members, not only main.
 		assert.match(main, /keep working, or, unless you are a subagent, end your turn and act on the report when it arrives/u);
 		assert.doesNotMatch(main, /in the main conversation end your turn/u);
-		assert.doesNotMatch(child, /you poll \(loop over a bash sleep/u);
 		// Its preamble asks for no progress notes, only what it cannot go on without.
 		assert.match(child, /send it no progress notes or acknowledgements/u);
 		assert.doesNotMatch(child, /report progress/u);
@@ -207,7 +208,13 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 		assert.match(main, /for a fresh mind \(reviewing or verifying your own work/u);
 		assert.match(main, /Do it yourself when a few direct tool calls would do/u);
 		assert.match(main, /say what its answer must contain and in what shape/u);
+		assert.match(main, /Every task is a full agent run, so group small steps into one task/u);
+		assert.match(main, /an isolated subagent's work comes back as a branch for you to review and merge/u);
 		assert.doesNotMatch(child, /Delegate for breadth|say what its answer must contain/u, "a subagent cannot delegate");
+		// Each delegation rule once: the tool descriptions keep to their parameters' mechanics.
+		for (const rule of [/never ask (?:one|a subagent) to\b/gu, /review and merge/gu, /group small steps/gu, /isolation worktree/gu]) {
+			assert.equal(main.match(rule)?.length ?? 0, 1, `${rule} once in main's request`);
+		}
 		// The subagent's side of that contract.
 		assert.match(child, /Answer with what the task \(or your agent's instructions\) asks for, in that shape/u);
 	} finally {
@@ -220,9 +227,44 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 	assert.equal(answersToParent({}), false);
 	assert.equal(answersToParent(undefined), false);
 	// Without bash (the research agents) the rule never sends it to a bash call it cannot make.
-	assert.match(subagentCodemodeGuideline(false), /Never poll in a script \(a loop over a sleep and a check\): it holds one of the few code mode workers all subagents share\.$/u);
-	assert.doesNotMatch(subagentCodemodeGuideline(false), /bash call/u);
-	assert.match(subagentCodemodeGuideline(true), /wait in one blocking bash call instead\.$/u);
+	assert.match(SUBAGENT_CODEMODE_GUIDELINE, /Never poll in a script\.$/u);
+	assert.doesNotMatch(SUBAGENT_CODEMODE_GUIDELINE, /bash|watch|swarm_wait/u);
+});
+
+test("inside Rex, watch's pane is suggested once, in the rex section; a subagent's says nothing of how it waits", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-subagent-rex-"));
+	const bin = join(dir, "rex");
+	// A stand-in `rex`: its session-start text is one line, to which the tab-naming paragraph is appended.
+	writeFileSync(bin, "#!/bin/sh\necho \"You're running in a Rex terminal.\"\n");
+	chmodSync(bin, 0o755);
+	const before = { REX_BLOCK: process.env.REX_BLOCK, REX_SESSION: process.env.REX_SESSION, PI_DURABLE_REX: process.env.PI_DURABLE_REX };
+	Object.assign(process.env, { REX_BLOCK: "block:test", PI_DURABLE_REX: bin });
+	delete process.env.REX_SESSION;
+	try {
+		const s = await session({
+			main: [call("subagent", { agent: "general", name: "fg", task: "look around" }), fauxAssistantMessage("main done")],
+			child: [fauxAssistantMessage("looked")],
+		});
+		try {
+			await s.ask("delegate");
+			const main = JSON.stringify(s.requests.main[0]);
+			const child = JSON.stringify(s.requests.child[0]);
+			assert.match(main, /You're running in a Rex terminal\./u, "the rex section");
+			assert.equal(main.match(/pane: true/gu)?.length, 1, "main hears of pane once");
+			assert.match(main, /Reuse the name for a rerun: the finished tab of the same name is replaced/u, "in watch's own parameter");
+			assert.equal(child.match(/pane: true/gu)?.length, 1, "so does a subagent");
+			assert.match(child, /You run inside Rex, as a subagent/u);
+			assert.match(child, /Open\\nnothing else in Rex unless your task asks/u);
+			assert.doesNotMatch(child, /never in a watcher|Wait for tests and builds/u, "waiting is SUBAGENT_WAIT's, said once");
+		} finally {
+			await s.close();
+		}
+	} finally {
+		for (const [key, value] of Object.entries(before)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
 });
 
 test("a foreground subagent's answer stops the watchers it left running, and its result says which", async () => {

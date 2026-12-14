@@ -346,7 +346,7 @@ home/noghartt/features/artifacts/     package.nix, default.nix (HM: installs the
   tests/ (or *.test.ts beside code)   vitest + @effect/vitest, including the bridge contract test
 hosts/mellon/artifacts.nix            NixOS service, tailscale serve, VM test
 home/noghartt/features/pi-durable/src/artifacts.ts   bridge, `artifact` tool, /artifacts, message rendering
-home/noghartt/features/cli/agents/skills/artifacts/  skill: when to publish, anchors, review link first
+home/noghartt/features/pi-durable/skills/artifacts/  skill: kinds, doc figures, dashboards (authoring; the prompt section keeps the review-link and comment etiquette)
 docs/artifacts.md                     this file
 ```
 

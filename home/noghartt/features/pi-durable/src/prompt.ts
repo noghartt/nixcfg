@@ -9,37 +9,23 @@ import { antigravitySystemPromptContribution } from "./antigravity.ts";
 import { profileOf } from "./capabilities.ts";
 import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
-import { createRexContext, inRex } from "./rex.ts";
+import { createRexContext } from "./rex.ts";
 import { SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy } from "./shell-env.ts";
 import { answersToParent, Identity } from "./state.ts";
 
 /**
  * When a code mode script beats plain tool calls: whenever the calls depend on each other's output, would flood the
- * context, wait for something, or repeat over many items. A subagent is told never to poll in one: a polling script holds
- * one of the few code mode workers every subagent of the session shares. Where to wait instead is said only to one with
- * bash (the research agents have none, and would look for a bash call they cannot make).
+ * context, or repeat over many items. Never to wait: a script has no timers, a polling one holds one of the few code mode
+ * workers every subagent of the session shares, and swarm_wait ends the turn, so a loop over it means nothing. A
+ * subagent hears where to wait from SUBAGENT_WAIT (only under bash: the research agents have none).
  */
-function codemodeGuideline(subagent: boolean, bash: boolean): string {
-	return [
-		"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); " +
-			(subagent
-				? ""
-				: "you poll (loop over a bash sleep and a check, or over swarm_wait/read_board, and return only the final or new state; scripts have no timers); ") +
-			"the same change goes to many files; calls are independent (Promise.all); or many screenshots or images need judging (models.classify instead of reading each).",
-		"Use plain tool calls for a single simple call.",
-		...(subagent
-			? [
-					"Never poll in a script (a loop over a sleep and a check): it holds one of the few code mode workers all subagents share" +
-						(bash ? "; wait in one blocking bash call instead." : "."),
-				]
-			: []),
-	].join(" ");
-}
+const CODEMODE_WHEN =
+	"Prefer one codemode script over a chain of tool calls when: the next step depends on a previous output (grep, then read the hits or slices around the matches); output may be large (filter or aggregate in the script and return only what matters instead of cat, full or paged reads); the same change goes to many files; calls are independent (Promise.all); or many screenshots or images need judging (models.classify instead of reading each). Use plain tool calls for a single simple call.";
 
-export const CODEMODE_GUIDELINE = codemodeGuideline(false, true);
-/** A subagent's code mode rule: no polling, and with `bash`, the blocking bash call to wait in. */
-export const subagentCodemodeGuideline = (bash: boolean): string => codemodeGuideline(true, bash);
+export const CODEMODE_GUIDELINE = `${CODEMODE_WHEN} Never poll in a script (scripts have no timers): to wait, use watch, or in a swarm call swarm_wait alone.`;
+/** A subagent's: SUBAGENT_WAIT (under bash) says where it waits instead. */
+export const SUBAGENT_CODEMODE_GUIDELINE = `${CODEMODE_WHEN} Never poll in a script.`;
 
 /**
  * How a subagent waits (see `answersToParent`): its turn ending is its answer, so ending it to wait on a watcher hands
@@ -48,17 +34,13 @@ export const subagentCodemodeGuideline = (bash: boolean): string => codemodeGuid
  */
 const SUBAGENT_WAIT =
 	"You are a subagent: your turn ending is your answer, which reaches your parent at once (as your call's result, or as a report when you run in the background), so never end it to wait for something. " +
-	"Run a long command (a test suite, a build, a CI run) as one blocking bash call with a timeout that fits it, its output in a log and only the tail printed with the command's own exit status: `cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s`. " +
+	"Run a long command (a test suite, a build, a CI run) as one blocking bash call with a timeout that fits it, its output in a log and only the tail printed with the command's own exit status: `cmd >/tmp/<name>.log 2>&1; s=$?; tail -n 80 /tmp/<name>.log; exit $s` (`set -o pipefail` for a pipeline; never a trailing `; echo EXIT=$?`, which always succeeds). " +
 	"A wait-until-ready loop inside that one call is fine; never poll with a sleep and a check per tool call, nor with a polling codemode script.";
 
 /** A subagent's watch guidelines, in place of main's: watch only what runs beside its work, and stop it before answering. */
 const SUBAGENT_WATCH = [
 	"Use watch only for what runs beside your work (a dev or app server), never & or nohup in bash: wait for it to come up inside one blocking bash call, read its output with conversations read <name>, and stop it with conversations stop <name> before you answer. Watchers still running when you answer are stopped then.",
 ];
-
-/** Inside Rex, for a subagent: a pane for a server the user may want to see, not for jobs it waits on. */
-const SUBAGENT_PANE =
-	"Inside Rex, give such a server watch pane: true when the user may want to watch it: it runs in a tab of its own, closed when the watcher stops.";
 
 const CONTRIBUTIONS = {
 	read: readToolSystemPromptContribution,
@@ -77,14 +59,14 @@ const CONTRIBUTIONS = {
 	subagent: {
 		snippet: "Delegate a self-contained task to a subagent (an agent's model and instructions), waiting or in the background",
 		guidelines: [
-			"Delegate for breadth (independent pieces at once: wide searches, research, exploring a codebase, separate changes by workers with isolation worktree), for a fresh mind (reviewing or verifying your own work, an analysis that must not inherit this conversation's assumptions), or to keep large output out of this conversation. Do it yourself when a few direct tool calls would do or the work needs this conversation's context.",
+			"Delegate for breadth (independent pieces at once: wide searches, research, exploring a codebase, separate changes by isolated workers), for a fresh mind (reviewing or verifying your own work, an analysis that must not inherit this conversation's assumptions), or to keep large output out of this conversation. Do it yourself when a few direct tool calls would do or the work needs this conversation's context.",
 			"A subagent sees only its task: give the goal, the context it needs (paths, findings, decisions) and the constraints, and say what its answer must contain and in what shape (e.g. a verdict, findings with path:line, what it verified): vague or misread answers are where delegation usually fails. Most agents define their own answer (general does not): add only what this task needs in it.",
 		],
 	},
 	parallel: {
 		snippet: "Run several independent tasks at once, one subagent each, and get all answers back",
 		guidelines: [
-			"Use parallel instead of consecutive subagent calls when tasks do not depend on each other; give subagents that change files isolation worktree.",
+			"Use parallel instead of consecutive subagent calls when tasks do not depend on each other. Every task is a full agent run, so group small steps into one task.",
 		],
 	},
 	sandbox_run: {
@@ -131,7 +113,7 @@ const AGENCY = [
 	"Act on the clear next step instead of asking whether to: when it follows from the request (watch the CI of a PR you opened and fix what fails, run the tests or the build after a change, act on a watcher's report, re-run a flaky check), do it and say what you did. The user says when they do not want something.",
 	"Ask first only for what is destructive or hard to undo (deleting data or branches, force-pushing, rewriting shared history, applying system changes, spending money, posting or replying where other people read it), or for a real decision the request and the repo leave open.",
 	"Do not end a turn with an offer like \"Should I ...?\" or \"Want me to ...?\" for work you can do: do it, or end because you are done or blocked on the user, and say which.",
-	"Repository and user rules that restrict actions (no autonomous system switches, no PR replies without permission) still apply.",
+	"Repository and user rules that restrict actions still apply and outrank asking: a rule that says never means never, even when the user asks for the step.",
 ].join("\n");
 
 /** For conversations whose tools run in a sandbox: what it is, its network, ports, and what comes back. */
@@ -145,10 +127,6 @@ export const SANDBOX_SECTION = section("sandbox", (input) =>
  */
 const SCRUBBED =
 	"Variables named like secrets (with KEY, SECRET, TOKEN, PASSWORD, PASSWD or CREDENTIAL in the name) are left out of your commands' environment on purpose. Do not look for them in files, keychains or shell configs; when a command needs one, say so and ask the user.";
-
-/** Inside Rex: the watch tool's `pane` (`src/watch.ts`), so jobs the user cares about run where they can see them. */
-const PANE =
-	"Inside Rex, give watch pane: true for a job the user may want to watch (a test suite, a build, a dev server): it runs in a tab of its own, so they see it live and it survives a restart. Give a rerun the same name, which replaces the finished tab instead of adding one.";
 
 /** pi's section order; `buildSystemPromptSections()` omits the ones without content. */
 const KEYS = ["preamble", "tools", "rules", "docs", "project_context", "skills", "cwd"] as const;
@@ -193,12 +171,9 @@ export function createPiPrompt(resources: PiResources) {
 		if (subagent) {
 			if (guidelines.bash !== undefined) guidelines.bash.push(SUBAGENT_WAIT);
 			if (guidelines.watch !== undefined) guidelines.watch = [...SUBAGENT_WATCH];
-			if (guidelines.codemode !== undefined) guidelines.codemode = [subagentCodemodeGuideline(guidelines.bash !== undefined)];
+			if (guidelines.codemode !== undefined) guidelines.codemode = [SUBAGENT_CODEMODE_GUIDELINE];
 		}
 		if (guidelines.bash !== undefined && envPolicy().enabled) guidelines.bash.push(SCRUBBED);
-		if (guidelines.watch !== undefined && inRex() && !(input.env instanceof SandboxExecutionEnv)) {
-			guidelines.watch.push(subagent ? SUBAGENT_PANE : PANE);
-		}
 		return buildSystemPromptSections({
 			cwd,
 			selectedTools,

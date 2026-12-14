@@ -622,17 +622,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const subagent = defineTool({
 		name: "subagent",
 		description:
-			"Delegate a self-contained task to a subagent: its own conversation with an agent's model, tools, and " +
-			"instructions (see agents). It does not see this conversation, so give it everything it needs and say what " +
-			"its answer must contain. " +
+			"Run a task in a subagent: its own conversation with an agent's model, tools, and instructions (see agents). " +
 			"By default this waits and returns its final answer; with background: true it returns at once and the answer " +
-			"arrives later as a message, while you keep working. Isolated subagents (isolation worktree, or the worker " +
-			"agent) change files in their own git worktree and branch, which you then review and merge; isolation " +
-			"sandbox[:kind] runs one in its own sandbox VM, and its commits come back as a local branch. " +
-			"An Antigravity agent (runner antigravity) runs agy once, in the foreground or the background alike; it has no " +
-			"conversation, so conversations send and read do not reach it. " +
-			"For several independent tasks at once, use parallel: a subagent has no subagent, parallel or swarm tools of " +
-			"its own, so never ask one to fan out.",
+			"arrives later as a message, while you keep working.",
 		parameters: SubagentParameters,
 		// A rerun after a crash finds the child, worktree, and submission it already made.
 		replay: "safe",
@@ -1052,12 +1044,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const parallel = defineTool<typeof ParallelParameters, JsonValue, ParallelCheckpoint>({
 		name: "parallel",
 		description:
-			"Run several independent tasks at once, each in its own subagent (see agents), and return all their " +
-			"answers. Each subagent sees only its own task. Use it to fan out research, reviews, or changes to separate " +
-			"areas; give changing subagents isolation worktree (or the worker agent) so their edits never collide. " +
-			"Subagents cannot fan out further (no subagent, parallel or swarm tools): split the work into its tasks here. " +
+			"Run several tasks at once, each in its own subagent (see agents), and return all their answers. " +
 			`${DEFAULT_PARALLEL} run at a time unless maxConcurrency says otherwise (at most ${MAX_PARALLEL}); the rest wait ` +
-			"for a free slot. Every task is a full agent run, so group small steps into one task. The answers share one " +
+			"for a free slot. The answers share one " +
 			`result of about ${PARALLEL_RESULT_CHARS} characters: long ones are cut and name the conversation that holds ` +
 			"the whole answer (conversations read).",
 		parameters: ParallelParameters,
@@ -1179,7 +1168,10 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					"from here and never ask a subagent to. A subagent's answer comes back to you on its own (the call's result, or a report in the " +
 					"background); send a message that needs no answer (an FYI) with expectReply: false. Subagents that " +
 					"change files at the same time need isolation worktree (or sandbox[:kind], for work that needs its own " +
-					"machine: installs, services, long builds, or untrusted code). Each subagent runs at its own thinking level " +
+					"machine: installs, services, long builds, or untrusted code); an isolated subagent's work comes back as a " +
+					"branch for you to review and merge (an agent marked own git worktree or own sandbox VM above is isolated by " +
+					"default). " +
+					"Each subagent runs at its own thinking level " +
 					"(the agent's, shown above, else yours; never below medium): set thinking per task when the agent's level " +
 					"does not fit it, medium for lookups and mechanical edits, high for design, debugging and reviews, xhigh " +
 					"only for the hardest reasoning.",

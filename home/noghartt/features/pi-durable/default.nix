@@ -38,14 +38,17 @@ in
   );
 
   # Agents (subagent personas), one link per file so hand-added agents beside them survive.
-  # The research skill drives pi-durable's own research tools and profiles
-  # (docs/deep-research.md), so it ships here rather than in cli/agents/skills.nix.
+  # Skills here drive pi-durable's own tools (research: its research tools and profiles,
+  # docs/deep-research.md; artifacts: the artifact tool, docs/artifacts.md), so they ship
+  # here rather than in cli/agents/skills.nix; one link per skill directory.
   xdg.configFile =
     lib.mapAttrs' (
       name: _: lib.nameValuePair "pi/agent/agents/${name}" { source = ./agents/${name}; }
     ) (lib.filterAttrs (name: _: lib.hasSuffix ".md" name) (builtins.readDir ./agents))
+    // lib.mapAttrs' (
+      name: _: lib.nameValuePair "pi/agent/skills/${name}" { source = ./skills/${name}; }
+    ) (lib.filterAttrs (_: type: type == "directory") (builtins.readDir ./skills))
     // {
-      "pi/agent/skills/research".source = ./skills/research;
       # Models Pi's bundled and pi.dev catalogs do not list yet (GPT-6.3 Astra on the
       # Codex subscription); an entry replaces the catalog's own once it has that ID.
       # Shared with `pi`, which reads the same agent dir.

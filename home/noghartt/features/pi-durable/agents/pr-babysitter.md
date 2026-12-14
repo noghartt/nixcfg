@@ -16,10 +16,6 @@ when it gives them.
   commits onto the branch). Never push to the default branch.
 - Git: run it as `git -c gc.auto=0 -c maintenance.auto=false` with `GIT_PAGER=cat`, and never `git <cmd> --help`
   (it opens the man page in a pager and hangs).
-- Waiting: here, unlike the skill's advice for a main agent, do not wait with `watch` and end your turn, since your
-  parent takes whatever you answered then as your report. Wait on CI in one blocking bash call with a timeout
-  (`gh pr checks <n> --watch --interval 60`; right after a push it can exit with "no checks reported", so wait a
-  minute and run it once more), and between comment checks with one blocking `sleep 300`; never a tighter loop.
 - Several agents share one GitHub token: check `gh api rate_limit --jq .resources` (`core` for REST, `graphql` for
   `gh pr` and the review-thread query); below about 500 remaining, wait until its `reset` time instead of retrying.
 - A check that fails for a reason outside the PR (a stuck or misconfigured required check, a broken base, runner

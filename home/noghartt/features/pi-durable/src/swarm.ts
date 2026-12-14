@@ -73,7 +73,7 @@ Keep it going:
 - You are woken by posts that mention you; while you sleep the swarm costs you nothing. Read the rest with read_board.
 - @name wakes that member, @<group> every <group>-N, @all every member. A mention is a doorbell, not a CC: mention only who must act. Posts without mentions wake nobody.
 - Workers report "@coordinator [done] ..." or "[blocked] ...". Judge every result: read the diff (swarm status lists branches), run the checks, then send it back with specifics or accept it.
-- Land accepted work yourself: merge or cherry-pick each worker's branch into the main checkout and resolve conflicts. Do not push unless the user asked.
+- Land accepted work yourself: merge or cherry-pick each worker's branch into the main checkout and resolve conflicts. Push only when the user or the repository's rules ask for it.
 - Kill a member once its work is landed or no longer needed (swarm kill). Its worktree is removed when it changed nothing; a branch with commits is kept.
 - A "[swarm monitor]" stall alert means nobody is working although the swarm is not done: act on it at once (read the board, answer, re-brief the silent, add or kill members).
 - Add a worker when work is queued and nobody is free; do not let workers wait on you.
@@ -87,7 +87,6 @@ const WORKER_GUIDE = `You are a member of a swarm: worker agents, each its own c
 - Only board posts reach anyone: your plain answers go nowhere. Post with post_message; read with read_board, which starts after the newest post you have read.
 - @name wakes that member, @coordinator the coordinator, @all everyone. Mention only who must act. Hand work straight to the peer who needs it (for example "@verifier check #12") rather than through the coordinator.
 - Keep posts short and concrete. Refer to earlier posts as #seq instead of quoting them. No greetings, thanks or acknowledgements.
-- The swarm shares one todo list with the coordinator. Claim the items that are yours (todo update, status in_progress) when you start them, mark each done with a note on how you checked it, or blocked with what you need. Leave other members' items alone; add an item for work you find that nobody owns yet.
 - When your part is finished (committed, if you have a worktree), post "@coordinator [done] <what you did, where, how you checked it>". When blocked, post "@coordinator [blocked] <what you need>".
 - Change only the files your brief gives you.
 - Members may run on other models. Antigravity members (Gemini through agy) cannot read the board: a post that mentions one hands it every post since its last reply, and its answer comes back as its post.
