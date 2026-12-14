@@ -75,7 +75,8 @@ const CONTRIBUTIONS = {
 	subagent: {
 		snippet: "Delegate a self-contained task to a subagent (an agent's model and instructions), waiting or in the background",
 		guidelines: [
-			"Use subagent for self-contained work that would flood this conversation (wide searches, reviews, separate changes); give it the full task, it sees nothing of this conversation.",
+			"Delegate for breadth (independent pieces at once: wide searches, research, exploring a codebase), for a fresh mind (reviewing or verifying your own work, an analysis that must not inherit this conversation's assumptions), or to keep large output out of this conversation. Do it yourself when a few direct tool calls would do or the work needs this conversation's context.",
+			"A subagent sees only its task: give the goal, the context it needs (paths, findings, decisions) and the constraints, and say what its answer must contain and in what shape (e.g. a verdict, findings with path:line, what it verified): vague or misread answers are where delegation usually fails. Most agents define their own answer (general does not): add only what this task needs in it.",
 		],
 	},
 	parallel: {

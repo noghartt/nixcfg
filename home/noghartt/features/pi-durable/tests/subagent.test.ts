@@ -202,6 +202,14 @@ test("a subagent's prompt says to wait in one blocking bash call; main's keeps e
 		assert.doesNotMatch(child, /report progress/u);
 		// The agents section tells main that subagents cannot fan out.
 		assert.match(main, /Subagents have no orchestration tools: they cannot start subagents, parallel runs or swarms/u);
+		// When to delegate (breadth, a fresh mind, output kept out) and the task's answer contract: main's only.
+		assert.match(main, /Delegate for breadth \(independent pieces at once/u);
+		assert.match(main, /for a fresh mind \(reviewing or verifying your own work/u);
+		assert.match(main, /Do it yourself when a few direct tool calls would do/u);
+		assert.match(main, /say what its answer must contain and in what shape/u);
+		assert.doesNotMatch(child, /Delegate for breadth|say what its answer must contain/u, "a subagent cannot delegate");
+		// The subagent's side of that contract.
+		assert.match(child, /Answer with what the task \(or your agent's instructions\) asks for, in that shape/u);
 	} finally {
 		await s.close();
 	}

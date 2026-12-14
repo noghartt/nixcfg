@@ -212,6 +212,7 @@ export async function prepareChild(
 				(spec.background
 					? "Each of your answers is reported back to it when you finish; it may send you more messages later."
 					: "Your final answer is returned to it as the result of its call, so make it complete and self-contained.") +
+				" Answer with what the task (or your agent's instructions) asks for, in that shape, and say what you could not verify." +
 				" Since your answer reaches it on its own, send it no progress notes or acknowledgements; use the conversations " +
 				'tool (send to "parent") only to ask it what you cannot go on without.',
 		worktree === undefined
@@ -622,7 +623,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		name: "subagent",
 		description:
 			"Delegate a self-contained task to a subagent: its own conversation with an agent's model, tools, and " +
-			"instructions (see agents). It does not see this conversation, so give it everything it needs. " +
+			"instructions (see agents). It does not see this conversation, so give it everything it needs and say what " +
+			"its answer must contain. " +
 			"By default this waits and returns its final answer; with background: true it returns at once and the answer " +
 			"arrives later as a message, while you keep working. Isolated subagents (isolation worktree, or the worker " +
 			"agent) change files in their own git worktree and branch, which you then review and merge; isolation " +
@@ -1173,10 +1175,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					"Agents for the subagent and parallel tools (agent parameter); each works within your own profile (skills, " +
 					"MCP, tools), narrowed by its own:\n" +
 					`${host.agents.describe()}\n` +
-					"Delegate work that is self-contained or can run alongside yours; keep work that needs this conversation's " +
-					"context. Run independent tasks with parallel rather than one subagent after another. Subagents have no " +
-					"orchestration tools: they cannot start subagents, parallel runs or swarms, so fan out from here and never " +
-					"ask a subagent to. A subagent's answer comes back to you on its own (the call's result, or a report in the " +
+					"Subagents have no orchestration tools: they cannot start subagents, parallel runs or swarms, so fan out " +
+					"from here and never ask a subagent to. A subagent's answer comes back to you on its own (the call's result, or a report in the " +
 					"background); send a message that needs no answer (an FYI) with expectReply: false. Subagents that " +
 					"change files at the same time need isolation worktree (or sandbox[:kind], for work that needs its own " +
 					"machine: installs, services, long builds, or untrusted code). Each subagent runs at its own thinking level " +
