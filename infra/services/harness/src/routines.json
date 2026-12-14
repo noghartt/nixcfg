@@ -1,0 +1,30 @@
+{
+	"routines": [
+		{
+			"name": "pr-review",
+			"source": "github",
+			"events": ["pull_request.opened", "pull_request.synchronize"],
+			"repos": ["example-org/example-repo"],
+			"senders": { "logins": ["trusted-dev"], "associations": ["OWNER", "MEMBER"] },
+			"prompt": "Review pull request #{pull_request.number} in {repository.full_name}: {pull_request.title}",
+			"correlation": "{repository.full_name}#{pull_request.number}"
+		},
+		{
+			"name": "issue-triage",
+			"source": "github",
+			"events": ["issues.opened"],
+			"repos": ["example-org/example-repo"],
+			"prompt": "Triage issue #{issue.number} in {repository.full_name}: {issue.title}",
+			"correlation": "{repository.full_name}#{issue.number}"
+		},
+		{
+			"name": "broken-template",
+			"source": "github",
+			"events": ["issue_comment.created"],
+			"repos": ["example-org/example-repo"],
+			"senders": { "associations": ["OWNER", "MEMBER", "CONTRIBUTOR", "NONE"] },
+			"prompt": "Answer {comment.body} with {comment.no_such_field}",
+			"correlation": "{repository.full_name}#{issue.number}"
+		}
+	]
+}
