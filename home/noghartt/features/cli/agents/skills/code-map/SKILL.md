@@ -134,7 +134,8 @@ flowchart LR
 Write `<scratch>/<slug>.md` (the scratch directory facts.sh prints: `code-map/` at the repo root, kept
 out of git through `.git/info/exclude`; create and exclude it yourself in flow mode). Slugs:
 `pr-<n>-map`, `<branch>-map`, `map-<flow>`. The doc uses the dashboard layout: H2 sections become
-cards, and `{.wide}` sections span the row, which figures need.
+cards, and `{.wide}` sections span the row, which figures need. In pi-durable, the `artifacts` skill
+has the rest of the doc syntax (figures, dashboards, the server's rules); this template is all a map needs.
 
 ````markdown
 ---

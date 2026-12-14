@@ -15,17 +15,24 @@ review comments once CI is green, default 30) and `--max-rounds <n>` (fix-and-pu
 Babysitting is mostly waiting, so it should not hold the main conversation.
 
 - **Just opened the PR in this conversation, and the harness has background subagents** (pi-durable:
-  `subagent` with `background: true`; Claude Code: a background Agent/Task): start one named
-  `babysit-<number>` with a self-contained task: "Follow the pr-babysit skill for <PR URL>. The branch is
+  `subagent` with agent `pr-babysitter` and `background: true`; Claude Code: a background
+  Agent/Task): start one named `babysit-<number>` with a self-contained task: "Follow the pr-babysit skill for <PR URL>. The branch is
   checked out at <absolute path>; work only there." Include the repo's build and test commands and any
   conventions you already know (commit style, pull-before-push). Tell the user it is running and go on.
   Its final answer arrives as a message: relay the summary and the drafted replies.
 - **Otherwise** (no background agents, or you are that subagent): run the loop below yourself.
 
-Waiting is done by the harness's background tools when it has them (pi-durable: `watch` with
-`kind: command` on `gh pr checks <n> --watch --interval 30`, or `kind: timer`; Claude Code: Bash with
-`run_in_background`), and by a plain blocking `gh pr checks <n> --watch --interval 30` otherwise. Never
-busy-poll in a tight loop.
+How to wait depends on who runs the loop:
+
+- **A subagent** (any harness): its turn ending is its answer, so it never waits on a watcher or a
+  background command. Wait on CI in one blocking bash call with a timeout,
+  `gh pr checks <n> --watch --interval 60` (right after a push it can exit with "no checks reported":
+  wait a minute and run it once more), and between comment checks in one blocking `sleep 300`.
+- **A main conversation**: the harness's background tools (pi-durable: `watch` with `kind: command` on
+  `gh pr checks <n> --watch --interval 30`, or `kind: timer`, then end the turn; Claude Code: Bash with
+  `run_in_background`), else the same blocking call.
+
+Never busy-poll in a tight loop.
 
 ## 1. Set up
 
