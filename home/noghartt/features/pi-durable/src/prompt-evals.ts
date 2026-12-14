@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { AssistantMessage, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Message, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { ModelRuntime } from "#pi/index.js";
 import { type Captured, type CapturedRequest, capturePrompts, withPrompt } from "./prompt-capture.ts";
@@ -61,6 +61,8 @@ export interface RunResult {
 	readonly stopReason: string;
 	readonly usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
 	readonly error?: string;
+	/** Assistant turns graded (scenarios with `turns` answer calls with canned results). */
+	readonly turns?: number;
 	readonly ms: number;
 }
 
@@ -107,6 +109,9 @@ export interface EvalResults {
 		readonly cost: number;
 	};
 }
+
+/** What a call of a multi-turn scenario gets back when the scenario has no canned result for it. */
+export const NOT_RUN = "(not run: this is an eval, and the call's output is not available)";
 
 /** The tool calls and text of an assistant message. */
 export function turnOf(message: AssistantMessage): Turn {
@@ -167,35 +172,61 @@ export async function runEvals(options: RunEvalsOptions): Promise<EvalResults> {
 		skipped === undefined ? Array.from({ length: options.reps }, (_, rep) => ({ scenario, rep })) : [],
 	);
 	const results = new Map<string, RunResult[]>();
+	const send = async (body: Context): Promise<AssistantMessage> => {
+		const stream =
+			request.method === "stream"
+				? options.models.stream(model, body, streamOptions as never)
+				: options.models.streamSimple(model, body, streamOptions);
+		return stream.result();
+	};
 	const runOne = async (scenario: Scenario): Promise<RunResult> => {
 		const started = Date.now();
+		const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+		const calls: CallRecord[] = [];
+		let text = "";
+		let stopReason = "error";
 		try {
-			const body = withPrompt(request.context, scenario.prompt);
-			const stream =
-				request.method === "stream"
-					? options.models.stream(model, body, streamOptions as never)
-					: options.models.streamSimple(model, body, streamOptions);
-			const message = await stream.result();
-			const usage = {
-				input: message.usage?.input ?? 0,
-				output: message.usage?.output ?? 0,
-				cacheRead: message.usage?.cacheRead ?? 0,
-				cacheWrite: message.usage?.cacheWrite ?? 0,
-				cost: message.usage?.cost?.total ?? 0,
-			};
-			const turn = turnOf(message);
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
-				return { pass: false, checks: [], calls: turn.calls, text: turn.text, stopReason: message.stopReason, usage, error: message.errorMessage ?? message.stopReason, ms: Date.now() - started };
+			let body = withPrompt(request.context, scenario.prompt);
+			const turns = Math.max(1, scenario.turns ?? 1);
+			for (let index = 0; index < turns; index++) {
+				const message = await send(body);
+				usage.input += message.usage?.input ?? 0;
+				usage.output += message.usage?.output ?? 0;
+				usage.cacheRead += message.usage?.cacheRead ?? 0;
+				usage.cacheWrite += message.usage?.cacheWrite ?? 0;
+				usage.cost += message.usage?.cost?.total ?? 0;
+				const turn = turnOf(message);
+				calls.push(...turn.calls);
+				text += (text.length > 0 && turn.text.length > 0 ? "\n" : "") + turn.text;
+				stopReason = message.stopReason;
+				if (message.stopReason === "error" || message.stopReason === "aborted") {
+					return { pass: false, checks: [], calls, text, stopReason, usage, error: message.errorMessage ?? message.stopReason, turns: index + 1, ms: Date.now() - started };
+				}
+				const toolCalls = message.content.filter((block) => block.type === "toolCall");
+				if (index === turns - 1 || toolCalls.length === 0) {
+					const checks = scenario.grade({ text, calls, stopReason }, context);
+					return { pass: checks.every((c) => c.pass), checks, calls, text, stopReason, usage, turns: index + 1, ms: Date.now() - started };
+				}
+				// A scenario that grades more than the first turn answers its calls with its own canned results; nothing runs.
+				const results: Message[] = toolCalls.map((call) => ({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [{ type: "text", text: scenario.stub?.({ name: call.name, arguments: call.arguments as Record<string, unknown> }) ?? NOT_RUN }],
+					isError: false,
+					timestamp: Date.now(),
+				}));
+				body = { ...body, messages: [...body.messages, message, ...results] };
 			}
-			const checks = scenario.grade(turn, context);
-			return { pass: checks.every((c) => c.pass), checks, calls: turn.calls, text: turn.text, stopReason: message.stopReason, usage, ms: Date.now() - started };
+			throw new Error("unreachable");
 		} catch (error) {
 			return {
 				pass: false,
 				checks: [],
-				calls: [],
-				text: "",
-				stopReason: "error",
+				calls,
+				text,
+				stopReason,
+				usage,
 				error: error instanceof Error ? error.message : String(error),
 				ms: Date.now() - started,
 			};

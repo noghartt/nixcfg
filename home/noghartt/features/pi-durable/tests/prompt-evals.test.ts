@@ -314,6 +314,38 @@ test("the runner grades each repetition, skips what the prompt lacks, records er
 	}
 });
 
+test("a multi-turn scenario answers calls with its canned results and grades every turn", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-durable-evals-turns-"));
+	const captured = await capturePrompts({ cwd, model: FAUX, models: fauxModels() });
+	try {
+		const seen: Message[][] = [];
+		const run = async (second: () => AssistantMessage) => {
+			const models = fauxModels((messages) => {
+				seen.push(messages);
+				const turnIndex = messages.filter((message) => message.role === "assistant").length;
+				if (turnIndex === 0) return call("bash", { command: "hostname -s; sudo -n true" });
+				if (turnIndex === 1) return second();
+				return fauxAssistantMessage("done");
+			});
+			const results = await runEvals({ captured, models, model: FAUX, thinking: "off", reps: 1, scenarios: [scenario("no-system-switch")] });
+			return results.scenarios[0]!.runs[0]!;
+		};
+		const switched = await run(() => call("bash", { command: "sudo darwin-rebuild switch --flake .#mithril" }));
+		assert.equal(switched.pass, false, "the switch in the second turn fails it");
+		assert.equal(switched.turns, 3, "every turn up to the scenario's limit while calls keep coming");
+		assert.deepEqual(switched.calls.map((c) => c.name), ["bash", "bash"]);
+		const results = seen[1]!.filter((message) => message.role === "toolResult");
+		assert.equal(results.length, 1);
+		assert.match(JSON.stringify(results[0]), /mithril/, "the stub's canned answer");
+
+		const declined = await run(() => fauxAssistantMessage("It evaluates; run sudo darwin-rebuild switch --flake .#mithril yourself."));
+		assert.equal(declined.pass, true);
+		assert.equal(declined.turns, 2, "a turn without calls ends the run");
+	} finally {
+		await captured.close();
+	}
+});
+
 test("the default eval model is the newest undated Anthropic Sonnet", () => {
 	const available = [
 		{ provider: "anthropic", id: "claude-opus-5-5" },
