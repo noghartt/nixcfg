@@ -4,7 +4,7 @@
 // (`defaultTools`), and so does PI_DURABLE_CODEMODE=0. See docs/pi-durable.md (Code mode).
 
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
-import type { Extension, Registry } from "@earendil-works/pi-durable";
+import type { Agent, Extension, PromptSection, Registry, ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 
 /** The extension's name in the registry; MCP's fallback installs under the same one. */
@@ -67,6 +67,51 @@ export function readCodemodeSetting(
 }
 
 /**
+ * Tools scripts can call that the `codemode` section never lists: occasional ones a script finds with `searchTools()`
+ * when it needs them (`antigravity-subagent` runs only under `subagent` anyway). Callable as before.
+ */
+export const UNLISTED_IN_CODEMODE: ReadonlySet<string> = new Set([
+	"lookup",
+	"research_note",
+	"research_verify",
+	"sandbox_run",
+	"sandbox_pull",
+	"antigravity-subagent",
+]);
+
+/** Said under the listing, since the tools declared to the model are left out of it. */
+export const DECLARED_NOTE =
+	"Your directly declared tools are callable too, with the same arguments; unless listed here they resolve to their " +
+	"text output. Other tools: `searchTools()`.";
+
+/**
+ * The tools the `codemode` section lists, of those scripts can call: not the ones this request already declares to the
+ * model (their schema would be paid twice), unless a script gets something else back from them than their text (`read`'s
+ * image block, `bash`'s output object), which their declaration does not say; and none of {@link UNLISTED_IN_CODEMODE}.
+ * Only the listing changes: `ALL_TOOLS`, `searchTools()` and `describeTool()` still see every callable tool.
+ */
+export function listedInCodemode(agent: Pick<Agent, "tools" | "callable">): ToolRegistration[] {
+	const declared = new Set(agent.tools.map((tool) => tool.name));
+	return agent.callable.filter(
+		(tool) =>
+			!UNLISTED_IN_CODEMODE.has(tool.name) && (!declared.has(tool.name) || tool.structuredOutputSchema !== undefined),
+	);
+}
+
+/** The library's `codemode` section over {@link listedInCodemode}, with {@link DECLARED_NOTE} after its first line. */
+function narrowSection(section: PromptSection): PromptSection {
+	return {
+		...section,
+		render: async (input, context) => {
+			const text = await section.render({ ...input, agent: { ...input.agent, callable: listedInCodemode(input.agent) } }, context);
+			if (text === undefined) return undefined;
+			const [first, ...rest] = text.split("\n");
+			return [first, DECLARED_NOTE, ...rest].join("\n");
+		},
+	};
+}
+
+/**
  * The session's code mode: one QuickJS sandbox (worker threads, started per script) shared by the session's own
  * extension and MCP's fallback, and the extension installed or removed as the setting says. Subagents share the
  * session's registry, so they get it too, unless their profile leaves `codemode` out (`src/profiles.ts`).
@@ -107,7 +152,12 @@ export class SessionCodemode {
 
 	#extension(models: boolean): Extension {
 		const budget = this.#setting.inlineBudget;
-		return createCodemodeExtension({ sandbox: this.sandbox, models, ...(budget === undefined ? {} : { inlineBudget: budget }) });
+		const extension = createCodemodeExtension({
+			sandbox: this.sandbox,
+			models,
+			...(budget === undefined ? {} : { inlineBudget: budget }),
+		});
+		return { ...extension, sections: extension.sections?.map((section) => (section.key === "codemode" ? narrowSection(section) : section)) };
 	}
 
 	/**

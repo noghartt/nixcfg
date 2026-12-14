@@ -14,7 +14,7 @@ import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { SettingsManager } from "#pi/core/settings-manager.js";
-import { CODEMODE_ENV, defaultToolsSelectCodemode, readCodemodeSetting, SessionCodemode } from "./codemode.ts";
+import { CODEMODE_ENV, defaultToolsSelectCodemode, listedInCodemode, readCodemodeSetting, SessionCodemode } from "./codemode.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -127,4 +127,84 @@ test("installed with models and no MCP, removed and put back as the setting chan
 	} finally {
 		await codemode.close();
 	}
+});
+
+test("the codemode listing leaves out tools declared to the model (bar structured ones) and occasional tools; scripts still call them", async () => {
+	const tool = (name: string, extra: object = {}) =>
+		defineTool({
+			name,
+			description: `The ${name} tool.`,
+			parameters: obj({ text: str() }),
+			...extra,
+			execute: async (args: { text: string }) => ({ output: [{ type: "text", text: `${name}:${args.text}` }] }),
+		});
+	const registry = createRegistry();
+	registry.install(
+		defineExtension({
+			name: "kit",
+			tools: [
+				tool("shout"),
+				tool("shaped", { structuredOutputSchema: { type: "object", properties: { n: { type: "number" } } } }),
+				tool("lookup"),
+				tool("research_note"),
+				tool("helper", { callers: ["tools"] }),
+			],
+		}),
+	);
+	const codemode = new SessionCodemode(registry, () => ({ enabled: true }));
+	codemode.apply();
+	const directory = mkdtempSync(join(tmpdir(), "pi-durable-codemode-listing-"));
+	const faux = fauxProvider();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const prompts: string[] = [];
+	const code = "return [await tools.lookup({ text: 'a' }), await tools.research_note({ text: 'b' }), await tools.shout({ text: 'c' })].join(' ');";
+	faux.setResponses([
+		(input) => {
+			prompts.push(JSON.stringify(input.messages));
+			return fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" });
+		},
+		fauxAssistantMessage("done"),
+	]);
+	const harness = await Harness.open(await openNodeSqliteStorage(join(directory, "s.sqlite")), { models, registry }, context);
+	try {
+		const root = await harness.root(context, { agent: { cwd: directory, model: { provider: "faux", modelId: "faux-1" } } });
+		harness.resume();
+		await (await root.submit({ type: "input", content: "go" }, context)).wait(context);
+		const prompt = prompts[0]!;
+		assert.match(prompt, /### `helper`/u, "callable but not declared: listed");
+		assert.match(prompt, /### `shaped`/u, "declared, but a script gets an object back: listed");
+		assert.doesNotMatch(prompt, /### `shout`/u, "declared to the model: not listed again");
+		assert.doesNotMatch(prompt, /### `lookup`|### `research_note`/u, "occasional: found with searchTools()");
+		assert.match(prompt, /Your directly declared tools are callable too/u);
+		const results = (await root.entries({}, 50, undefined, context)).items
+			.filter((entry) => entry.kind === "pi.tool-result")
+			.map((entry) => JSON.stringify(entry.model))
+			.join("\n");
+		assert.match(results, /lookup:a research_note:b shout:c/u, results);
+	} finally {
+		await harness.close(context);
+		await codemode.close();
+	}
+});
+
+test("listedInCodemode keeps the rest; codemode.inlineBudget still bounds what is listed", async () => {
+	const named = (name: string) => ({ name, description: `The ${name} tool.`, parameters: { type: "object", properties: {} } }) as never;
+	const [shout, note, helper] = [named("shout"), named("research_note"), named("helper")];
+	assert.deepEqual(
+		listedInCodemode({ tools: [shout], callable: [shout, note, helper] }).map((tool) => (tool as { name: string }).name),
+		["helper"],
+	);
+	const render = async (inlineBudget?: number) => {
+		const registry = createRegistry();
+		const codemode = new SessionCodemode(registry, () => ({ enabled: true, ...(inlineBudget === undefined ? {} : { inlineBudget }) }));
+		codemode.apply();
+		const section = registry.snapshot().extension("codemode")!.sections!.find((s) => s.key === "codemode")!;
+		const agent = { tools: [shout], callable: [shout, note, helper], extensions: [] };
+		return section.render({ agent } as never, context);
+	};
+	assert.match((await render()) ?? "", /### `helper`/u);
+	const none = (await render(0)) ?? "";
+	assert.doesNotMatch(none, /### `helper`/u, "a budget of 0 lists nothing");
+	assert.match(none, /Some tools are not listed/u);
 });
