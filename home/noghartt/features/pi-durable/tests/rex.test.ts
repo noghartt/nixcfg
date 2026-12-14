@@ -25,7 +25,7 @@ test("Rex's session naming becomes tab naming, without an override aside; a rewo
 	const text = nameTab(REX_TEXT, "window:w1");
 	assert.doesNotMatch(text, /rex session rename/u, "never the session");
 	assert.match(text, /rex window rename -s "\$\{REX_SESSION:-\$REX_BLOCK\}" window:w1 <label>/u);
-	assert.match(text, /never rename\nthe Rex session/u);
+	assert.match(text, /never rename\s+the Rex session/u);
 	assert.doesNotMatch(text, /overrides the rex skill/u, "the skill agrees: nothing to override");
 	assert.match(text, /^You're running in a Rex terminal\./u);
 	assert.match(text, /read the same guide\.\n\nName this tab/u, "in the paragraph's place");

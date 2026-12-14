@@ -515,12 +515,15 @@ function describeFilter(filter: GlobFilter | undefined): string {
 
 /**
  * What an MCP filter allows. `maxTools`: a server listing more tools than that shows as a count (`telepatia (68
- * tools)`), for the system prompt's agent list, which every request carries; views such as /profiles name them all.
+ * tools)`, or `N patterns` when an entry is a glob), for the system prompt's agent list, which every request carries;
+ * views such as /profiles name them all.
  */
 export function describeMcp(mcp: McpFilter | undefined, maxTools = Number.POSITIVE_INFINITY): string {
 	if (mcp === undefined) return "all";
 	const listed = (tools: readonly string[]): string =>
-		tools.length > maxTools ? `${tools.length} tools` : tools.join(", ");
+		tools.length <= maxTools
+			? tools.join(", ")
+			: `${tools.length} ${tools.some((tool) => /[*?]/u.test(tool)) ? "patterns" : "tools"}`;
 	const servers =
 		mcp.servers === undefined
 			? "all servers"

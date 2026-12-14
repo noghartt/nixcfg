@@ -213,11 +213,13 @@ test("the prompt's agent list counts a long MCP tool list; /profiles and /agents
 	const sources = definitions({
 		"agents/watcher.md": `---\nname: watcher\ndescription: Watches\ntools: read\nmcp:\n  telepatia:\n${many}\n  linear: [list_issues, get_issue]\n---\nWatch.\n`,
 		"agents/five.md": `---\nname: five\ndescription: Five\nmcp:\n  gw: [a, b, c, d, e]\n---\nFive.\n`,
+		"agents/globs.md": `---\nname: globs\ndescription: Globs\nmcp:\n  gw: [list_*, get_*, a, b, c, d]\n---\nGlobs.\n`,
 	});
 	const agents = new Agents(sources, undefined as never);
 	const listed = agents.describe();
 	assert.match(listed, /- watcher: Watches \(tools read; MCP telepatia \(12 tools\), linear \(list_issues, get_issue\)\)/u);
 	assert.match(listed, /- five: Five \(MCP gw \(a, b, c, d, e\)\)/u, "a short list stays named");
+	assert.match(listed, /- globs: Globs \(MCP gw \(6 patterns\)\)/u, "a glob may match any number of tools");
 	assert.doesNotMatch(listed, /telepatia_eng_tool_/u);
 	const detail = describeCapabilities(agents.get("watcher").narrowing).join("\n");
 	assert.match(detail, /telepatia \(telepatia_eng_tool_0, .*telepatia_eng_tool_11\)/u, "detailed views keep every name");
