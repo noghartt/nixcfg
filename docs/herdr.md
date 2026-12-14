@@ -30,3 +30,11 @@ and `Ctrl+?` lists keybindings. In OmO, `ui-prompt` makes `Ctrl+X` a leader: `L`
 `A` cycle the primary agent (as does `Tab` on an empty prompt), `Y` OmO's original copy
 action. Ghostty sends left
 Option as Alt so Alt chords reach Herdr and Pi, and forwards `Ctrl+?` as CSI-u.
+
+## Packaging plugins
+
+Home Manager owns Herdr's core settings. Plugins without upstream module options are packaged as
+immutable local plugins and registered idempotently with `herdr plugin link` during activation;
+their configuration and state remain writable runtime data. Plugin bundles without user-facing
+executables stay out of `home.packages`: activation references retain them without merging their
+manifests into the user profile.
