@@ -312,6 +312,10 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/artifacts**, **home/noghartt/pi-durable**: footnotes in docs link both ways. `[^n]` jumps to its
+  `[^n]: ...` definition, which renders in place (so a reading list keeps its tier headings) with ↩ links back to
+  each citation; the view scrolls and flashes the target instead of opening a new tab. The research skill now cites
+  with `[^n]` footnotes instead of plain `[n]`, which never linked.
 - **home/noghartt/pi-durable**: a failed `git twig new` says why (the last lines of git's output without its checkout
   progress, which buried "No space left on device" under 3.8 KB of meters), and undoes what it made, so a rerun does not
   take a half-made directory for a worktree; a branch with commits is never removed.

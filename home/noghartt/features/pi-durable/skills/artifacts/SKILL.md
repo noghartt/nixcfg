@@ -16,6 +16,10 @@ Kinds and their files (publish infers the kind from the file; pass `kind` to ove
 A directory publishes its text files (no hidden entries, symlinks, dependency trees or binaries). A new version keeps
 the artifact's kind.
 
+Footnotes: `[^label]` cites a `[^label]: text` definition (indented lines after it continue it), and the two link to
+each other. Unlike GFM, a definition renders where it is written, so a reading list keeps its headings; a `[^label]`
+without a definition stays plain text.
+
 To present results, prefer one doc mixing prose, charts and diagrams (a dashboard, below) over many separate diagram or
 chart artifacts. Standalone `.mmd` and `.vl.json` still work for a single figure.
 

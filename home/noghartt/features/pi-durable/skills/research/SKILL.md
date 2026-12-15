@@ -60,8 +60,9 @@ follow-up angles into a second, smaller `parallel` round (new notes files). Stop
 
 ## 5. Write and check
 
-Write `report.md` from the notes only: every factual sentence carries a citation `[n]` that points at the reading
-list, and nothing comes from your own memory without saying so. Then run `research_verify` on the run folder's
+Write `report.md` from the notes only: every factual sentence carries a footnote citation `[^n]` that points at
+the reading list (the artifacts server links each to its entry and back), and nothing comes from your own
+memory without saying so. Then run `research_verify` on the run folder's
 absolute path, and fix the report: drop or re-source claims whose quotes are missing, and say so for claims resting
 on unreadable pages.
 
@@ -108,7 +109,7 @@ citation per cell. 4. Evidence per criterion. 5. Migration and lock-in costs. 6.
 
 **Reading list** (every template): numbered to match the citations, grouped by tier, each entry one line:
 
-    [n] Title — author or org, date. URL
+    [^n]: Title — author or org, date. URL
         tier · ~N min read · why read it (what it gives you that the others do not)
 
 Tiers, best first: primary (docs, papers, the project's own repo and changelog), experience (a team's production

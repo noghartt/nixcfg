@@ -326,6 +326,20 @@ export const RenderDoc = Mount.makeStream(
       }
       // A zoomed or panned figure leaves the hover outline behind: drop it until the pointer moves again.
       const onZoom = onPointerLeave
+      // A footnote link scrolls within the doc and flashes its target; the URL
+      // hash is left alone, since the router owns the location.
+      const followInPageLink = (event: MouseEvent) => {
+        const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href^='#']") : null
+        if (link === null || !body.contains(link)) return
+        const id = link.getAttribute("href")!.slice(1)
+        const target = /^[\w-]+$/.test(id) ? body.querySelector<HTMLElement>(`[id="${id}"]`) : null
+        if (target === null) return
+        event.preventDefault()
+        target.scrollIntoView({ block: "center", behavior: "smooth" })
+        target.classList.remove("footnote-flash")
+        void target.offsetWidth
+        target.classList.add("footnote-flash")
+      }
       const onClick = (event: MouseEvent) => {
         const badge = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mark-badge]") : null
         if (badge !== null) {
@@ -336,7 +350,10 @@ export const RenderDoc = Mount.makeStream(
           })
           return
         }
-        if (!commentMode) return
+        if (!commentMode) {
+          followInPageLink(event)
+          return
+        }
         // A figure's own buttons (source, zoom, expand) keep working in comment mode.
         if (event.target instanceof Element && event.target.closest(".embed-bar button") !== null) return
         // In comment mode a click picks the block; links and the rest stay inert.

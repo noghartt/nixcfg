@@ -36,7 +36,8 @@ The skill (`skills/research/SKILL.md`, linked to `pi/agent/skills/research`) hol
 5. **Critique.** `research-critic` runs `research_verify`, flags unsupported, single-source, stale, vendor-only
    and contradictory claims and missing angles, and ranks follow-ups. Those become a second, smaller round. Two
    rounds by default, three with `--deep`, one and no critic with `--quick`.
-6. **Write and check.** `report.md` from the notes only, every factual sentence cited `[n]` into the reading list;
+6. **Write and check.** `report.md` from the notes only, every factual sentence cited with a footnote
+   `[^n]` into the reading list (`[^n]: ...` entries, which a published doc links both ways);
    `research_verify` again, then the report drops or re-sources what failed. `sources.jsonl` lists every source.
 
 Budgets are instructions to the researchers (15 searches and 10 fetches each by default), not hard caps.

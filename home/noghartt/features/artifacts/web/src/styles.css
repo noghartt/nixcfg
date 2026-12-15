@@ -614,6 +614,13 @@ textarea, input[type="text"] {
 .doc-body th { background: var(--raised); text-align: left; }
 .doc-body blockquote { margin: 0; padding-left: 1rem; border-left: 3px solid var(--line-strong); color: var(--muted); }
 .doc-body img { max-width: 100%; }
+.doc-body .footnote-ref { font: 0.72em/0 var(--sans); }
+.doc-body .footnote-ref a, .doc-body .footnote-backref { text-decoration: none; }
+.doc-body .footnote { margin: 0.6rem 0; padding: 0.1rem 0.4rem; border-radius: 6px; font-size: 0.92rem; line-height: 1.55; }
+.doc-body .footnote-label { font-family: var(--sans); color: var(--muted); }
+.doc-body .footnote-backref { font-family: var(--sans); }
+.doc-body .footnote-flash { animation: footnote-flash 1.6s ease-out; }
+@keyframes footnote-flash { from { background: var(--mark-active); } to { background: transparent; } }
 .doc-marks { position: absolute; top: 0; right: -2.75rem; width: 2rem; height: 100%; }
 .mark-badge {
   position: absolute;

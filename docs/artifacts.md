@@ -796,7 +796,10 @@ Workarounds Effect UI and Effect forced:
 - **Markdown.** `MarkdownParser` rejects the whole document on task lists, raw HTML, reference
   links, footnotes or frontmatter, which agent-written Markdown is full of. Docs therefore render
   with marked + DOMPurify in a mount. Raw HTML shows as text, frontmatter is dropped, and links
-  open in a new tab with `noopener`.
+  open in a new tab with `noopener`. Footnotes are our own marked extension
+  (`web/src/kinds/footnotes.ts`): `[^label]` and its `[^label]: ...` definition link both ways, the
+  definition renders in place rather than in a list at the end, and the doc view scrolls to the
+  target and flashes it instead of changing the URL hash, which the router owns.
 - **File paths.** `HttpApiClient` does not fill in the `*` path wildcard of the raw-file endpoint,
   so the UI fetches files with a plain `HttpClient` (`FileText` in `web/src/queries/Artifacts.ts`).
 - **Peers.** `@effect/platform-node`'s index loads `NodeRedis`, which needs the `redis` peer. The

@@ -1,11 +1,13 @@
 // Markdown to sanitized HTML (marked + DOMPurify): GFM, raw HTML shown as
 // text, links open elsewhere. Agent messages render prose only; a doc also
 // turns its ```mermaid and ```vega-lite blocks into figure placeholders that
-// its view draws (embeds.ts), and reads its frontmatter's layout.
+// its view draws (embeds.ts), links its footnotes both ways (footnotes.ts),
+// and reads its frontmatter's layout.
 import DOMPurify from "dompurify"
 import { Marked } from "marked"
 import type { EmbedType } from "../../../shared/src/Anchors.ts"
 import { type DocLayout, embedOf, layoutOf, splitFrontmatter } from "../../../shared/src/Embeds.ts"
+import { footnotes } from "./footnotes.ts"
 
 const escapeHtml = (text: string): string =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
@@ -30,14 +32,15 @@ const docMarked = new Marked({
       return `<figure class="embed" data-embed-at="${collecting.length - 1}"></figure>\n`
     }
   }
-})
+}).use(footnotes())
 
 let hooked = false
 const sanitize = (html: string): string => {
   if (!hooked) {
     hooked = true
     DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-      if (node.tagName === "A" && node.getAttribute("href") !== null) {
+      // In-page links (footnotes) stay in the page; the doc view scrolls to them.
+      if (node.tagName === "A" && node.getAttribute("href") !== null && !node.getAttribute("href")!.startsWith("#")) {
         node.setAttribute("target", "_blank")
         node.setAttribute("rel", "noopener noreferrer")
       }
