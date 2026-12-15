@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**, **home/noghartt/cli**: `lookup openalex` sends `OPENALEX_API_KEY` (mapped from
+  `op://Nix/OPENALEX_API_KEY/notesPlain` in `secrets-env.nix`) as `api_key`, so research runs get the account's
+  own daily allowance instead of the small budget OpenAlex has shared per IP address since February 2026; without
+  the key it says so, and an error never echoes the key. A first `tests/research.test.ts` covers the URL and the
+  quote check.
 - **home/noghartt/pi-durable**, **AGENTS.md**: a leaner always-on prompt, after Anthropic's "Tool, skill, or
   subagent?" talk: about 76k characters per main request down to 60k (counted input tokens ~28.9k to ~22.5k),
   with the new prompt evals at 24/24 (from 21/24). AGENTS.md went from 22 KB to 9.6 KB: feature detail moved

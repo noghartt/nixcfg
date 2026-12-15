@@ -39,6 +39,7 @@ const EXA_CATEGORY: Record<(typeof EXA_CATEGORIES)[number], string> = {
 const env = (name: string): string | undefined => process.env[name]?.trim() || undefined;
 const exaKey = () => env("EXA_API_KEY");
 const kagiKey = () => env("KAGI_API_KEY");
+const openalexKey = () => env("OPENALEX_API_KEY");
 const cacheDir = () =>
 	join(env("XDG_CACHE_HOME") ?? join(homedir(), ".cache"), "pi-durable", "research");
 const expandHome = (path: string) => (path === "~" || path.startsWith("~/") ? join(homedir(), path.slice(1)) : path);
@@ -717,14 +718,32 @@ type OpenAlexWork = {
 	authorships?: { author: { display_name: string } }[];
 };
 
+/**
+ * The OpenAlex works search. Since February 2026 a request without `api_key` draws on a small free budget shared by
+ * every client on the same IP address; with the key it gets the account's own daily allowance.
+ */
+export function openalexUrl(query: string, count: number, key?: string): string {
+	const url = new URL("https://api.openalex.org/works");
+	url.searchParams.set("search", query);
+	url.searchParams.set("per-page", String(count));
+	if (key !== undefined) url.searchParams.set("api_key", key);
+	return url.toString();
+}
+
 async function openalex(query: string, count: number, context: Context): Promise<string> {
-	const data = await getJson<{ meta: { count: number }; results: OpenAlexWork[] }>(
-		`https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${count}`,
-		{},
-		context,
-	);
-	if (data.results.length === 0) return "No OpenAlex works.";
+	const key = openalexKey();
+	let data: { meta: { count: number }; results: OpenAlexWork[] };
+	try {
+		data = await getJson(openalexUrl(query, count, key), {}, context);
+	} catch (error) {
+		// An error body may echo the request; the key must never reach the model.
+		if (key === undefined || !(error instanceof Error)) throw error;
+		throw new Error(error.message.replaceAll(key, "[OPENALEX_API_KEY]"));
+	}
+	const budget = key === undefined ? ["(no OPENALEX_API_KEY: this used the free budget shared per IP address)", ""] : [];
+	if (data.results.length === 0) return [...budget, "No OpenAlex works."].join("\n");
 	return [
+		...budget,
 		`${data.meta.count} works match; ${data.results.length} most relevant:`,
 		"",
 		...data.results.map((work, index) => {
@@ -1033,7 +1052,7 @@ export function createResearch(defaultCwd: string): Extension {
 	const lookup = defineTool({
 		name: "lookup",
 		description:
-			"Structured lookups on free sources, no key needed. wikipedia: the best-matching article's summary plus the " +
+			"Structured lookups on free sources. wikipedia: the best-matching article's summary plus the " +
 			"sources it cites (good seeds) and other matches. openalex: scholarly works with citation counts and open-access " +
 			'links. arxiv: preprints with abstracts (terms are ANDed; quote a phrase: "test selection"). hn: Hacker News ' +
 			"stories (practitioner discussion; points, comments). github: repository search by stars, or owner/repo for " +

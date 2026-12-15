@@ -33,6 +33,11 @@ let
       name = "EXA_API_KEY";
       reference = "op://Nix/EXA_API_KEY/notesPlain";
     }
+    {
+      # lookup openalex: without a key, requests share a small per-IP budget.
+      name = "OPENALEX_API_KEY";
+      reference = "op://Nix/OPENALEX_API_KEY/notesPlain";
+    }
   ];
 
   configJson = builtins.toJSON { vars = envVars; };

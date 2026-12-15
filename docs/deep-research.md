@@ -75,8 +75,9 @@ Profiles list them in `tools` (`researcher`: `web_search`, `web_fetch`, `lookup`
   `$XDG_CACHE_HOME/pi-durable/research/`, shared by every run; Kagi summaries are never cached, so a later fetch
   tries the real readers again. An unreadable page is reported with every step's reason. Text comes between
   `<<<untrusted page text …>>>` fences.
-- **`lookup`**: free sources, no key: `wikipedia` (summary, the article's cited sources, other matches),
-  `openalex` (works with citation counts and open-access links), `arxiv` (terms ANDed, quotes for phrases), `hn`
+- **`lookup`**: free sources: `wikipedia` (summary, the article's cited sources, other matches), `openalex`
+  (works with citation counts and open-access links; sends `OPENALEX_API_KEY` as `api_key` when set, and otherwise
+  says it used the free budget OpenAlex shares per IP address), `arxiv` (terms ANDed, quotes for phrases), `hn`
   (Algolia story search with points and comments) and `github` (`gh search repos` by stars, or `owner/repo` for
   stars, last push, latest release, licence, archived).
 - **`research_note`**: appends notes to a `.jsonl` file inside `${PI_DURABLE_RESEARCH_DIR:-~/research}` (refused
@@ -133,10 +134,12 @@ Indeed and Zillow. Notes for a later logged-in route through Cua (version 0.33.1
 
 ### Keys
 
-`EXA_API_KEY` comes from the `Nix` vault (`op://Nix/EXA_API_KEY/notesPlain`) through `secrets-env.nix`, into
-interactive shells and so into pi-durable. `KAGI_API_KEY` is not mapped yet: its item does not exist, and
-`opnix env` resolves all references or none, so a mapping without an item makes every shell secret go missing.
-Create the item first, then add the mapping. Without the Kagi key, `web_search` uses Exa only.
+`EXA_API_KEY` and `OPENALEX_API_KEY` come from the `Nix` vault (`op://Nix/<name>/notesPlain`) through
+`secrets-env.nix`, into interactive shells and so into pi-durable. OpenAlex has required a free key since February
+2026; without one, requests share a small daily budget per IP address, and a key error never echoes the key back
+to the model. `KAGI_API_KEY` is not mapped yet: its item does not exist, and `opnix env` resolves all references or
+none, so a mapping without an item makes every shell secret go missing. Create the item first, then add the
+mapping. Without the Kagi key, `web_search` uses Exa only.
 
 ## Not built
 
