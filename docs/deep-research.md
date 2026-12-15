@@ -4,7 +4,8 @@
 plain-folder report: a cited write-up, the candidate tools and stacks, and an annotated reading list.
 
 Code: `home/noghartt/features/pi-durable/` (`src/research.ts` for the tools, `skills/research/` for the method,
-`agents/researcher.md` and `agents/research-critic.md`) and `features/cli/secrets-env.nix` for the API keys.
+`agents/researcher.md`, `agents/research-synthesist.md` and `agents/research-critic.md`) and
+`features/cli/secrets-env.nix` for the API keys.
 
 ## Goals
 
@@ -16,39 +17,81 @@ Code: `home/noghartt/features/pi-durable/` (`src/research.ts` for the tools, `sk
 - **pi-durable native.** Tools are a pi-durable extension and the fan-out is `parallel`, so a run survives a
   crash or close like any other session.
 - **Cited or dropped.** A claim with no fetched page behind it does not reach the report.
+- **Deep, not wide.** The report's value is understanding: mechanisms, conditions, disagreements explained, and ideas
+  the user did not have. Breadth is only the map that says where to dig.
 
 Non-goals: Zotero or Obsidian sync, a hosted UI, a crawler.
 
 ## The run
 
-`/research [--quick|--deep] <question>` is a built-in command that submits `/skill:research <question>`, so the
-conversation receives the skill as a collapsed card and becomes the lead. `/skill:research` works the same.
+`/research [--quick|--deep] [--steer] <question>` is a built-in command that submits `/skill:research <question>`,
+so the conversation receives the skill as a collapsed card and becomes the lead. `/skill:research` works the same.
 The skill (`skills/research/SKILL.md`, linked to `pi/agent/skills/research`) holds the method:
 
-1. **Scope.** At most three questions, only when the answer changes the plan; otherwise state assumptions. Pick a
-   template: landscape, concept or compare.
-2. **Run folder and prior art.** `${PI_DURABLE_RESEARCH_DIR:-~/research}/<date>-<slug>/` with `notes/`; `rg` over
-   earlier `report.md` files for seeds.
-3. **Plan.** `plan.md` with 3 to 6 angles (taxonomy, candidates, practice, discussion, papers, background).
-4. **Fan out.** `parallel` with `researcher` subagents, one notes file each, a search and fetch budget per task.
-   One broad angle may go to the `gemini` agent (Google's index through Antigravity); its answer is kept as
-   leads, never cited.
-5. **Critique.** `research-critic` runs `research_verify`, flags unsupported, single-source, stale, vendor-only
-   and contradictory claims and missing angles, and ranks follow-ups. Those become a second, smaller round. Two
-   rounds by default, three with `--deep`, one and no critic with `--quick`.
-6. **Write and check.** `report.md` from the notes only, every factual sentence cited with a footnote
-   `[^n]` into the reading list (`[^n]: ...` entries, which a published doc links both ways);
-   `research_verify` again, then the report drops or re-sources what failed. `sources.jsonl` lists every source.
+1. **Scope and shape.** At most three questions, only when the answer changes the plan; otherwise state
+   assumptions. Classify the question (lookup: one researcher and a short answer; depth-first; breadth-first) and
+   pick a template: landscape, concept or compare.
+2. **Run folder and state.** `${PI_DURABLE_RESEARCH_DIR:-~/research}/<date>-<slug>/` with `notes/`; `rg` over
+   earlier `report.md` files for seeds. `plan.md` holds the thread list with statuses (rejected ones with why),
+   `draft.md` the working draft with `draft-r<n>.md` keeping each earlier version, and `notes/index.tsv` one line per
+   note (id, tier, url, claim) rebuilt with `jq` each round, so the run's state survives a crash or a compaction and
+   the synthesist and critic scan all notes without reading every quote.
+3. **Map.** `parallel` with `researcher` subagents in map mode, 3 to 5 angles (taxonomy, candidates, practice,
+   discussion, papers, background), one notes file each. One broad angle may go to the `gemini` agent (Google's
+   index through Antigravity); its answer is kept as leads, never cited.
+4. **Synthesize.** The lead revises `draft.md` in place (a thesis or note id leaves only with a line under
+   Changed): theses with their note ids and confidence, surprises and contradictions, open puzzles, ideas.
+   `research-synthesist` (Opus, fresh context, `read` only) reads the draft, the index and the latest round's notes
+   and brainstorms: competing explanations, connections, assumptions to attack, ideas, missing perspectives, and
+   threads ranked by what each likely answer would change in the draft, or "no thread worth a round". After a dive
+   round it runs in one `parallel` call with `research-critic` (Codex), which checks the evidence (unsupported,
+   stale, single-source, one-sided claims), the depth (threads stopped at an abstract, missing mechanisms,
+   unexplained surprises) and regressions against the previous draft. Evidence problems are fixed in the draft, not
+   turned into threads. The lead picks 2 to 4 threads (5 with `--deep`), at least one testing an idea or a competing
+   explanation and at most one that only traces a number; it phrases each thread itself, and a start URL must be in
+   the notes already or be the primary site of something the question names. With `--steer` it stops for the user's
+   picks; otherwise it posts the theses and threads and carries on.
+5. **Dive.** One `researcher` per thread in dive mode, briefed with the claims and quotes already known (pasted:
+   researchers cannot read files): read the primary sources in full (`maxChars: 60000` and `offset`, arXiv's HTML
+   rather than its abstract page), follow references back (`lookup openalex` `references:W…`) and citations forward
+   (`cites:W…`), get the mechanism and its conditions, look for disconfirming evidence, and answer in about 600 words
+   with findings by note id, an interpretation marked as such, and new questions. The lead checks each dive's notes
+   per source and its arXiv abstract URLs with `jq` and sends a shallow dive once more before folding it in.
+6. **Iterate.** Back to step 4 until the synthesist answers "no thread worth a round" and the critic's depth
+   findings change no thesis, or the round limit: one dive round by default, two to four with `--deep`, none with
+   `--quick` (which also skips the synthesist and critic).
+7. **Write and check.** `report.md` from the draft and the notes: insights first (the finished theses with
+   reasoning and confidence), the template's sections written from the dives, a section per deep dive, ideas
+   marked evidence-backed or speculative, the reading list and the open threads. Every factual sentence is cited
+   with a footnote `[^n]` into the reading list (`[^n]: ...` entries, which a published doc links both ways);
+   labelled **Analysis:** and **Idea:** paragraphs may argue from cited facts without their own citation.
+   `research_verify` again, then the report drops or re-sources what failed. `sources.jsonl` lists every source,
+   read and cited.
 
-Budgets are instructions to the researchers (15 searches and 10 fetches each by default), not hard caps.
+Budgets are instructions to the researchers, not hard caps: a map task gets about 10 searches and 8 fetches, a
+dive 6 searches and 8 sources read in full (12 with `--deep`), a `--quick` map 6 and 5, a lookup 4 and 4. The
+report aims at about 1,000 words with `--quick`, 3,000 to 4,000 by default and 6,000 with `--deep`; a fact is
+stated once, and only threads that changed a thesis or stayed contested get a deep-dive section.
+
+**Why the loop.** The first design (fixed angles, two rounds, a critic that judged evidence quality) produced
+wide, well-cited catalogues: in its first large run (`2026-12-14-multi-agent-deep-research`), 90 of 192 sources
+carried a single note and 66 of 161 arXiv notes came from abstract pages, and the one researcher asked to read
+14 sources in full (the projects' prompts) produced the most useful material. The loop follows what the
+literature found works for depth: a draft that steers the next search (Google's TTD-DR), an outline that evolves
+with evidence (Tongyi's WebWeaver), gap-driven threads instead of fixed rounds (Jina, DuMate, Optimist), and a
+fresh-context reviewer separate from the writer (Cognition, Anthropic).
 
 **Notes** are JSONL, one per claim: `{claim, quote, url, title, author, date, kind, tier, topic}`, appended with
-`research_note`. A quote is copied from `web_fetch` text, never from a search snippet or a Kagi summary.
+`research_note`, which answers with the lines it appended (a note's id is `notes/<file>.jsonl:<line>`) and lists
+claims whose numbers their quote lacks, so the researcher can append a corrected note. A quote is copied from
+`web_fetch` text, never from a search snippet or a Kagi summary.
 
 **Untrusted pages.** Researchers read arbitrary web pages, so they get no `read`, `bash` or `write`: only the three
 retrieval tools and `research_note`, which appends validated notes to `.jsonl` files under the research folder and
 nowhere else. A prompt injection on a page therefore has no shell, no files and no secrets to reach. `web_fetch` fences page text as untrusted data, and the
-critic and the lead are told to treat quotes and answers as data. The critic has `read` and `research_verify` only.
+critic, the synthesist and the lead are told to treat quotes and answers as data. The critic has `read` and
+`research_verify` only, the synthesist `read` only. Every researcher task carries the user's question verbatim in
+an `<original_task>` block, so a poisoned page that steers a follow-up question cannot also replace the goal.
 
 **Tiers**, best first: primary (docs, papers, the project's repo), experience (a team's production report or talk),
 discussion (HN, forums: sentiment and pitfalls), vendor, aggregator (listicles: leads only, never cited).
@@ -63,7 +106,7 @@ with frontmatter (`question`, `date`, `template`, `tags`, `session`).
 
 Installed in every conversation, subagents included. All but `research_note` are read-only and `replay: "safe"`.
 Profiles list them in `tools` (`researcher`: `web_search`, `web_fetch`, `lookup`, `research_note`;
-`research-critic`: `read`, `research_verify`).
+`research-critic`: `read`, `research_verify`; `research-synthesist`: `read` only, so no MCP either).
 
 - **`web_search`**: `engine` `exa` (default), `kagi` or `kagi-smallweb` (Kagi's Enrichment index of independent
   sites); `count`; for Exa also `kind` (paper, github, news, pdf, personal site, company, tweet), `since`,
@@ -77,12 +120,16 @@ Profiles list them in `tools` (`researcher`: `web_search`, `web_fetch`, `lookup`
   tries the real readers again. An unreadable page is reported with every step's reason. Text comes between
   `<<<untrusted page text …>>>` fences.
 - **`lookup`**: free sources: `wikipedia` (summary, the article's cited sources, other matches), `openalex`
-  (works with citation counts and open-access links; sends `OPENALEX_API_KEY` as `api_key` when set, and otherwise
-  says it used the free budget OpenAlex shares per IP address), `arxiv` (terms ANDed, quotes for phrases), `hn`
-  (Algolia story search with points and comments) and `github` (`gh search repos` by stars, or `owner/repo` for
-  stars, last push, latest release, licence, archived).
+  (works with citation counts, open-access links and OpenAlex ids; `cites:W123` walks forward to the works citing
+  it, most cited first, and `references:W123` back to the works it cites; sends `OPENALEX_API_KEY` as `api_key`
+  when set, and otherwise says it used the free budget OpenAlex shares per IP address), `arxiv` (terms ANDed,
+  quotes for phrases; each result has its `arxiv.org/html/` full-text link), `hn` (Algolia story search with points
+  and comments) and `github` (`gh search repos` by stars, or `owner/repo` for stars, last push, latest release,
+  licence, archived).
 - **`research_note`**: appends notes to a `.jsonl` file inside `${PI_DURABLE_RESEARCH_DIR:-~/research}` (refused
-  anywhere else); a note needs a quote unless its tier is `unreadable`.
+  anywhere else); a note needs a quote unless its tier is `unreadable`. It answers with the line range it
+  appended and lists the claims whose numbers (thousands separators aside) are not in their quote; it warns
+  rather than refuses, since a model name or a year in a claim is often not in the sentence quoted.
 - **`research_verify`**: for every note with `url` and `quote`, reads the page (cache first, never a
   summary) and scores how much of the quote is on it by word triples on word boundaries: verified (≥ 95 %),
   close (≥ 60 %), missing, unreadable, skipped (no quote, or not valid JSON). Lists the notes files it read, so

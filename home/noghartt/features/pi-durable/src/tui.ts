@@ -1653,12 +1653,14 @@ export async function runDurableTui(
 		},
 		{
 			name: "research",
-			description: "Deep research: researcher subagents, a critic, and a cited report in ~/research (the research skill)",
-			argumentHint: "[--quick|--deep] <question>",
+			description:
+				"Deep research: map, working draft, brainstorm, deep dives, critique, and a cited report in ~/research (the research skill)",
+			argumentHint: "[--quick|--deep] [--steer] <question>",
 			getArgumentCompletions: (prefix) =>
 				[
-					{ value: "--quick", label: "--quick", description: "One round, no critic" },
-					{ value: "--deep", label: "--deep", description: "Double budgets, up to three rounds" },
+					{ value: "--quick", label: "--quick", description: "Map only: no dives, no critic" },
+					{ value: "--deep", label: "--deep", description: "Up to four dive rounds, larger dive budgets" },
+					{ value: "--steer", label: "--steer", description: "Pause after each synthesis to pick the threads" },
 				].filter((item) => item.value.startsWith(prefix)),
 		},
 		{
@@ -1783,7 +1785,7 @@ export async function runDurableTui(
 			case "swarm":
 				return swarmCommand(args);
 			case "research":
-				if (!args) return controller.notify("info", "Usage: /research [--quick|--deep] <question>");
+				if (!args) return controller.notify("info", "Usage: /research [--quick|--deep] [--steer] <question>");
 				if (!resources.skills.some((skill) => skill.name === "research")) {
 					return controller.notify("error", "The research skill is not loaded (pi/agent/skills/research); /reload after installing it");
 				}

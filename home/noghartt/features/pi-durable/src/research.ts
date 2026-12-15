@@ -708,6 +708,7 @@ async function wikipedia(query: string, count: number, context: Context): Promis
 }
 
 type OpenAlexWork = {
+	id?: string;
 	display_name?: string;
 	publication_year?: number;
 	cited_by_count?: number;
@@ -718,13 +719,24 @@ type OpenAlexWork = {
 	authorships?: { author: { display_name: string } }[];
 };
 
+/** `cites:W123` (works citing W123) or `references:W123` (works W123 cites), with or without the openalex.org prefix. */
+const OPENALEX_LINK = /^(cites|references):\s*(?:https?:\/\/openalex\.org\/)?(W\d+)$/iu;
+
 /**
- * The OpenAlex works search. Since February 2026 a request without `api_key` draws on a small free budget shared by
- * every client on the same IP address; with the key it gets the account's own daily allowance.
+ * The OpenAlex works search, or one step along the citation graph: `cites:W123` lists the works that cite W123 (forward,
+ * most cited first) and `references:W123` the works it cites (backward). Since February 2026 a request without
+ * `api_key` draws on a small free budget shared by every client on the same IP address; with the key it gets the
+ * account's own daily allowance.
  */
 export function openalexUrl(query: string, count: number, key?: string): string {
 	const url = new URL("https://api.openalex.org/works");
-	url.searchParams.set("search", query);
+	const link = OPENALEX_LINK.exec(query.trim());
+	if (link) {
+		url.searchParams.set("filter", `${link[1]!.toLowerCase() === "cites" ? "cites" : "cited_by"}:${link[2]!.toUpperCase()}`);
+		url.searchParams.set("sort", "cited_by_count:desc");
+	} else {
+		url.searchParams.set("search", query);
+	}
 	url.searchParams.set("per-page", String(count));
 	if (key !== undefined) url.searchParams.set("api_key", key);
 	return url.toString();
@@ -751,9 +763,10 @@ async function openalex(query: string, count: number, context: Context): Promise
 			const by = authors.length > 3 ? `${authors.slice(0, 3).join(", ")} et al.` : authors.join(", ");
 			const venue = work.primary_location?.source?.display_name;
 			const link = work.doi ?? work.primary_location?.landing_page_url ?? "";
+			const id = work.id?.replace(/^https:\/\/openalex\.org\//u, "");
 			return [
 				`${index + 1}. ${oneLine(work.display_name ?? "(untitled)", 200)} (${work.publication_year ?? "?"})`,
-				`   ${[by, venue, `${work.cited_by_count ?? 0} citations`].filter(Boolean).join(" · ")}`,
+				`   ${[by, venue, `${work.cited_by_count ?? 0} citations`, id].filter(Boolean).join(" · ")}`,
 				`   ${link}${work.open_access?.oa_url && work.open_access.oa_url !== link ? `\n   open access: ${work.open_access.oa_url}` : ""}`,
 			].join("\n");
 		}),
@@ -781,6 +794,7 @@ async function arxiv(query: string, count: number, context: Context): Promise<st
 				`${index + 1}. ${oneLine(field(entry, "title"), 200)} (${field(entry, "published").slice(0, 10)})`,
 				`   ${authors.length > 3 ? `${authors.slice(0, 3).join(", ")} et al.` : authors.join(", ")}`,
 				`   ${field(entry, "id")}`,
+				`   full text: ${arxivFullText(field(entry, "id"))}`,
 				`   ${oneLine(field(entry, "summary"), 400)}`,
 			].join("\n");
 		})
@@ -889,6 +903,23 @@ export function quoteCoverage(quote: string, page: string): number {
 }
 
 type Note = { claim?: string; url?: string; quote?: string };
+
+/** An arXiv abstract URL's full-text page: the HTML rendering (`/html/<id>`), which keeps tables; the abstract page has none. */
+export function arxivFullText(absUrl: string): string {
+	return absUrl.replace(/^https?:\/\/(?:export\.)?arxiv\.org\/abs\//u, "https://arxiv.org/html/");
+}
+
+const digits = (text: string) => text.replace(/(\d),(?=\d{3}\b)/gu, "$1");
+
+/**
+ * Numbers a note's claim states that its quote does not contain (thousands separators ignored): a claim that says more
+ * than its quote is a compound or paraphrased note, and the number is what readers will repeat.
+ */
+export function numbersMissingFromQuote(claim: string, quote: string): string[] {
+	const inQuote = new Set(digits(quote).match(/\d+(?:\.\d+)?/gu) ?? []);
+	const inClaim = digits(claim).match(/\d+(?:\.\d+)?/gu) ?? [];
+	return [...new Set(inClaim.filter((number) => !inQuote.has(number)))];
+}
 
 async function notesFiles(path: string): Promise<string[]> {
 	const info = await stat(path);
@@ -1053,13 +1084,16 @@ export function createResearch(defaultCwd: string): Extension {
 		name: "lookup",
 		description:
 			"Structured lookups on free sources. wikipedia: the best-matching article's summary plus the " +
-			"sources it cites (good seeds) and other matches. openalex: scholarly works with citation counts and open-access " +
-			'links. arxiv: preprints with abstracts (terms are ANDed; quote a phrase: "test selection"). hn: Hacker News ' +
-			"stories (practitioner discussion; points, comments). github: repository search by stars, or owner/repo for " +
+			"sources it cites (good seeds) and other matches. openalex: scholarly works with citation counts, open-access " +
+			"links and OpenAlex ids; `cites:W123` lists the works citing W123 (most cited first), `references:W123` the works " +
+			'it cites. arxiv: preprints with abstracts and a full-text link (terms are ANDed; quote a phrase: "test selection"). ' +
+			"hn: Hacker News stories (practitioner discussion; points, comments). github: repository search by stars, or owner/repo for " +
 			"maturity signals (stars, last push, latest release, licence).",
 		parameters: obj({
 			source: oneOf(["wikipedia", "openalex", "arxiv", "hn", "github"]),
-			query: str({ description: "Search terms, or owner/repo (or a GitHub URL) for github" }),
+			query: str({
+				description: "Search terms; for openalex also cites:W123 or references:W123; for github also owner/repo or a GitHub URL",
+			}),
 			count: opt(int({ description: "Results, 1-25 (default 8)" })),
 		}),
 		replay: "safe",
@@ -1105,8 +1139,24 @@ export function createResearch(defaultCwd: string): Extension {
 				return JSON.stringify(item);
 			});
 			await mkdir(dirname(file), { recursive: true });
+			const before = existsSync(file) ? (await readFile(file, "utf8")).split("\n").filter(Boolean).length : 0;
 			await appendFile(file, lines.map((line) => `${line}\n`).join(""));
-			return textResult(`Appended ${lines.length} notes to ${file}.`, { file, notes: lines.length });
+			const first = before + 1;
+			const last = before + lines.length;
+			const unsupported = args.notes.flatMap((item, index) => {
+				const missing = item.quote ? numbersMissingFromQuote(item.claim, item.quote) : [];
+				return missing.length > 0 ? [`- line ${first + index}: ${missing.join(", ")} not in its quote`] : [];
+			});
+			const text = [
+				`Appended ${lines.length} notes to ${file} as lines ${first === last ? first : `${first}-${last}`} (note ids ${relative(root, file)}:<line>).`,
+				...(unsupported.length > 0
+					? [
+							"Numbers in a claim must be in its quote. Append a corrected note (split it, or quote the sentence with the number):",
+							...unsupported,
+						]
+					: []),
+			].join("\n");
+			return textResult(text, { file, notes: lines.length, first, last });
 		},
 	});
 

@@ -10,6 +10,19 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: `/research` goes deep instead of wide. The old method (fixed angles, two rounds, an
+  evidence-only critic) produced cited catalogues: in its first large run 90 of 192 sources carried a single note
+  and 66 of 161 arXiv notes came from abstract pages. Now a short map is followed by a loop: the lead keeps a
+  working `draft.md` (theses with note ids and confidence, surprises, open puzzles, ideas; earlier versions kept as
+  `draft-r<n>.md`), a new `research-synthesist` agent (Opus, `read` only) brainstorms competing explanations,
+  connections, ideas and ranked threads, researchers dive one thread each (full texts, references back and
+  citations forward, disconfirming evidence, an interpretation and new questions), and `research-critic` also
+  judges depth and draft regressions. It stops when no thread would change the draft or at the round limit (one
+  dive round by default, two to four with `--deep`); `--steer` pauses for the user's picks after each synthesis.
+  The report leads with insights and keeps labelled analysis and ideas. Tools to match: `lookup openalex` walks
+  the citation graph (`cites:W123`, `references:W123`) and shows OpenAlex ids, `lookup arxiv` gives each paper's
+  HTML full-text link, and `research_note` reports the lines it appended (note ids) and warns about claims whose
+  numbers are not in their quote.
 - **home/noghartt/pi-durable**, **home/noghartt/cli**: `lookup openalex` sends `OPENALEX_API_KEY` (mapped from
   `op://Nix/OPENALEX_API_KEY/notesPlain` in `secrets-env.nix`) as `api_key`, so research runs get the account's
   own daily allowance instead of the small budget OpenAlex has shared per IP address since February 2026; without

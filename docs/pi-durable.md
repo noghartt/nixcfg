@@ -1686,8 +1686,8 @@ The feature ships its own agents (`features/pi-durable/agents/*.md`, one link pe
   same SHA, `security-reviewer` (Codex) for CI trust boundaries, secrets, authorization and data exposure.
 - Read-only: `scout` (Sonnet) for targeted questions, `explore` (a file replacing the built-in, on Sonnet instead of
   the parent's Opus) for whole-area audits, `observability` (Sonnet) for production investigation through the
-  Telepatia MCP, `gemini` for a second opinion from another model family. `researcher` (Sonnet) and
-  `research-critic` (Codex) serve `/research`.
+  Telepatia MCP, `gemini` for a second opinion from another model family. `researcher` (Sonnet),
+  `research-synthesist` (Opus, `read` only) and `research-critic` (Codex) serve `/research`.
 - `pr-babysitter` (Sonnet) runs the `pr-babysit` skill as a background subagent: CI, conflicts, a stack brought up to
   date bottom-up, review comments, replies drafted and never posted.
 
