@@ -10,6 +10,11 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: technical work is never delegated below Opus 5.5 at medium. A subagent or swarm
+  member that would run on Sonnet or Haiku (its agent's model or its parent's) runs on Opus 5.5 instead, unless its
+  agent says `light: true` (simple lookups and decisions); main's and the coordinator's guides say so. `scout` and
+  `researcher` stay on Sonnet as light agents; `explore`, `observability` and `pr-babysitter` move to Opus, and
+  `sonnet-worker` becomes `spec-worker` (Opus at medium).
 - **home/noghartt/pi-durable**: `/research` goes deep instead of wide. The old method (fixed angles, two rounds, an
   evidence-only critic) produced cited catalogues: in its first large run 90 of 192 sources carried a single note
   and 66 of 161 arXiv notes came from abstract pages. Now a short map is followed by a loop: the lead keeps a

@@ -742,7 +742,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		context: Context,
 	) {
 		const name = args.name?.trim() || profile.name;
-		const model = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, parseThinking(args.thinking));
+		const model = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, parseThinking(args.thinking), profile.light);
 		const { prompt: task, cwd, allowWrites, worktree } = await prepareAgy(
 			profile,
 			args.task,
@@ -839,7 +839,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		createdBy: TaskId | undefined,
 		context: Context,
 	): Promise<{ task: TaskId; model: string; worktree?: WorktreeInfo }> {
-		const model = agySubagentModel(agent.model?.trim() || AGY_DEFAULT_MODEL, thinking);
+		const model = agySubagentModel(agent.model?.trim() || AGY_DEFAULT_MODEL, thinking, agent.light);
 		const input: AgyBackgroundInput = {
 			name,
 			agent: agent.name,
@@ -1174,7 +1174,9 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					"Each subagent runs at its own thinking level " +
 					"(the agent's, shown above, else yours; never below medium): set thinking per task when the agent's level " +
 					"does not fit it, medium for lookups and mechanical edits, high for design, debugging and reviews, xhigh " +
-					"only for the hardest reasoning.",
+					"only for the hardest reasoning. Technical work (code, reviews, debugging, audits, infrastructure) runs on " +
+					"Opus 5.5 or stronger: an agent on Sonnet or Haiku is moved to Opus 5.5 unless it is marked light, and light " +
+					"agents are for simple tasks only (targeted lookups, web research, yes/no decisions).",
 			),
 		],
 	});

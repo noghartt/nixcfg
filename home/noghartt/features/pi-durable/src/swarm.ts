@@ -64,7 +64,7 @@ Start it:
 
 Pick each member's model:
 - Every member runs on its agent's model; the agents list names them. general copies your own model, the dearest choice when you run on a large one: give it only parts that need your level of judgment.
-- Match the model to the part: a fast, cheap implementer for well-specified, mechanical edits, tests and small fixes; a strong one for design, tricky bugs and anything that needs judgment; a read-only scout for searching code and answering questions. A swarm of cheap workers judged by you is the point.
+- Match the model to the part: Opus 5.5 at medium thinking (or another family at that level) for well-specified, mechanical edits, tests and small fixes; high or xhigh, or a stronger model, for design, tricky bugs and anything that needs judgment; a light read-only scout for targeted lookups. Technical work never runs below Opus 5.5: a member on Sonnet or Haiku is moved to Opus 5.5 unless its agent is marked light, and light agents get only simple lookups and decisions.
 - Set thinking per member when the agent's level does not fit the part: medium (the floor: no member runs below it) for mechanical edits and lookups, high or xhigh for hard reasoning and reviews. On an Antigravity member it picks the model's -medium, -high or -xhigh variant.
 - Mix model families. A verifier on another family than the author it checks catches more (an OpenAI reviewer for a Claude author, and the other way round). When the right approach is unclear, let two families attempt it side by side and keep the better result.
 - Antigravity agents (Gemini through agy) join as members too. They have no conversation: a post that mentions one runs agy with every post it has not seen, and agy's answer is posted as its reply, so brief them self-contained. Read-only ones suit second opinions and web or browser research; writing ones work only in their own worktree.
@@ -718,7 +718,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		}
 		const profile = host.agents.get(args.agent.trim());
 		const agy = profile.runner === "antigravity";
-		const agyModel = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, args.thinking);
+		const agyModel = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, args.thinking, profile.light);
 		// Members hand work over through local branches the coordinator merges, so a sandbox agent joins in a worktree.
 		const isolation =
 			args.workspace === "worktree" || (args.workspace === undefined && profile.isolation.startsWith("sandbox"))

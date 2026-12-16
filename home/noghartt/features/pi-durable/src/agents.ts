@@ -36,6 +36,7 @@ import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
  *   isolation: worktree                  # its own git worktree and branch; default none
  *                                        # sandbox[:kind]: its own sbx sandbox VM; keepSandbox: true keeps it
  *   maxTurns: 40
+ *   light: true                          # simple lookups and decisions: may run below the model floor
  *   ---
  *   You review changes. ...
  *
@@ -60,6 +61,8 @@ export interface AgentDefinition {
 	readonly runner: "pi" | "antigravity";
 	/** Antigravity only: agy may write files; needs `isolation: worktree`. */
 	readonly allowWrites?: boolean;
+	/** Simple tasks (lookups, decisions) only: may run on a model below MIN_TECHNICAL_MODEL. */
+	readonly light?: boolean;
 	readonly instructions: string;
 	/** The file it came from, or "built-in". */
 	readonly source: string;
@@ -79,6 +82,20 @@ export function subagentFloor(level: ModelThinkingLevel): ModelThinkingLevel {
 	return LEVELS.indexOf(level) < LEVELS.indexOf(MIN_SUBAGENT_THINKING) ? MIN_SUBAGENT_THINKING : level;
 }
 
+/**
+ * The least model technical work is delegated to: a subagent or swarm member that would run on a light model (Sonnet,
+ * Haiku) runs on this instead, unless its agent is `light: true`, kept for simple lookups and decisions. Delegated
+ * technical work is read only once it is done, so a weaker model's misses cost more than its tokens save.
+ */
+export const MIN_TECHNICAL_MODEL: ModelRef = { provider: "anthropic", modelId: "claude-opus-5-5" };
+
+const LIGHT_MODEL = /(?<![a-z])(sonnet|haiku)(?![a-z])/u;
+
+/** Whether a model is below the technical floor: an Anthropic Sonnet or Haiku, on any provider. */
+export function isLightModel(modelId: string): boolean {
+	return LIGHT_MODEL.test(modelId.toLowerCase());
+}
+
 const AGY_LEVEL = /-(low|medium|high|xhigh)$/u;
 
 /**
@@ -96,9 +113,11 @@ export function agyModelFor(model: string, thinking: ModelThinkingLevel | undefi
  * The agy model an Antigravity subagent or swarm member runs: the asked level picks the model's variant, and none goes
  * below MIN_SUBAGENT_THINKING (an agent written as -low runs -medium).
  */
-export function agySubagentModel(model: string, thinking: ModelThinkingLevel | undefined): string {
-	if (thinking !== undefined) return agyModelFor(model, subagentFloor(thinking));
-	return model.endsWith("-low") ? agyModelFor(model, MIN_SUBAGENT_THINKING) : model;
+export function agySubagentModel(model: string, thinking: ModelThinkingLevel | undefined, light = false): string {
+	// agy's Claude models are named claude-<family>-<version>-<level>: a light one is lifted to the floor's family.
+	const floored = light ? model : model.replace(/^claude-(sonnet|haiku)-\d+(-\d+)?/u, "claude-opus-5-5");
+	if (thinking !== undefined) return agyModelFor(floored, subagentFloor(thinking));
+	return floored.endsWith("-low") ? agyModelFor(floored, MIN_SUBAGENT_THINKING) : floored;
 }
 
 /** A thinking level a tool call asked for; an unknown one fails the call. */
@@ -205,6 +224,7 @@ function readAgent(path: string): AgentDefinition | string {
 	if (runner === "antigravity" && parseIsolation(isolation).mode === "sandbox") {
 		return `${path}: runner antigravity cannot use sandbox isolation`;
 	}
+	const light = booleanField(meta, "light");
 	const allowWrites = booleanField(meta, "allowWrites");
 	if (allowWrites === true && (runner !== "antigravity" || isolation !== "worktree")) {
 		return `${path}: allowWrites needs runner antigravity and isolation worktree`;
@@ -230,6 +250,7 @@ function readAgent(path: string): AgentDefinition | string {
 		...(maxTurns === undefined ? {} : { maxTurns: maxTurns as number }),
 		runner,
 		...(allowWrites === undefined ? {} : { allowWrites }),
+		...(light === true ? { light } : {}),
 		instructions: parsed.body.trim(),
 		source: path,
 	};
@@ -352,7 +373,8 @@ export class Agents {
 
 	/**
 	 * A subagent's model and thinking level: the agent's model (else its parent's); the level the task asked for, else
-	 * the agent's, else its parent's, raised to MIN_SUBAGENT_THINKING and fitted to what the model supports.
+	 * the agent's, else its parent's, raised to MIN_SUBAGENT_THINKING and fitted to what the model supports. A light
+	 * model (its own or the parent's) is replaced by MIN_TECHNICAL_MODEL unless the agent is `light`.
 	 */
 	subagentModel(
 		agent: AgentDefinition,
@@ -361,11 +383,20 @@ export class Agents {
 	): { model?: ModelRef; thinkingLevel: ModelThinkingLevel } {
 		const resolved = this.resolveModel(agent);
 		const level = subagentFloor(asked ?? resolved.thinkingLevel ?? parent.thinkingLevel ?? MIN_SUBAGENT_THINKING);
-		const ref = resolved.model ?? parent.model;
+		const own = resolved.model ?? parent.model;
+		const floored = own !== undefined && agent.light !== true && isLightModel(own.modelId);
+		const ref = floored ? MIN_TECHNICAL_MODEL : own;
 		// Optional: tests make registries without a model runtime, whose levels then go unclamped.
 		const model = ref === undefined ? undefined : this.#models?.getModel(ref.provider, ref.modelId);
+		if (floored && this.#models !== undefined && model === undefined) {
+			throw new Error(
+				`Agent ${agent.name} would run technical work on ${own.provider}/${own.modelId}, below the floor ` +
+					`${ref!.provider}/${ref!.modelId}, which is not available: sign in to it, or use a light agent for a simple task`,
+			);
+		}
+		const chosen = floored ? ref : resolved.model;
 		return {
-			...(resolved.model === undefined ? {} : { model: resolved.model }),
+			...(chosen === undefined ? {} : { model: chosen }),
 			thinkingLevel: model === undefined ? level : clampThinkingLevel(model, level),
 		};
 	}
@@ -381,6 +412,7 @@ export class Agents {
 					!agy && agent.thinking !== undefined ? `thinking ${agent.thinking}` : undefined,
 					...(agy ? [] : capabilityTraits(agent)),
 					agy ? (agent.allowWrites === true ? "may write files" : "read-only") : undefined,
+					agent.light === true ? "light: simple tasks only" : undefined,
 					agy ? "runs agy once, foreground or background, and takes no messages; joins swarms" : undefined,
 					agent.isolation === "worktree" ? "own git worktree" : undefined,
 					agent.isolation.startsWith("sandbox")

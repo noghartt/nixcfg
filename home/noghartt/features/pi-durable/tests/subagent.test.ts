@@ -5,7 +5,7 @@
 // per side; no network.
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,7 +30,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { Agents, agySubagentModel, parseThinking, subagentFloor } from "./agents.ts";
+import { Agents, agySubagentModel, isLightModel, MIN_TECHNICAL_MODEL, parseThinking, subagentFloor } from "./agents.ts";
 import { createCapabilities } from "./capabilities.ts";
 import { SessionCodemode } from "./codemode.ts";
 import type { Host } from "./host.ts";
@@ -649,6 +649,27 @@ test("subagent thinking: never below medium; agy variants follow it; unknown lev
 	assert.equal(agySubagentModel("gemini-4-neon-low", undefined), "gemini-4-neon-medium");
 	assert.equal(agySubagentModel("gemini-4-neon-high", "low"), "gemini-4-neon-medium");
 	assert.equal(agySubagentModel("claude-opus-5-5-medium", "xhigh"), "claude-opus-5-5-high");
+	assert.equal(agySubagentModel("claude-sonnet-5-5-high", undefined), "claude-opus-5-5-high", "technical work on Opus");
+	assert.equal(agySubagentModel("claude-sonnet-5-5-low", undefined), "claude-opus-5-5-medium");
+	assert.equal(agySubagentModel("claude-sonnet-5-5-low", undefined, true), "claude-sonnet-5-5-medium", "a light agent");
+});
+
+test("technical work never runs below Opus 5.5: Sonnet and Haiku only for light agents", () => {
+	assert.ok(isLightModel("claude-sonnet-5-5") && isLightModel("anthropic.claude-haiku-4-5-v1") && isLightModel("Claude-Sonnet-4"));
+	assert.ok(!isLightModel("claude-opus-5-5") && !isLightModel("gpt-6.3-astra") && !isLightModel("gemini-4-neon-high"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-durable-light-"));
+	mkdirSync(join(dir, "agents"));
+	writeFileSync(join(dir, "agents", "lookup.md"), "---\nname: lookup\ndescription: lookups\nlight: true\n---\nAnswer with it.\n");
+	const agents = new Agents({ agentDir: dir, cwd: dir, trusted: false }, undefined as never);
+	const sonnet = { model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, thinkingLevel: "low" as const };
+	assert.deepEqual(agents.subagentModel(agents.get("general"), undefined, sonnet), {
+		model: MIN_TECHNICAL_MODEL,
+		thinkingLevel: "medium",
+	});
+	assert.deepEqual(agents.subagentModel(agents.get("lookup"), undefined, sonnet), { thinkingLevel: "medium" }, "keeps its parent's");
+	assert.match(agents.describe(), /- lookup: lookups \(light: simple tasks only\)/u);
+	const opus = { model: { provider: "openai-codex", modelId: "gpt-6.3-astra" } };
+	assert.deepEqual(agents.subagentModel(agents.get("worker"), "high", opus), { thinkingLevel: "high" });
 });
 
 test("a subagent runs at the level its task asks, else its parent's, never below medium", async () => {

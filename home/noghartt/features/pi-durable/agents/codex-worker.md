@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Implementation on Codex (GPT-5.6 Sol) - for an alternative attempt or when asked for Codex; prefer sonnet-worker or opus-worker otherwise
+description: Implementation on Codex (GPT-5.6 Sol) - for an alternative attempt or when asked for Codex; prefer spec-worker or opus-worker otherwise
 model: openai-codex/gpt-5.6-sol
 thinking: high
 isolation: worktree

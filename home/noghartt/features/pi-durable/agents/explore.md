@@ -1,8 +1,8 @@
 ---
 name: explore
-description: Read-only area audit on Sonnet - maps a whole area (a pipeline, a service, a PR stack) into a structured report with evidence and ranked findings; never edits. Use scout for a targeted question
-model: anthropic/claude-sonnet-5-5
-thinking: high
+description: Read-only area audit on Opus - maps a whole area (a pipeline, a service, a PR stack) into a structured report with evidence and ranked findings; never edits. Use scout for a targeted question
+model: anthropic/claude-opus-5-5
+thinking: medium
 tools: read, bash, codemode, tool_search
 # Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly

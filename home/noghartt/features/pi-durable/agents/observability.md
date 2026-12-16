@@ -1,7 +1,7 @@
 ---
 name: observability
-description: Read-only production investigation on Sonnet - Datadog logs, traces and RUM, Langfuse, Kubernetes and Flux state, deploys, LaunchDarkly and PostHog through the Telepatia MCP, tied back to the code; changes nothing
-model: anthropic/claude-sonnet-5-5
+description: Read-only production investigation on Opus - Datadog logs, traces and RUM, Langfuse, Kubernetes and Flux state, deploys, LaunchDarkly and PostHog through the Telepatia MCP, tied back to the code; changes nothing
+model: anthropic/claude-opus-5-5
 thinking: high
 tools: read, bash, codemode, tool_search
 # The gateway marks only its analytics tools (bar execute_sql) readOnlyHint, so `mcp: readonly` keeps no Datadog or

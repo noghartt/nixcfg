@@ -3,6 +3,8 @@ name: researcher
 description: Deep-research worker on Sonnet - maps one angle of a question, or dives deep into one thread (full texts, followed references, counter-evidence), on the web, papers and forums; writes sourced notes; never edits code
 model: anthropic/claude-sonnet-5-5
 thinking: medium
+# Below the Opus floor for technical work on purpose: web reading and sourced notes, judged by Opus and Codex.
+light: true
 tools: web_search, web_fetch, lookup, research_note, codemode, tool_search
 # Only MCP tools a server marks readOnlyHint or mcp.json's readOnlyTools lists (reached through codemode or tool_search too); its profile decides the servers (docs/pi-durable.md)
 mcp: readonly

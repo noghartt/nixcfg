@@ -1215,8 +1215,10 @@ guide says how to pick one:
 
 - `general` copies the coordinator's model; the guide names that model, and keeps `general` for parts
   that need it.
-- Mechanical, well-specified parts go to cheap, fast implementers, judgment calls to strong ones, and
-  reading to read-only scouts.
+- Mechanical, well-specified parts go to Opus 5.5 at medium (or another family at that level), judgment
+  calls to stronger levels or models, and targeted lookups to light read-only scouts. Technical work never
+  runs below Opus 5.5 (see Subagent models): a member on Sonnet or Haiku is moved to Opus unless its agent
+  is light.
 - Model families are mixed: a verifier runs on a different family from the author it checks, and an
   unclear approach can be tried on two families side by side.
 - `add`'s `thinking` replaces the agent's thinking level for those members: medium for mechanical
@@ -1228,7 +1230,7 @@ guide says how to pick one:
 Models show as `provider/model:thinking` in `add`'s result, `swarm status`, the board and the
 coordinator's guide.
 
-A Fable coordinator can therefore run Sonnet and Codex authors, Opus and Codex reviewers, and Gemini
+A Fable coordinator can therefore run Opus and Codex authors, Opus and Codex reviewers, and Gemini
 members.
 
 The swarm's tools are deferred: only the coordinator (configured by `/swarm`) and the members (when
@@ -1629,8 +1631,18 @@ task, `swarm add`), else the agent's `thinking` (or its `model`'s `:level`), els
 `MIN_SUBAGENT_THINKING` (medium) and clamped to what the child's model supports (a non-reasoning model stays off).
 The floor is there because a delegated answer is read only once it comes back, so a shallow pass costs more in wrong
 answers than it saves; an unknown `thinking` fails the call before anything is made. The shipped agents set their
-level by role: scouts, researchers, Sonnet implementers and the PR babysitter run at medium, Opus and Codex workers,
-reviewers, `explore` and `observability` at high; `general` keeps its parent's level (at least medium). The agent
+level by role: scouts, researchers, `spec-worker`, `explore` and the PR babysitter run at medium, Opus and Codex
+workers, reviewers and `observability` at high; `general` keeps its parent's level (at least medium).
+
+**Subagent models** (`subagentModel` and `agySubagentModel` in `src/agents.ts`): technical work is never delegated
+below Opus 5.5 at medium (`MIN_TECHNICAL_MODEL`). A subagent or swarm member whose model (its agent's, else its
+parent's) is an Anthropic Sonnet or Haiku (`isLightModel`, any provider) runs on `anthropic/claude-opus-5-5` instead,
+unless its agent says `light: true`; on an Antigravity agent `claude-sonnet-*`/`claude-haiku-*` becomes
+`claude-opus-5-5` at the same level variant. If Opus 5.5 is not available the call fails rather than run below it.
+Light agents are for simple tasks only (targeted lookups, web reading, decisions); the shipped ones are `scout` and
+`researcher`, and the agent list marks them `light: simple tasks only`. Main's and the swarm coordinator's guides say
+the same, so the floor is a backstop, not the plan. Evaluators and classifiers (`/goal`'s evaluator, `models.classify`)
+are decisions and are not subagents, so they keep their own models. The agent
 list in main's prompt shows each agent's level. On an Antigravity agent `thinking` picks the agy model's variant
 (`agySubagentModel`): an asked level replaces the agent's suffix, and a model written as `-low` runs as `-medium`.
 
@@ -1679,16 +1691,16 @@ neither goal nor queue, a stopped run that changed something keeping its worktre
 The feature ships its own agents (`features/pi-durable/agents/*.md`, one link per file into
 `<agent dir>/agents/`, so hand-added files beside them survive):
 
-- Implementation: `sonnet-worker` first for fully specified work (a findings list, ports, tests, pure modules),
+- Implementation: `spec-worker` (Opus at medium) first for fully specified work (a findings list, ports, tests, pure modules),
   `opus-worker` for work that needs judgment (new designs, root causes, security-sensitive changes), `codex-worker`
   (GPT-5.6 Sol) and `gemini-worker` (Gemini 4 Neon through Antigravity) for alternative attempts.
 - Review: `opus-reviewer` as the first pass, `codex-reviewer` (GPT-6.3 Astra) as the stricter second opinion on the
   same SHA, `security-reviewer` (Codex) for CI trust boundaries, secrets, authorization and data exposure.
-- Read-only: `scout` (Sonnet) for targeted questions, `explore` (a file replacing the built-in, on Sonnet instead of
-  the parent's Opus) for whole-area audits, `observability` (Sonnet) for production investigation through the
-  Telepatia MCP, `gemini` for a second opinion from another model family. `researcher` (Sonnet),
+- Read-only: `scout` (Sonnet, light) for targeted lookups, `explore` (a file replacing the built-in, on Opus at
+  medium) for whole-area audits, `observability` (Opus) for production investigation through the
+  Telepatia MCP, `gemini` for a second opinion from another model family. `researcher` (Sonnet, light),
   `research-synthesist` (Opus, `read` only) and `research-critic` (Codex) serve `/research`.
-- `pr-babysitter` (Sonnet) runs the `pr-babysit` skill as a background subagent: CI, conflicts, a stack brought up to
+- `pr-babysitter` (Opus at medium) runs the `pr-babysit` skill as a background subagent: CI, conflicts, a stack brought up to
   date bottom-up, review comments, replies drafted and never posted.
 
 The read-only ones and the researchers list `codemode, tool_search` among their tools, which is how they reach

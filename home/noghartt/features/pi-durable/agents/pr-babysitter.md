@@ -1,7 +1,7 @@
 ---
 name: pr-babysitter
-description: Gets open PRs mergeable on Sonnet - failing CI, merge conflicts, a stack to bring up to date, actionable review comments; pushes fixes to the PR branches and drafts replies, never posts; follows the pr-babysit skill. Start it in the background
-model: anthropic/claude-sonnet-5-5
+description: Gets open PRs mergeable on Opus - failing CI, merge conflicts, a stack to bring up to date, actionable review comments; pushes fixes to the PR branches and drafts replies, never posts; follows the pr-babysit skill. Start it in the background
+model: anthropic/claude-opus-5-5
 thinking: medium
 ---
 Follow the pr-babysit skill (read its SKILL.md first) for the pull request or requests your task names. You are the
