@@ -25,8 +25,11 @@ Non-goals: Zotero or Obsidian sync, a hosted UI, a crawler.
 ## The run
 
 `/research [--quick|--deep] [--steer] <question>` is a built-in command that submits `/skill:research <question>`,
-so the conversation receives the skill as a collapsed card and becomes the lead. `/skill:research` works the same.
-The skill (`skills/research/SKILL.md`, linked to `pi/agent/skills/research`) holds the method:
+so the conversation receives the skill as a collapsed card and becomes the lead. The skill
+(`skills/research/SKILL.md`, linked to `pi/agent/skills/research`) holds the method. `/research` always expands
+that file, also in a repo whose own `research` skill (`.agents/skills/research`, `.pi/skills/research`) takes the
+name, as pi lets a trusted project's skill do; `/skill:research` and the model's skill list follow pi's order, so
+there they mean the repo's skill. The method:
 
 1. **Scope and shape.** At most three questions, only when the answer changes the plan; otherwise state
    assumptions. Classify the question (lookup: one researcher and a short answer; depth-first; breadth-first) and

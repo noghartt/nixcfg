@@ -203,8 +203,10 @@ This is the part that does not exist elsewhere.
   agent therefore does not have to remember to call `chat`. Streaming deltas can follow later.
   To verify: the Durable hook for "run that consumed request X finished".
 - **TUI.**
-  - `/artifacts` lists the session's linked artifacts with pending comments and opens one in the
-    browser (reusing `openBrowser` from `trace-server.ts`).
+  - `/artifacts` lists every artifact on the server (any session's, newest change first, with
+    session, open comments and age) in a filterable picker and opens the chosen one, or the index,
+    in the browser signed in (reusing `openBrowser` from `trace-server.ts`); `/artifacts <slug>`
+    opens one directly, with slug completion.
   - Status shows an `artifacts: 2 waiting` badge.
 
 ### Closed sessions

@@ -78,7 +78,7 @@ import { Hooks, stripPromptContext } from "./hooks.ts";
 import { readCodemodeSetting, SessionCodemode } from "./codemode.ts";
 import { McpServers } from "./mcp.ts";
 import { createMessaging, expandReferences, startInbox } from "./messaging.ts";
-import { type Artifacts, createArtifacts, readArtifactsConfig } from "./artifacts.ts";
+import { type ArtifactListing, type Artifacts, createArtifacts, readArtifactsConfig } from "./artifacts.ts";
 import { createResearch } from "./research.ts";
 import { agentProfile, Agents, switchedProfile } from "./agents.ts";
 import {
@@ -148,6 +148,8 @@ const context = BACKGROUND_CONTEXT;
  * A local SQLite session stays small enough for that.
  */
 const WHOLE_TRANSCRIPT: ConversationWindow = { min: 1_000_000, max: 1_000_000 };
+const ARTIFACTS_OFF =
+	"Artifacts are off: no agent token (ARTIFACTS_TOKEN_FILE, ~/.config/artifacts/client.json, or the token a local server wrote); see docs/artifacts.md";
 
 /** Start a watch and forward each new value; Durable's watches never send failed calls. */
 function follow<T>(
@@ -346,8 +348,13 @@ export interface DurableController {
 	sandboxKinds(): readonly string[];
 	/** The URL of this session's trace viewer (/trace), started on first use. */
 	trace(): Promise<string>;
-	/** `/artifacts`: "" lists this session's linked artifacts, a slug or ID opens one in the browser; a notice when off. */
+	/** `/artifacts <slug>`: a slug or ID opens one in the browser, "" the index of every artifact; a notice when off. */
 	artifacts(argument: string): Promise<void>;
+	/**
+	 * Every artifact on the server for `/artifacts` to pick from; undefined when off or unreachable, with a notice unless
+	 * `quiet` (completions, asked at every keystroke).
+	 */
+	artifactList(quiet?: boolean): Promise<ArtifactListing[] | undefined>;
 	/** /goal: "" shows it, a clear word (`CLEAR_WORDS`) clears it, anything else sets it and starts work on it. */
 	goal(argument: string): Promise<void>;
 	/** /queue: "" lists it, `clear`, `drop <n>`, `run`, anything else queues a prompt. */
@@ -365,7 +372,10 @@ export interface DurableController {
 	setProfile(name: string): Promise<void>;
 	/** Start a background subagent of the shown conversation with an agent (`/agents spawn`); its answer comes back here. */
 	spawnAgent(agent: string, task: string): Promise<void>;
-	/** `/research`: the research skill, which the profile must allow along with the command. */
+	/**
+	 * `/research`: pi-durable's research skill (also where a project's own `research` skill wins `/skill:research`), which
+	 * the profile must allow along with the command.
+	 */
 	research(args: string): Promise<void>;
 	/**
 	 * `!command` / `!!command` in the shown conversation's environment, recorded as an entry when it ends. Not queued
@@ -1410,9 +1420,10 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			}
 			// The first prompt waits briefly for MCP servers still connecting, so their tools are in its request.
 			await awaitWithContext(servers.beforePrompt(), within);
+			// A feature command's `/skill:<name>` is the feature's own skill, never a project skill of the same name.
 			return REFERENCE_HINT.test(text)
-				? await awaitWithContext(expandReferences(resources.expandInput(text), host), within)
-				: resources.expandInput(text);
+				? await awaitWithContext(expandReferences(resources.expandInput(text, checked), host), within)
+				: resources.expandInput(text, checked);
 		};
 		const countMessage = async (text: string): Promise<void> => {
 			const known = await readMeta(location.directory);
@@ -1848,14 +1859,26 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					if (!allowsCommand(profile, "research") || !allowsSkill(profile, "research")) {
 						throw new Error(`/research is not in profile ${profile.name} (it needs the command and the research skill)`);
 					}
+					if (resources.featureSkill("research") === undefined) {
+						throw new Error("The research skill is not installed or is disabled (pi/agent/skills/research); /reload after fixing it");
+					}
 					await prompt(current, `/skill:research ${args}`, "steer", undefined, true);
 				}).then(() => {}),
+			artifactList: async (quiet = false) => {
+				if (artifacts === undefined) {
+					if (!quiet) notice("info", ARTIFACTS_OFF);
+					return undefined;
+				}
+				try {
+					return await artifacts.list();
+				} catch (error) {
+					if (!quiet) fail(error);
+					return undefined;
+				}
+			},
 			artifacts: async (argument) => {
 				if (artifacts === undefined) {
-					notice(
-						"info",
-						"Artifacts are off: no agent token (ARTIFACTS_TOKEN_FILE, ~/.config/artifacts/client.json, or the token a local server wrote); see docs/artifacts.md",
-					);
+					notice("info", ARTIFACTS_OFF);
 					return;
 				}
 				try {

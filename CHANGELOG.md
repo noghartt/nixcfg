@@ -10,6 +10,10 @@ whenever it feels like a checkpoint.
 
 ### Changed
 
+- **home/noghartt/pi-durable**: `/artifacts` lists every artifact on the server, not only this session's, in a
+  filterable picker (title, kind and version, slug, which session, open comments, age); Enter opens the chosen one
+  in the browser signed in, the last item the server's index. `/artifacts <slug>` completes slugs and titles, so an
+  artifact from a closed session is easy to find and open again.
 - **home/noghartt/pi-durable**: technical work is never delegated below Opus 5.5 at medium. A subagent or swarm
   member that would run on Sonnet or Haiku (its agent's model or its parent's) runs on Opus 5.5 instead, unless its
   agent says `light: true` (simple lookups and decisions); main's and the coordinator's guides say so. `scout` and
@@ -330,6 +334,10 @@ whenever it feels like a checkpoint.
 
 ### Fixed
 
+- **home/noghartt/pi-durable**: `/research` runs pi-durable's own research skill in a repo that has a skill of
+  the same name (`.agents/skills/research`), which pi lets win the name; before, the repo's skill ran instead.
+  `/skill:research` still means the repo's there. The artifacts prompt section names the artifacts skill by path
+  for the same reason.
 - **home/noghartt/artifacts**, **home/noghartt/pi-durable**: footnotes in docs link both ways. `[^n]` jumps to its
   `[^n]: ...` definition, which renders in place (so a reading list keeps its tier headings) with ↩ links back to
   each citation; the view scrolls and flashes the target instead of opening a new tab. The research skill now cites

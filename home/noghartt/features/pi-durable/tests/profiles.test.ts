@@ -6,7 +6,7 @@
 // entry; and through openDurable: --profile, a refused skill command, /profiles use, and --agent.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1010,4 +1010,29 @@ test("--profile and --agent parse beside the other flags", async () => {
 	});
 	assert.deepEqual(parseMainArgs(["--profile"]), { kind: "error", message: "--profile needs a name" });
 	assert.deepEqual(parseMainArgs(["--agent="]), { kind: "error", message: "--agent needs a name" });
+});
+
+test("/research's skill is pi-durable's own even where a project skill of the same name wins /skill:research", async () => {
+	const shipped = join(AGENT_DIR, "skills", "research");
+	write(join(shipped, "SKILL.md"), "---\nname: research\ndescription: pi-durable's research method\n---\nDurable method.\n");
+	try {
+		const project = mkdtempSync(join(tmpdir(), "pi-durable-profiles-research-"));
+		mkdirSync(join(project, ".git"));
+		write(join(project, ".agents", "skills", "research", "SKILL.md"), "---\nname: research\ndescription: The repo's own\n---\nRepo method.\n");
+		const resources = await PiResources.load(project);
+		await resources.trust();
+		const listed = resources.skills.find((skill) => skill.name === "research");
+		assert.match(listed!.filePath, /\.agents\/skills\/research\/SKILL\.md$/u, "pi's order: the project's skill takes the name");
+		assert.match(resources.expandInput("/skill:research q"), /Repo method\./u, "/skill:research is the project's");
+		const feature = resources.expandInput("/skill:research what is X?", true);
+		assert.match(feature, /^<skill name="research" location="[^"]*pi-durable-profiles-agent-[^"]*\/skills\/research\/SKILL\.md">/u);
+		assert.match(feature, /Durable method\.\n<\/skill>\n\nwhat is X\?$/u, "/research runs pi-durable's");
+		assert.doesNotMatch(feature, /Repo method/u);
+
+		const plain = await PiResources.load(mkdtempSync(join(tmpdir(), "pi-durable-profiles-plain-")));
+		assert.equal(plain.featureSkill("research")?.filePath, plain.skills.find((skill) => skill.name === "research")?.filePath, "no namesake: the same skill");
+		assert.equal(plain.featureSkill("missing"), undefined);
+	} finally {
+		rmSync(shipped, { recursive: true, force: true });
+	}
 });

@@ -62,6 +62,7 @@ import { getEditorTheme, theme } from "#pi/modes/interactive/theme/theme.js";
 import { McpManagerView } from "#pi/extensions/mcp/ui.js";
 import { InteractiveThemeController } from "#pi/modes/interactive/theme/theme-controller.js";
 import { ReferenceAutocomplete, type ReferenceSources } from "./completions.ts";
+import { artifactCompletions, artifactItems, type ArtifactListing } from "./artifacts.ts";
 import { inRex, openFollower, openInRex, piDurableBinary, type RexPlacement, RexStatus, takeHandoff, writeHandoff } from "./rex.ts";
 import { PeekComponent } from "./peek.ts";
 import { CLEAR_WORDS, formatDuration } from "./goals.ts";
@@ -1477,6 +1478,42 @@ export async function runDurableTui(
 		);
 	};
 
+	// Completions read the list once per popup, not at every keystroke: a read in flight is shared (a slow server gets
+	// one request, not one per key), and a finished one is reused for 3 seconds after it settled.
+	let artifactsRead: { settled: number | undefined; list: Promise<ArtifactListing[] | undefined> } | undefined;
+	const artifactListing = (): Promise<ArtifactListing[] | undefined> => {
+		const read = artifactsRead;
+		if (read === undefined || (read.settled !== undefined && Date.now() - read.settled > 3000)) {
+			const next: NonNullable<typeof artifactsRead> = { settled: undefined, list: controller.artifactList(true) };
+			void next.list.finally(() => (next.settled = Date.now()));
+			artifactsRead = next;
+		}
+		return artifactsRead!.list;
+	};
+
+	/** `/artifacts`: every artifact on the server (type to filter), the chosen one opened in the browser, signed in. */
+	const showArtifacts = async (): Promise<void> => {
+		const listings = await controller.artifactList();
+		if (listings === undefined) return;
+		const index = "\u0000index";
+		view.mount(
+			new ListSelector(
+				listings.length === 0
+					? "No artifacts yet: the artifact tool publishes one"
+					: `Artifacts (${listings.length}), newest change first: Enter opens one in the browser`,
+				[
+					...artifactItems(listings),
+					{ value: index, label: "All artifacts in the browser", description: "the server's index page" },
+				],
+				(value) => {
+					view.restoreEditor();
+					void controller.artifacts(value === index ? "" : value);
+				},
+				() => view.restoreEditor(),
+			),
+		);
+	};
+
 	const showSessions = (): void => {
 		const snapshot = source.current();
 		const selector = new SessionSelectorComponent(
@@ -1616,8 +1653,9 @@ export async function runDurableTui(
 		{ name: "trace", description: "Open a live web trace of this session: agents, subagents, swarms, tasks on a timeline" },
 		{
 			name: "artifacts",
-			description: "Artifacts linked to this session on the artifacts server; a slug opens one in the browser",
+			description: "Every artifact on the artifacts server, to open one again in the browser; a slug opens it directly",
 			argumentHint: "[slug]",
+			getArgumentCompletions: async (prefix) => artifactCompletions(prefix, (await artifactListing()) ?? []),
 		},
 		{
 			name: "login",
@@ -1775,7 +1813,7 @@ export async function runDurableTui(
 					)
 					.catch((error: unknown) => controller.notify("error", `Trace failed: ${error instanceof Error ? error.message : String(error)}`));
 			case "artifacts":
-				return void controller.artifacts(args);
+				return args ? void controller.artifacts(args) : void showArtifacts();
 			case "login":
 				return loginCommand(args);
 			case "accounts":
@@ -1786,8 +1824,9 @@ export async function runDurableTui(
 				return swarmCommand(args);
 			case "research":
 				if (!args) return controller.notify("info", "Usage: /research [--quick|--deep] [--steer] <question>");
-				if (!resources.skills.some((skill) => skill.name === "research")) {
-					return controller.notify("error", "The research skill is not loaded (pi/agent/skills/research); /reload after installing it");
+				// pi-durable's own skill, even where a project's `research` skill takes the name (docs/deep-research.md).
+				if (resources.featureSkill("research") === undefined) {
+					return controller.notify("error", "The research skill is not installed or is disabled (pi/agent/skills/research); /reload after fixing it");
 				}
 				return void controller.research(args);
 			case "sandbox":

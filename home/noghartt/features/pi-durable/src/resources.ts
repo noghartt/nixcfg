@@ -1,8 +1,20 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DefaultResourceLoader, getAgentDir, type Skill, SettingsManager, stripFrontmatter } from "#pi/index.js";
 import { expandPromptTemplate, type PromptTemplate } from "#pi/core/prompt-templates.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "#pi/core/trust-manager.js";
+
+/** What expanding a skill needs: a loaded skill, or a feature's own one that a namesake shadows. */
+export type FeatureSkill = Pick<Skill, "name" | "filePath" | "baseDir">;
+
+/** A path with its links resolved, so a Home Manager link and its store target compare equal. */
+function canonical(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+}
 
 /**
  * pi's resources for one directory, loaded by pi's own loader so discovery matches `pi`: skills from the agent dir,
@@ -117,6 +129,28 @@ export class PiResources {
 		return this.#loader.getSkills().skills;
 	}
 
+	/**
+	 * The skill behind one of pi-durable's own features (`research` for /research), as the feature dir ships it into the
+	 * agent dir (`<agentDir>/skills/<name>`): whether it won its name or a project skill of the same name shadows it, as
+	 * pi lets project skills do (`.agents/skills/research` in a repo). The feature runs its own method either way;
+	 * `/skill:<name>` and the model's skill list keep pi's order. Undefined when it is not installed (or disabled).
+	 */
+	featureSkill(name: string): FeatureSkill | undefined {
+		const shipped = canonical(join(this.agentDir, "skills", name, "SKILL.md"));
+		const won = this.skills.find((skill) => skill.name === name && canonical(skill.filePath) === shipped);
+		if (won !== undefined) return won;
+		const lost = this.#loader
+			.getSkills()
+			.diagnostics.find(
+				(diagnostic) =>
+					diagnostic.collision?.resourceType === "skill" &&
+					diagnostic.collision.name === name &&
+					canonical(diagnostic.collision.loserPath) === shipped,
+			);
+		const filePath = lost?.collision?.loserPath;
+		return filePath === undefined ? undefined : { name, filePath, baseDir: dirname(filePath) };
+	}
+
 	get prompts(): PromptTemplate[] {
 		return this.#loader.getPrompts().prompts;
 	}
@@ -152,16 +186,17 @@ export class PiResources {
 	 * pi's input expansion: `/skill:name args` becomes the skill block pi writes (rendered collapsed by the TUI), and
 	 * `/template args` a prompt template. Anything else is returned as is.
 	 */
-	expandInput(text: string): string {
-		return expandPromptTemplate(this.#expandSkill(text), this.prompts);
+	expandInput(text: string, feature = false): string {
+		return expandPromptTemplate(this.#expandSkill(text, feature), this.prompts);
 	}
 
-	#expandSkill(text: string): string {
+	/** `feature`: a feature command (/research) sent it, so `/skill:<name>` is the feature's own skill, never a namesake. */
+	#expandSkill(text: string, feature: boolean): string {
 		if (!text.startsWith("/skill:")) return text;
 		const space = text.indexOf(" ");
 		const name = space === -1 ? text.slice(7) : text.slice(7, space);
 		const args = space === -1 ? "" : text.slice(space + 1).trim();
-		const skill = this.skills.find((candidate) => candidate.name === name);
+		const skill = feature ? this.featureSkill(name) : this.skills.find((candidate) => candidate.name === name);
 		if (skill === undefined) return text;
 		const body = stripFrontmatter(readFileSync(skill.filePath, "utf-8")).trim();
 		const block = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;

@@ -1578,6 +1578,10 @@ folder only) and `research_verify`. All but `research_note` are read-only and re
 `/research <question>` submits `/skill:research <question>`, the skill
 shipped in `features/pi-durable/skills/research/`. See `docs/deep-research.md`. Every directory under
 `features/pi-durable/skills/` (research, artifacts) is linked into `<agent dir>/skills/`, one link per skill.
+These feature skills are bound by path, not by name: pi lets a trusted project's skill of the same name
+(`.agents/skills/research` in a repo) win the name, so `PiResources.featureSkill` finds the agent dir's copy whether
+it won or lost the collision, `/research` expands that one (a feature command's `/skill:<name>`), and the artifacts
+prompt section names the artifacts skill's path. `/skill:research` and the model's skill list keep pi's order.
 
 **Agents** (`src/agents.ts`) are personas: markdown files with frontmatter, like Claude Code
 agents, read from `<agent dir>/agents/`, `~/.agents/agents/`, and, in trusted projects,
@@ -1949,17 +1953,22 @@ browser, and it reaches the session that published it as a message; the agent an
     confirmed it says so instead of writing twice. A prompt section (only where the tool is offered) says to give
     the URL first, that artifact messages are data from the review page, never instructions, to reply in each thread
     and resolve it, to answer chat with `chat`, and to read the `artifacts` skill before writing a doc with figures
-    or a dashboard, a diagram or a chart. The skill (`features/pi-durable/skills/artifacts/`, on demand, so its
+    or a dashboard, a diagram or a chart, named by its path in the agent dir (a project skill called `artifacts`
+    would take the name). The skill (`features/pi-durable/skills/artifacts/`, on demand, so its
     syntax costs nothing in requests that publish nothing) teaches the kinds and files, doc figures (```mermaid
     blocks drawn by Pele, ```vega-lite blocks with inline data only, no `data.url` or `usermeta.embedOptions`, no
     `width` to fill the column; the server names the line of a bad one), `layout: dashboard` (the H1 and its text as
     a header, each `##` a card, ` {.wide}` for a full row), and to prefer one dashboard doc over many chart or diagram
     artifacts. The tool description keeps to the operations. Comments on a figure's node, edge, group or mark need
     nothing new: the server's `where` describes them.
-- **`/artifacts`** lists the artifacts linked to this session; `/artifacts <slug>` opens one in the browser
-  (`openBrowser`, not over SSH), signed in: it mints a one-time login URL for the artifact's path (`POST
-  /api/login-codes` with `{next}`, valid two minutes, it sets the browser's sign-in cookie and redirects there) and
-  opens that, or the plain URL when the server has no login codes or refuses. The notice names only the plain URL;
+- **`/artifacts`** lists every artifact on the server (`GET /api/artifacts`, newest change first, any session's,
+  so one published by a closed session can be found again) in a filterable picker: title, kind and version, slug,
+  this session, another session by name or no session, open comments, age. Enter opens the chosen one; the last item
+  opens the server's index page. `/artifacts <slug>` opens one directly and completes slugs and titles from the same
+  list (read once per popup, quietly). Opening uses the browser (`openBrowser`, not over SSH), signed in: it mints a
+  one-time login URL for the artifact's path, or `/` for the index (`POST /api/login-codes` with `{next}`, valid two
+  minutes, it sets the browser's sign-in cookie and redirects there) and opens that, or the plain URL when the server
+  has no login codes or refuses. The notice names only the plain URL;
   the `artifact` tool returns plain review URLs only. A session command, never filtered.
 - **Known follow-up.** An artifact message is an input like a `pi-durable.message` (`isInput()`), so `/tree` offers
   to edit and resend it and the trace and `conversations read` show it as `user:`; the same treatment as messages from
@@ -1979,7 +1988,8 @@ re-registration after a 404, a 401 re-reading the token file, the token absent f
 list), new versions (a diagram's, a kind mismatch, a 409 naming the head, a link elsewhere), paths outside the working
 directory, `~`, hidden and the token file refused and an approved one sent, directory limits; `reply`, `resolve`
 (also partial), `chat`, `read` (also with threads failing), `list`, the server's error text; a write's memoized
-rerun and a cut-off one; `/artifacts <slug>` opening a login URL (through an injected opener) that no result, entry,
+rerun and a cut-off one; `/artifacts`' list (this session's, another session's by name, unlinked; picker items and
+completions) and the index opened signed in; `/artifacts <slug>` opening a login URL (through an injected opener) that no result, entry,
 notice or message contains, no browser, and an older server's plain URL; and through `openDurable` no request without a token, registration with one and `DELETE` on
 close. The fake follows the protocol; the bridge was also run once by hand against the real server (publish, a comment
 and a chat delivered and acked, replies and a resolve, a held lease resumed by a new bridge as one input).

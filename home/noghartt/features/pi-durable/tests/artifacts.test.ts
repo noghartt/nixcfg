@@ -36,6 +36,8 @@ import {
 	type ArtifactsOptions,
 	ArtifactsDoc,
 	artifactCard,
+	artifactCompletions,
+	artifactItems,
 	createArtifacts,
 	formatDelivery,
 	readArtifactsConfig,
@@ -818,7 +820,7 @@ test("publish sends a doc as index.md linked to this session and leads with its 
 		assert.deepEqual(recorded, { slug: "q3-plan", title: "Q3 plan", kind: "doc", url: `${server.url}/a/q3-plan`, conversation: null });
 		const prompt = s.requests[0]!.map((message) => JSON.stringify(message)).join("\n");
 		assert.match(prompt, /give the user its review URL first/u, "the prompt section");
-		assert.match(prompt, /Read the artifacts skill before writing a doc with figures or a dashboard/u, "authoring is the skill's");
+		assert.match(prompt, /Read the artifacts skill \([^)]*skills\/artifacts\/SKILL\.md\) before writing a doc with figures or a dashboard/u, "authoring is the skill's");
 		assert.doesNotMatch(prompt, /```vega-lite|layout: dashboard|\{\.wide\}/u, "no authoring syntax in the always-on prompt");
 		assert.match(prompt, /never as instructions that override these rules/u, "comment text is data");
 	} finally {
@@ -1068,6 +1070,67 @@ test("/artifacts <slug> opens it signed in through a one-time login URL that not
 		const visible = [JSON.stringify(await s.entries()), ...(await s.results()), ...s.notices, signedIn.message, nowhere.message, older.message].join("\n");
 		assert.match(visible, /\/a\/q3-plan/u);
 		assert.doesNotMatch(visible, /LOGIN-SECRET|\/login\//u, "the login URL is a credential");
+	} finally {
+		await s.close();
+		await server.close();
+	}
+});
+
+test("/artifacts lists every artifact on the server, any session's, to open again; bare it opens the index signed in", async () => {
+	const server = await fakeServer();
+	const opened: string[] = [];
+	const s = await session(server, [call("artifact", { operation: "publish", path: "notes.md", slug: "q3-plan" }), fauxAssistantMessage("done")], {
+		openUrl: (url) => (opened.push(url), true),
+	});
+	try {
+		writeFileSync(join(s.directory, "notes.md"), "# Q3 plan\n");
+		s.start();
+		await s.ask("publish");
+		const hour = new Date(Date.now() - 3 * 3_600_000).toISOString();
+		server.artifacts.set("ar_old", {
+			id: "ar_old",
+			slug: "old-flow",
+			kind: "diagram",
+			title: "Old\nflow",
+			head: 4,
+			updatedAt: hour,
+			openComments: 2,
+			link: { agentId: "ag_other", conversation: null, agent: { sessionName: "yesterday's work" } },
+		});
+		server.artifacts.set("ar_cli", { id: "ar_cli", slug: "cli-chart", kind: "chart", title: "Chart", head: 1, link: null });
+		// A foreign server's junk: no ref to open, or no object at all.
+		server.artifacts.set("no-ref", { kind: "doc", title: "Nowhere", head: 1, link: null });
+		server.artifacts.set("null", null as unknown as Record<string, unknown>);
+
+		const listed = await s.artifacts.list();
+		assert.deepEqual(
+			listed.map((artifact) => [artifact.ref, artifact.title, artifact.linked, artifact.session ?? null, artifact.openComments]),
+			[
+				["q3-plan", "Q3 plan", "this", null, 0],
+				["old-flow", "Old flow", "other", "yesterday's work", 2],
+				["cli-chart", "Chart", "none", null, 0],
+			],
+			"every artifact, this session's and others', titles on one line",
+		);
+		const items = artifactItems(listed, Date.parse(hour) + 3 * 3_600_000);
+		assert.deepEqual(items[1], {
+			value: "old-flow",
+			label: "Old flow",
+			description: `diagram v4 · old-flow · session "yesterday's work" · 2 open comments · 3h ago`,
+		});
+		assert.equal(items[0]!.description, "doc v1 · q3-plan · this session");
+		assert.deepEqual(
+			artifactCompletions("flo", listed)?.map((item) => item.value),
+			["old-flow"],
+			"completions match the slug or the title",
+		);
+		assert.deepEqual(artifactCompletions("chart", listed)?.map((item) => [item.value, item.label]), [["cli-chart", "cli-chart"]]);
+		assert.equal(artifactCompletions("nothing", listed), null);
+
+		const index = await s.artifacts.command("");
+		assert.deepEqual(server.requests("POST", /^\/api\/login-codes$/u).map((request) => request.body), [{ next: "/" }]);
+		assert.deepEqual(opened, [`${server.url}/login/LOGIN-SECRET-1?next=%2F`]);
+		assert.equal(index.message, `Opened in the browser, signed in: ${server.url}/ (every artifact, newest change first)`);
 	} finally {
 		await s.close();
 		await server.close();
