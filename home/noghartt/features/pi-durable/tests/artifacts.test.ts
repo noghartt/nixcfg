@@ -575,8 +575,12 @@ test("acks: one that may succeed later is retried before the next claim; a final
 		server.state.ackStatuses.push(503, 409);
 		server.push(delivery("dl_retry"));
 		s.start();
-		await until(() => acked(server, "delivered", "dl_retry").length === 2, "the ack retried");
 		const after = (request: Seen) => server.seen.slice(server.seen.indexOf(request) + 1).find((next) => next.path !== "/api/agents");
+		// The request after the second ack, too: on a loaded builder the next claim comes a moment after the 409.
+		await until(() => {
+			const acks = acked(server, "delivered", "dl_retry");
+			return acks.length === 2 && after(acks[1]!) !== undefined;
+		}, "the ack retried, then the next request");
 		const [first, second] = acked(server, "delivered", "dl_retry");
 		assert.equal(after(first!)?.path, "/api/deliveries/dl_retry/delivered", "after the 503 the ack goes again, before any claim");
 		assert.match(after(second!)?.path ?? "", /claims$/u, "the 409 is final: claims go on");
