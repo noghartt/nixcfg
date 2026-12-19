@@ -40,11 +40,14 @@ const git = (cwd: string, ...args: string[]) =>
  * alone would leave the child); WAIT waits for a `release` file, WRITE commits a file in its cwd (before a SLEEP), FAIL
  * answers with status ERROR; otherwise it answers "agy says hi" after one step.
  */
+// Bash from PATH: the Linux Nix build sandbox has no /bin/bash (or /usr/bin/env).
+const BASH = execFileSync("sh", ["-c", "command -v bash"], { encoding: "utf-8" }).trim();
+
 function fakeAgy(dir: string): string {
 	const bin = join(dir, "agy");
 	writeFileSync(
 		bin,
-		`#!/bin/bash
+		`#!${BASH}
 d=${JSON.stringify(dir)}
 prompt=""
 while [ $# -gt 0 ]; do

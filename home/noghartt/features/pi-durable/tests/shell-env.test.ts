@@ -317,7 +317,8 @@ test("the local environment gives the model's commands the git defaults after th
 	assert.equal(await run(env, probe), "0|false||cat/cat/cat");
 	assert.equal(await run(env, probe, { env: mine }), "0|false|yes|cat/cat/cat", "the call's entries stay, the defaults follow them");
 	assert.equal(await run(env, probe, { env: mine, user: true }), "||yes|less -R/less/most", "a `!` command keeps the user's pager and config");
-	assert.equal(await run(env, probe, { env: mine, inheritEnv: false }), "||yes|//", "a caller that built its own environment is left alone");
+	// The caller's own environment carries PATH: without it sh falls back to /bin:/usr/bin, which has no git in the Nix sandbox.
+	assert.equal(await run(env, probe, { env: { ...mine, PATH: process.env.PATH ?? "" }, inheritEnv: false }), "||yes|//", "a caller that built its own environment is left alone");
 	assert.equal(
 		await run(env, probe, { env: { ...mine, GIT_PAGER: "less -FRX", MANPAGER: "col -b" } }),
 		"0|false|yes|less -FRX/cat/col -b",
