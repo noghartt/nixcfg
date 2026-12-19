@@ -140,12 +140,11 @@ const THINKING_DESCRIPTION =
 	"or xhigh (the hardest reasoning). Default: the agent's level, else yours; never below medium. On an Antigravity " +
 	"agent it picks the model's -medium, -high or -xhigh variant";
 
-/** What prepareChild makes: the child's agent, identity and profile, and notes for its result. */
+/** What prepareChild makes: the child's agent, identity and profile. */
 export type PreparedChild = {
 	change: AgentChange;
 	identity: IdentityState;
 	profile: ResolvedProfile;
-	warnings: string[];
 };
 
 /**
@@ -168,7 +167,6 @@ export async function prepareChild(
 	const isolation = parseIsolation(spec.isolation ?? agent.isolation);
 	let cwd = parent.cwd ?? host.cwd;
 	let worktree: IdentityState["worktree"];
-	const warnings: string[] = [];
 	if (isolation === "worktree") {
 		({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, key));
 	}
@@ -218,7 +216,7 @@ export async function prepareChild(
 		...(worktree === undefined ? {} : { worktree }),
 		...(spec.swarm === true ? { swarm: true } : {}),
 	};
-	return { change, identity, profile, warnings };
+	return { change, identity, profile };
 }
 
 export async function createChild(
@@ -555,12 +553,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			let child = await scan();
 			if (child === undefined) {
 				const parent = await parentOf(api, context);
-				const { change, identity, profile, warnings } = await prepareChild(host, orchestration, parent, spec, `t${api.taskId}`, context);
-				const withWarnings: IdentityState = warnings.length === 0 ? identity : { ...identity, warnings };
+				const { change, identity, profile } = await prepareChild(host, orchestration, parent, spec, `t${api.taskId}`, context);
 				try {
 					child = await api.commit(async (tx) => {
 						const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-						return existing?.id ?? createChild(tx, api.taskId, change, withWarnings, profile);
+						return existing?.id ?? createChild(tx, api.taskId, change, identity, profile);
 					}, context);
 				} catch (error) {
 					// No child holds the workspace just made, so nothing would ever clean it up.
@@ -596,8 +593,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		base: string,
 		key: string,
 	): Promise<{ prompt: string; cwd: string; allowWrites: boolean; worktree?: WorktreeInfo }> {
-		const isolation = isolationArg ?? agent.isolation;
-		parseIsolation(isolation);
+		const isolation = parseIsolation(isolationArg ?? agent.isolation);
 		let cwd = base;
 		let worktree: WorktreeInfo | undefined;
 		if (isolation === "worktree") ({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, key));
@@ -797,14 +793,13 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				: await stopSubagentWatchers(api, harness, child, identity, { key: "stopped-watchers", before }, context);
 		const stopped = stoppedWatchersNote(watchers);
 		const workspace = identity === undefined ? undefined : await wrapUp(identity, true);
-		const warnings = identity?.warnings?.length ? `Warnings: ${identity.warnings.join("; ")}` : undefined;
 		if (settled === undefined || settled.status !== "done" || settled.type !== "input") {
 			const reason = settled === undefined ? "no answer" : settled.status === "unanswered" ? settled.reason : "no answer";
-			const text = [`${label} ended without an answer: ${reason}`, workspace, warnings, stopped].filter(Boolean).join("\n\n");
+			const text = [`${label} ended without an answer: ${reason}`, workspace, stopped].filter(Boolean).join("\n\n");
 			return { output: [{ type: "text" as const, text }], isError: true };
 		}
 		const answer = await api.commit((tx) => answerOf(tx, settled.answer), context);
-		const text = [answer || "(no text in its answer)", workspace, warnings, stopped, `[${label}]`].filter(Boolean).join("\n\n");
+		const text = [answer || "(no text in its answer)", workspace, stopped, `[${label}]`].filter(Boolean).join("\n\n");
 		return { output: [{ type: "text" as const, text }] };
 	}
 
@@ -822,15 +817,14 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			};
 		}
 		const parent = await parentOf(api, context);
-		const { child, identity, warnings } = await makeBackground(parent, api, spec, task, `bg${api.taskId}`, api.taskId, context);
+		const { child, identity } = await makeBackground(parent, api, spec, task, `bg${api.taskId}`, api.taskId, context);
 		return {
 			output: [
 				{
 					type: "text" as const,
 					text:
 						`Started background subagent ${spec.name} (conversation #${child}, agent ${identity.profile}). ` +
-						"Its answer arrives as a message when it finishes; conversations send/stop/read reach it meanwhile." +
-						(warnings.length === 0 ? "" : ` Warnings: ${warnings.join("; ")}`),
+						"Its answer arrives as a message when it finishes; conversations send/stop/read reach it meanwhile.",
 				},
 			],
 			details: { conversationId: child, name: spec.name, agent: identity.profile ?? DEFAULT_AGENT, background: true },
@@ -850,9 +844,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		key: string,
 		createdBy: TaskId | undefined,
 		context: Context,
-	): Promise<{ child: ConversationId; identity: IdentityState; warnings: string[] }> {
-		const { change, identity: made, profile, warnings } = await prepareChild(host, orchestration, parent, spec, key, context);
-		const identity: IdentityState = warnings.length === 0 ? made : { ...made, warnings };
+	): Promise<{ child: ConversationId; identity: IdentityState }> {
+		const { change, identity, profile } = await prepareChild(host, orchestration, parent, spec, key, context);
 		const child = await committer
 			.commit(async (tx) => {
 				const state = await tx.doc(Background, parent.conversationId);
@@ -893,11 +886,11 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				// another subagent's: nothing reruns there.)
 				const record = (await parent.read.snapshot(Background, parent.conversationId, context))?.agents[spec.name];
 				if (record === undefined || createdBy === undefined) {
-					await wrapUp(made, true);
+					await wrapUp(identity, true);
 				}
 				throw error;
 			});
-		return { child, identity, warnings };
+		return { child, identity };
 	}
 
 	const spawn: SpawnAgent = async (from, agentName, task, context) => {
@@ -918,11 +911,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		}
 		const parent: ParentRef = { conversationId: from, ...inherited(fromAgent ?? {}), read: harness };
 		const spec: ChildSpec = { name, agent: agent.name, background: true };
-		const { child, warnings } = await makeBackground(parent, harness, spec, task, `ui${Date.now().toString(36)}`, undefined, context);
-		return (
-			`Started ${name} (agent ${agent.name}) as background conversation #${child}; its answer comes back here as a report.` +
-			(warnings.length === 0 ? "" : ` Warnings: ${warnings.join("; ")}`)
-		);
+		const { child } = await makeBackground(parent, harness, spec, task, `ui${Date.now().toString(36)}`, undefined, context);
+		return `Started ${name} (agent ${agent.name}) as background conversation #${child}; its answer comes back here as a report.`;
 	};
 
 	const parallel = defineTool<typeof ParallelParameters, JsonValue, ParallelCheckpoint>({

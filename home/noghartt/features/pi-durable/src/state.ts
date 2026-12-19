@@ -18,8 +18,6 @@ export type IdentityState = {
 	parent?: number;
 	background?: boolean;
 	worktree?: WorktreeInfo;
-	/** Notes from making its workspace (uncommitted local changes left behind, a kind not honoured), for its result. */
-	warnings?: string[];
 	/** A swarm member: it talks through the board, and its answers go nowhere. */
 	swarm?: boolean;
 };
