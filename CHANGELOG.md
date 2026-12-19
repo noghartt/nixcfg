@@ -395,6 +395,11 @@ whenever it feels like a checkpoint.
 
 ### Removed
 
+- **infra**, **home/noghartt/sandbox**, **home/noghartt/pi-durable**: the cloud agents and sandbox work, to be
+  redesigned from scratch: the infra stack layer (`infra/`, `lib/infra`, `modules/infra`, the `infra` app, hosts'
+  `infra.endpoints`, `bootstrap` and `edge` stacks), the harness Worker spike (`infra/services/harness`), the
+  `sbx` sandboxes with their exe.dev provider and reaper, and pi-durable's sandbox isolation (`sandbox_run`,
+  `sandbox_pull`, `isolation: sandbox`, `--sandbox`/`/sandbox`). Nothing had been applied to Cloudflare.
 - **home/noghartt/desktop**: Zotero. nixpkgs' zotero 10.0.9 is not in the binary cache, and building it
   needs `firefox-onecrl`, whose only source is a web.archive.org snapshot that is unreachable, so it blocked
   every Mellon rebuild.

@@ -102,26 +102,6 @@
       hostFiles = nixpkgs.lib.filterAttrs (name: _: name != "common") (
         libEx.mapDir (hostName: ./hosts/${hostName}) ./hosts
       );
-
-      infraLib = import ./lib/infra {
-        inherit self;
-        inherit (nixpkgs) lib;
-      };
-      infraPackages =
-        pkgs:
-        import ./lib/infra/packages.nix {
-          inherit pkgs infraLib;
-          inherit (nixpkgs) lib;
-          stacks = self.infraConfigurations;
-          fixtures.edge-fixture = infraLib.mkStack {
-            name = "edge-fixture";
-            modules = [ ./infra/tests/fixtures/edge.nix ];
-          };
-          appFixture = infraLib.mkStack {
-            name = "bootstrap";
-            modules = [ ./infra/tests/fixtures/app.nix ];
-          };
-        };
     in
     {
       overlays.agents = import ./overlays/agents.nix self.inputs.nixpkgs-darwin;
@@ -134,14 +114,6 @@
       # Custom option-only modules, auto-imported everywhere.
       nixosModules = import ./modules/nixos;
       homeManagerModules = import ./modules/home-manager;
-      infraModules = import ./modules/infra;
-
-      # Infra stacks (infra/stacks/<stack>), auto-discovered like hosts: evaluated, checked and
-      # rendered to OpenTofu JSON; `nix run .#infra -- plan <stack>` (docs/infra.md).
-      infraConfigurations = infraLib.stacks {
-        dir = ./infra/stacks;
-        common = ./infra/common.nix;
-      };
 
       # User factories (home/<user>/user.nix), auto-discovered. Host specs
       # pick from these via their `users` field, optionally with per-host
@@ -192,26 +164,7 @@
             configuration.pkgs.stdenv.hostPlatform.system == pkgs.stdenv.hostPlatform.system
           ) { "darwin-${hostName}" = configuration.system; }
         ) self.darwinConfigurations
-        // (infraPackages pkgs).checks
-        // {
-          infra-tests = pkgs.writeText "infra-tests" (
-            builtins.toJSON (
-              import ./infra/tests {
-                inherit (nixpkgs) lib;
-                inherit infraLib;
-              }
-            )
-          );
-        }
       );
-
-      apps = forAllSystems (pkgs: {
-        infra = {
-          type = "app";
-          program = "${(infraPackages pkgs).app}/bin/infra";
-          meta.description = "Plan and apply the infra stacks (apply: owner only, interactive)";
-        };
-      });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

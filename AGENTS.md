@@ -22,10 +22,6 @@ config/neovim/               portable Neovim config + Home Manager integration
 lib/                         mapDir, mkNixOSConfig, mkDarwinConfig
 modules/nixos/               custom NixOS options — OPTION-ONLY, auto-imported into every host
 modules/home-manager/        custom HM options — OPTION-ONLY, auto-imported into every user
-modules/infra/               custom infra stack options — OPTION-ONLY, imported into every stack (docs/infra.md)
-lib/infra/                   evalStack/mkStack, renderers to OpenTofu JSON, the `infra` app
-infra/stacks/<stack>/        infra stacks (one OpenTofu state each), directory-discovered like hosts
-infra/services/<worker>/     Cloudflare Worker apps; harness/: the agent harness's cloud side (spike)
 overlays/                    shared nixpkgs overlays applied to every host (docs/overlays.md)
 hosts/common/global/         imported by every NixOS host (nix settings, HM wiring)
 hosts/common/darwin/         imported by every Darwin host (nix settings, HM wiring)
@@ -49,7 +45,6 @@ home/<user>/features/
   cua/                       Cua Driver: pinned app + daemon, skill and docs MCP (Macs)
   hashcards/                 hashcards CLI built from source; bump package.nix
   git-twig/                  `git twig` CoW worktrees, built from source (docs/git-twig.md)
-  sandbox/                   `sbx` provider-agnostic sandboxes (docs/sandbox.md)
   agent-evals/               `aeval` transcript eval pipeline (docs/agent-evals.md)
   artifacts/                 `artifacts` self-hosted artifacts server + web UI (docs/artifacts.md)
 .agents/skills/              repo skills for every harness (.claude/skills links them): nixcfg-commit
@@ -86,9 +81,8 @@ Read `docs/structure.md` before adding a host, user or feature or changing `lib/
 Feature-level design lives in `docs/`, which is not loaded automatically: read the matching doc
 before changing a feature, and update it in the same change.
 
-- `docs/pi-durable.md`: the Durable agent, its TUI, agent tools (profiles, subagent, parallel, watch, agents, sessions), sandboxes, prompt evals, re-porting.
+- `docs/pi-durable.md`: the Durable agent, its TUI, agent tools (profiles, subagent, parallel, watch, agents, sessions), prompt evals, re-porting.
 - `docs/artifacts.md`: self-hosted artifacts: design, Protocol v0, implementation, Effect UI pin and how to bump it.
-- `docs/sandbox.md`: `sbx` sandboxes: provider interface, kinds, exe.dev provider, auth, git flow, reaper.
 - `docs/rex.md`: Rex (replaces Herdr): program status, session context, the `rex` skill, jobs in Rex tabs.
 - `docs/herdr.md`: Herdr launch from Ghostty, saved machines, plugins and their packaging, keybindings.
 - `docs/git-twig.md`: CoW worktrees, and every place that creates them.
@@ -100,7 +94,6 @@ before changing a feature, and update it in the same change.
 - `docs/extensions.md`: herdr-fork, findings-cache and antigravity (`agy` sub-agent).
 - `docs/statusline.md`, `docs/destructive-guard.md`, `docs/omo-ui.md`, `docs/cloud-mode.md`: footer and limits, approval layers, OmO UI, `--cloud`.
 - `docs/structure.md`: host specs, user factories, platform routing, feature composition, `local.nix`.
-- `docs/infra.md`: infra stacks: modules, rendering, references and state, the `infra` app, endpoints, the harness Worker.
 - `docs/mellon.md`, `docs/overlays.md`, `docs/flake-inputs.md`, `docs/secrets.md`: the agent host, overlays and pins, inputs, secrets.
 
 ## Commands
@@ -113,7 +106,6 @@ before changing a feature, and update it in the same change.
 - `nix flake check` — full evaluation (builds; slow)
 - `sudo nixos-rebuild switch --flake .#mellon` / `sudo darwin-rebuild switch --flake .#palantir` (`.#mithril`) — apply (commands to hand the user; see Hard rules)
 - `nix flake update [input]` — bump inputs; review the `flake.lock` diff after (`docs/flake-inputs.md`)
-- `nix run .#infra -- validate|plan <stack>` — check or plan an infra stack (`apply`: the user only)
 
 ## Style
 
@@ -142,9 +134,8 @@ before changing a feature, and update it in the same change.
 - Never run `nixos-rebuild switch` or `darwin-rebuild switch` (or `boot`/`test`), even when asked
   to apply a change and even when sudo works without a password: evaluate, then give the user the
   exact command to run themselves.
-- Never run `nix run .#infra -- apply` (or `tofu apply`, `wrangler deploy`, `nixos-anywhere`, a
-  `--target-host` switch): they change real infrastructure. Validate or plan, then give the user
-  the exact command. `apply` refuses without an interactive terminal anyway. The Cloudflare MCP
+- Never run `tofu apply`, `wrangler deploy`, `nixos-anywhere` or a `--target-host` switch: they
+  change real infrastructure. Validate or plan, then give the user the exact command. The Cloudflare MCP
   (`cloudflare` in pi's `mcp.json`) is for reading: its `execute` never sends a request that
   creates, changes or deletes anything, and never one that returns a secret (a new API token).
 - Update this file and TASK.md whenever structure or conventions change.

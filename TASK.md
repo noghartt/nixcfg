@@ -73,8 +73,8 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [x] OmO simplification (2026-11-05): Jev, TypeSafe, swarm, and `aeval priors` removed; the leader judges settled workers itself; `session-model` replaced by category routing in `omo.jsonc`; AGENTS.md split into `docs/`; OmO version guard on ui-chrome/ui-prompt
 - [ ] Apply the "implement directly by default" opening to `~/.claude/CLAUDE.md` by hand (the agent guard blocks edits to it)
 - [ ] After the simplification rebuild: a plain OmO `task` category spawn lands on its `omo.jsonc` model, an `orch` run settles nodes as `done_ungated` with evidence attached, and no evaluation warning about `omoVerified` appears
-- [x] Swarm mode design and decisions recorded in `SWARM.md`; `sbx` installed on Palantir
-- [x] Swarm: daemon + board, member/leader extension (`/leader`), parallel and evolve patterns, Jev model pick and gating, skills, approvals, `/swarms` panel, `swarm` CLI, sbx kit
+- [x] Swarm mode design and decisions recorded in `SWARM.md`
+- [x] Swarm: daemon + board, member/leader extension (`/leader`), parallel and evolve patterns, Jev model pick and gating, skills, approvals, `/swarms` panel, `swarm` CLI
 - [x] Swarm: local-backend end-to-end run (board negotiation, gating, generation 2 from a survivor, held permission, skill publish)
 - [x] Pi `Cmd+P` command palette with Ghostty/tmux forwarding, grouped search, and extension commands hidden from slash autocomplete
 - [x] Pi command-palette tree view with a centered ASCII undo tree and responsive node preview pane
@@ -146,7 +146,7 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Try the todo list with real models: a multi-step task planned up front and closed with verification notes, a `/goal` run whose continuations cite open items, a swarm whose coordinator assigns items and members claim them, the open-items line after a compaction
 - [ ] Try schedules with a real model: `/schedule in 2m <prompt>` firing once with its card, `every 1m` during a long run (waits, then skips), cancel from `/stop`, a close through a slot and reopen firing once, "check CI every 30 minutes" picking `schedule` with sane bounds and `watch` for a one-off reminder
 - [ ] Try hooks with a real model and the TUI: a blocked prompt back in the editor, a tests-after-edits Stop loop, the `ask` dialog with long arguments, SessionStart context after `/compact`; paste a real Claude Code `hooks` block and note which scripts need `tool_input` names changed (`path` vs `file_path`); decide on `async`/`if` hooks
-- [ ] Verify `/rewind` with a real model: edits over two prompts and each of the three choices, the conflict dialog after a hand edit, a non-isolated subagent's edit restored from main, a restore inside `/sandbox`; decide whether `file-history/` needs pruning
+- [ ] Verify `/rewind` with a real model: edits over two prompts and each of the three choices, the conflict dialog after a hand edit, a non-isolated subagent's edit restored from main, decide whether `file-history/` needs pruning
 - [ ] With a real model: `!git status` read in the next prompt, `!` while the agent works, `!!` kept out of the context; on mellon, check the default scrub against its environment names and that `gh`, git over SSH and MCP servers still work
 - [ ] `pi-durable`: spend caps per subagent/fan-out (beyond `maxTurns`), and a global cap on concurrent subagents
 - [x] Deep research (`docs/deep-research.md`): `/research` + `research` skill, `researcher` and `research-critic` profiles, `web_search` (Exa/Kagi), `web_fetch` ladder (Exa, fetch, headless Chrome, Wayback, Kagi summarizer; cached), `lookup` (Wikipedia, OpenAlex, arXiv, HN, `gh`), `research_note`, `research_verify`
@@ -170,18 +170,12 @@ Working checklist for the nixcfg rebuild. Keep this file updated as items land.
 - [ ] Declare a monitor option schema for connector, mode, scale, position, and workspace
 - [ ] Add Mellon kanshi profiles after monitor connector names are known
 
-## Sandboxes (sbx)
+## Old sandboxes
 
 - [x] Retire agentbox (Mellon) and exebox (Macs); cloud-mode is plain SSH only, orchestrator uses worktrees
 - [ ] Before rebuilding Mellon: clear the retired `10.231.0.0/16` route (`sudo tailscale set --advertise-routes=`) and delete the `sandbox.internal` split DNS entry in the Tailscale admin console
 - [ ] Before rebuilding the Macs: collect any branches out of old exebox VMs and `ssh exe.dev rm` them (the exebox reaper goes away with the rebuild)
-- [x] `sbx`: provider interface + contract tests, VM kinds (dev/agent/job), exe.dev provider on `@exedev/sdk`, git seed/pull via the GitHub integration, archive-then-reap (`features/sandbox`, `docs/sandbox.md`)
-- [ ] exe.dev setup: `sbx auth setup` (tag-scoped token), link GitHub on the Integrations page, `sbx github add <owner/repo>` per repo, attach printed integrations by tag
-- [ ] Live-verify `sbx` (`SBX_LIVE=1`) (tag-scoped tokens allow only the `sbx` tag and no `tag` command, comments refuse HTML metacharacters: verified, metadata moved to the comment): `cp` of a paused template, `integrations attach` to `tag:sbx`, setup scripts with sudo, push through `github.int.exe.xyz`, remote kill on cancel; build `sbx` on Mellon (x86_64 tests not run yet)
-- [x] pi-durable: sandbox `ExecutionEnv` (Durable's env conformance on the fake provider), `isolation: "sandbox[:<kind>]"` for subagent/parallel/profiles with pull-back as `sbx/<sandbox>/<branch>`, `--sandbox`/`/sandbox` sessions, `sandbox_run` and `sandbox_pull` tools (`docs/pi-durable.md` Sandboxes)
-- [ ] Live-verify pi-durable sandboxes on exe.dev: a `sandbox:dev` subagent end to end (seed, bash/edit in the VM, commit, pull-back branch, removal), Esc during a long bash kills the remote group, a large `read` (snapshot chunks) and a spill file over the network, `--sandbox` then `--continue` reattaching, `/sandbox agent` (no internet; the prompt says so), the port URL in the prompt, `sandbox_run` artifacts, latency of the per-call round trips
-- [ ] Measure exe.dev usage for a few weeks before deciding on standalone (metered) VMs
-- [ ] Mellon provider: self-hosted runner implementing the `sbx` provider interface (passes `tests/contract.ts`)
+- [x] Remove the `sbx` sandboxes and pi-durable's sandbox isolation (2026-12-19); after the switch, delete `~/.config/sbx/exe_token` by hand
 
 ## Artifacts
 
@@ -197,20 +191,9 @@ Self-hosted artifacts (docs, sheets, canvases, charts, apps) linked to live pi-d
 - [ ] Phase 3: mellon NixOS service behind `tailscale serve` (identity headers, opnix agent tokens, VM test), MCP + mailbox for other harnesses, per-host runner that reopens closed sessions in Rex
 - [ ] Phase 4 (second step): Tauri desktop shell, `native` artifacts run by the host runner
 
-## Infra
+## Cloud agents
 
-Stacks as code (`docs/infra.md`); the agent harness on Cloudflare is the first user (plan: the `harness-cloud-plan` artifact).
-
-- [x] Stack layer: option-only `modules/infra`, `lib/infra` (evalStack/mkStack, checks, OpenTofu JSON, `prevent_destroy`), `infra` app (list/render/validate/plan/apply; references through `op`, `TF_ENCRYPTION`, apply needs a terminal), offline `tofu validate` checks with nixpkgs providers, `infra-tests`
-- [x] `bootstrap` (R2 state bucket) and `edge` (tunnel, DNS, Access from hosts' `infra.endpoints`) stacks
-- [x] Harness Worker spike (`infra/services/harness`): GitHub ingress with HMAC and caps, routines, Queue router, `SessionDO` on Durable 1.6.0 with alarms, faux model; 32 tests in workerd (review fixes: sender trust, body-hash dedupe, DLQ)
-- [ ] Bootstrap: create the Infra vault items (docs/infra.md), `nix run .#infra -- apply bootstrap`, R2 S3 credentials
-- [x] Zone: `noghartt.dev`, committed in the edge stack (public in DNS; hosts need hostnames at evaluation)
-- [ ] Edge host side: opnix system secrets on NixOS, `hosts/common/global/edge.nix` cloudflared unit (declared ingress only, Access JWT check, 404 default), credentials JSON written to 1Password by `apply edge`, `outputs.json`; VM test
-- [ ] First endpoint: the agent forum on mellon through Access
-- [ ] Scope the `service` Access policy to service tokens this layer creates (today: any valid token in the account)
-- [ ] Harness: Worker build and tests in the Nix build (npm 11, workerd patched on NixOS), `harness` stack (D1, Queues, Access, routines from Nix), payloads over 128 KB through R2, correlation to running sessions, real models through the model proxy
-- [ ] Harness hosts: `pi-durable host` daemon + RelayDO, Session Protocol v1, identity layer (docs in the plan)
+- [ ] Design cloud agents and sandboxes from scratch (the earlier infra layer, harness Worker spike, sbx sandboxes and ACP/relay work were removed on 2026-12-19; git history keeps them)
 
 ## Tooling / CI
 
