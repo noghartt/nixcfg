@@ -62,6 +62,7 @@
           --set SDL_VIDEO_DRIVER wayland
       '';
     })
+    orca-slicer
     unzip
   ];
 

@@ -8,6 +8,10 @@ whenever it feels like a checkpoint.
 
 ## [Unreleased]
 
+### Added
+
+- **home/noghartt**: OrcaSlicer (`orca-slicer`) on mellon.
+
 ### Changed
 
 - **home/noghartt/pi-durable**: `/artifacts` lists every artifact on the server, not only this session's, in a
