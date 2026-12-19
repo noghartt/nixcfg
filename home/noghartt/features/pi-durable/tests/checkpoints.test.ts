@@ -4,8 +4,7 @@
 // message as its draft, a fork inheriting the file state of its fork point, an outside change refused without a dialog
 // (then kept, overwritten, cancelled), a hand edit between two prompts surviving a rewind, a non-isolated subagent's
 // edit restored by main's rewind, a file too large to keep, a restore cut off mid-way and finished on reopen, a call cut
-// off after its write and a leftover capture, capture inside an sbx sandbox (the fake provider), and the capture
-// seeing the arguments an earlier hook rewrote. Then what a restore must not get wrong: a file saved while the dialog was
+// off after its write and a leftover capture, and the capture seeing the arguments an earlier hook rewrote. Then what a restore must not get wrong: a file saved while the dialog was
 // open, a write a crash cut short, a damaged blob, a run that starts during the dialog, a pre-image a crashed attempt
 // left behind a refused call, a FIFO in a tracked file's place, and prompts a hook added context to.
 // No network: package.nix runs this in the install check.
@@ -31,11 +30,8 @@ import {
 	LiveDoc,
 	ToolTask,
 } from "@earendil-works/pi-durable";
-import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { parseConfig, Sbx } from "#sbx/index.ts";
-import { type FakeProvider, fakeProvider } from "#sbx/testing.ts";
 import type { Agents } from "./agents.ts";
 import { Approvals, type ChoiceRequest } from "./approvals.ts";
 import {
@@ -54,9 +50,8 @@ import { ExecutionEnvs } from "./harness-setup.ts";
 import type { Host } from "./host.ts";
 import { Profiles, SESSION_COMMANDS } from "./profiles.ts";
 import { openDurable } from "./runtime.ts";
-import { Sandboxes, sandboxName } from "./sandbox.ts";
 import type { EnvBuilder } from "./spill.ts";
-import { Identity, SessionSandbox } from "./state.ts";
+import { Identity } from "./state.ts";
 import { createOrchestration } from "./subagent.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -86,7 +81,6 @@ interface SessionOptions {
 	readonly first?: Extension[];
 	/** Extensions installed before the checkpoints (after the capture reset, as the host's hooks are). */
 	readonly before?: Extension[];
-	readonly sandboxes?: Sandboxes;
 	/** Wraps the environments the checkpoints (not the tools) use. */
 	readonly wrapEnv?: (env: EnvBuilder) => EnvBuilder;
 	/** Wraps the environments the tools (not the checkpoints) use. */
@@ -95,7 +89,6 @@ interface SessionOptions {
 
 async function session(options: SessionOptions) {
 	const directory = options.directory ?? mkdtempSync(join(tmpdir(), "pi-durable-checkpoints-session-"));
-	const sandboxes = options.sandboxes ?? new Sandboxes();
 	const faux = fauxProvider();
 	const models = createModels();
 	models.setProvider(faux.provider);
@@ -116,10 +109,9 @@ async function session(options: SessionOptions) {
 		cwd: options.work,
 		agents: { get: () => profile, resolveModel: () => ({}), subagentModel: () => ({ thinkingLevel: "medium" }), describe: () => "", all: [profile] } as unknown as Agents,
 		profiles: new Profiles({ agentDir: tmpdir(), cwd: tmpdir(), trusted: false }),
-		sandboxes,
 		harness: undefined,
 	};
-	const envs = new ExecutionEnvs(options.work, options.sandboxes);
+	const envs = new ExecutionEnvs(options.work);
 	const approvals = new Approvals();
 	const asked: ChoiceRequest[] = [];
 	if (options.choose !== undefined) {
@@ -405,7 +397,7 @@ test("a non-isolated subagent's edit is in its parent's history: main's rewind r
 		assert.equal((await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context)).status, "done");
 		assert.deepEqual([s.file("s.txt"), s.file("m.txt")], [undefined, undefined]);
 
-		// One in its own worktree or sandbox keeps its edits to itself: they come back through git.
+		// One in its own worktree keeps its edits to itself: they come back through git.
 		const isolated = await s.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
 		await s.harness.commit(async (tx) => {
 			Object.assign(await tx.doc(Identity, isolated.id), { parent: s.root.id, worktree: { path: "/w", branch: "b", base: "c" } });
@@ -582,54 +574,6 @@ test("the capture sees the arguments an earlier hook rewrote", async () => {
 	}
 });
 
-test("in an sbx sandbox: the capture reads and the rewind writes through the sandbox's environment", async () => {
-	Object.assign(process.env, {
-		GIT_AUTHOR_NAME: "test",
-		GIT_AUTHOR_EMAIL: "test@example.invalid",
-		GIT_COMMITTER_NAME: "test",
-		GIT_COMMITTER_EMAIL: "test@example.invalid",
-		GIT_CONFIG_NOSYSTEM: "1",
-		GIT_CONFIG_GLOBAL: "/dev/null",
-	});
-	const provider: FakeProvider = await fakeProvider();
-	const work = checkout();
-	execFileSync("git", ["init", "-q", "-b", "main", work]);
-	execFileSync("git", ["-C", work, "add", "-A"]);
-	execFileSync("git", ["-C", work, "commit", "-q", "-m", "first"]);
-	const config = parseConfig({ defaultKind: "dev", providers: { fake: {} }, kinds: { dev: { provider: "fake" } } });
-	const sandboxes = new Sandboxes(() => new Sbx(config, { factories: new Map([["fake", () => provider]]) }));
-	const s = await session({
-		work,
-		sandboxes,
-		main: [write("made.txt", "in the vm"), call("edit", { path: "b.txt", edits: [{ oldText: "orig", newText: "changed" }] }), say("done")],
-	});
-	try {
-		const { ref } = await sandboxes.ensure({ name: sandboxName("session-1", "session-dev"), kind: "dev", repo: work, purpose: "session" });
-		await s.harness.commit(async (tx) => {
-			(await tx.doc(SessionSandbox)).ref = ref;
-		}, context);
-		await s.prompt("go");
-		const env = await s.envs.env({ conversationId: s.root.id, cwd: work, read: s.harness }, context);
-		assert.match(env.id, /^sbx:/u);
-		const tracked = await s.tracked();
-		assert.equal(tracked["made.txt"]?.env, env.id);
-		assert.ok(tracked["made.txt"]?.path.endsWith("/made.txt") && tracked["made.txt"].path !== join(work, "made.txt"), "its path on the sandbox");
-		assert.deepEqual([tracked["made.txt"]?.current, tracked["b.txt"]?.before], [sha("in the vm"), [sha("orig\n")]]);
-		assert.equal(s.file("made.txt"), undefined, "the local checkout was not written");
-		assert.equal(getOrThrow(await env.readTextFile("b.txt", context)), "changed\n");
-
-		const points = await s.checkpoints.points(s.root, context);
-		const result = await s.checkpoints.rewind({ conversation: s.root, at: points[0]!.entry, mode: "code" }, context);
-		assert.equal(result.status, "done");
-		assert.equal(getOrThrow(await env.exists("made.txt", context)), false);
-		assert.equal(getOrThrow(await env.readTextFile("b.txt", context)), "orig\n");
-		assert.equal(s.file("b.txt"), "orig\n", "the local file was never touched");
-	} finally {
-		await s.close();
-		await provider.cleanup();
-	}
-});
-
 test("a capture whose call never recorded its result is settled on reopen as a change nobody read: a rewind asks", async () => {
 	const work = checkout();
 	const s = await session({ work, main: [say("hello")] });
@@ -645,10 +589,10 @@ test("a capture whose call never recorded its result is settled on reopen as a c
 				name: "b.txt",
 				before,
 			};
-			// And one whose environment (a sandbox) is gone: its file cannot be read at all.
+			// And one whose environment (another machine) is gone: its file cannot be read at all.
 			(await tx.doc(Captures, s.root.id)).pending["999998"] = {
-				key: "sbx:fake:gone|/work/x.txt",
-				env: "sbx:fake:gone",
+				key: "remote:gone|/work/x.txt",
+				env: "remote:gone",
 				path: "/work/x.txt",
 				name: "x.txt",
 				before,
@@ -660,7 +604,7 @@ test("a capture whose call never recorded its result is settled on reopen as a c
 		// What the call wrote and what was done to the file while the session was down cannot be told apart.
 		assert.deepEqual([tracked["b.txt"]?.before, tracked["b.txt"]?.current], [[sha("orig\n")], UNKNOWN]);
 		assert.equal(tracked["x.txt"]?.untracked, undefined, "one unread change does not end the file's history");
-		assert.deepEqual(tracked["x.txt"], { env: "sbx:fake:gone", path: "/work/x.txt", name: "x.txt", before: [sha("orig\n")], current: UNKNOWN });
+		assert.deepEqual(tracked["x.txt"], { env: "remote:gone", path: "/work/x.txt", name: "x.txt", before: [sha("orig\n")], current: UNKNOWN });
 		assert.deepEqual((await s.harness.snapshot(Captures, s.root.id, context))?.pending, {});
 		assert.ok(await s.checkpoints.history.has(sha("half written\n")), "what was found is kept all the same");
 		const points = await s.checkpoints.points(s.root, context);

@@ -4,7 +4,6 @@ description: Implementation on Codex (GPT-5.6 Sol) - for an alternative attempt 
 model: openai-codex/gpt-5.6-sol
 thinking: high
 isolation: worktree
-# Opt in to a sandbox VM instead: isolation: sandbox (or sandbox:<kind>), keepSandbox: true to keep it (docs/pi-durable.md)
 ---
 You implement the task completely, run the relevant checks, and commit your work on your branch with a clear message
 before you answer.

@@ -164,7 +164,7 @@ export function nameTab(text: string, window: string | undefined): string {
  * When to reach for Rex, as triggers the model can match against what it is about to do: a general "use Rex
  * proactively" with a pointer to a skill left agents renaming their tab and nothing else. The one place `watch`'s `pane`
  * is suggested (with SUBAGENT_REX and MEMBER_REX; the parameter's description says a rerun under the same name replaces
- * the finished tab), so a sandbox conversation, which gets no rex section, never hears of it. Mirrored in pi-next's rex extension, which has no `watch` tool.
+ * the finished tab), so a conversation outside Rex, which gets no rex section, never hears of it. Mirrored in pi-next's rex extension, which has no `watch` tool.
  */
 export const USE_REX = [
 	"Use Rex unprompted where it lets the user see and check your work; the rex skill has the commands (read it before",

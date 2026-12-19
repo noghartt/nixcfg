@@ -249,10 +249,10 @@ test("a command that cannot start is a notice and records nothing; closing recor
 		assert.equal(await failing(() => gone.local(join(h.directory, "missing"))).run(h.root, "echo never", false), undefined);
 		assert.match(h.notices.join("\n"), /error: Shell command failed: Working directory does not exist/u);
 		const blocked = failing(async () => {
-			throw new Error("the session's sandbox failed");
+			throw new Error("the environment is gone");
 		});
 		assert.equal(await blocked.run(h.root, "echo never", false), undefined);
-		assert.match(h.notices.join("\n"), /error: Shell command not run: the session's sandbox failed/u);
+		assert.match(h.notices.join("\n"), /error: Shell command not run: the environment is gone/u);
 		assert.equal((await h.shellEntries()).length, 0, "neither is recorded");
 		const before = (await h.shellEntries()).length;
 		assert.ok(h.shells.start(h.root, "sleep 30", false));

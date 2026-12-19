@@ -1093,7 +1093,7 @@ async function linkTarget(host: Host, api: ToolExecutionApi, signalled: Context)
 	return { conversation: api.conversationId };
 }
 
-/** The environment the conversation's tools read files in (a worktree, a sandbox), else this machine at its directory. */
+/** The environment the conversation's tools read files in (a worktree), else this machine at its directory. */
 async function filesOf(host: Host, api: ToolExecutionApi, signalled: Context): Promise<ExecutionEnv> {
 	if (api.env !== undefined) return api.env;
 	const cwd = (await api.snapshot(AgentDoc, api.conversationId, signalled))?.cwd ?? host.cwd;
@@ -1124,8 +1124,8 @@ function createArtifactsExtension(
 	const limits: PublishLimits = { ...LIMITS, ...options.limits };
 
 	/**
-	 * The path `publish` may send, resolved where the conversation's tools run: inside its working directory (worktree,
-	 * sandbox checkout), or outside it with the user's approval. Never `~` or hidden paths, nor the token file.
+	 * The path `publish` may send, resolved where the conversation's tools run: inside its working directory (its
+	 * worktree), or outside it with the user's approval. Never `~` or hidden paths, nor the token file.
 	 */
 	const publishable = async (env: ExecutionEnv, given: string, signalled: Context): Promise<string> => {
 		const path = given.trim();

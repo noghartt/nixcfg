@@ -49,7 +49,6 @@ export type TraceAgent = {
 	coordinator?: boolean;
 	background?: boolean;
 	worktree?: string;
-	sandbox?: string;
 	model?: string;
 	thinking?: string;
 	cost: number;
@@ -453,7 +452,6 @@ export class TraceModel {
 			...(swarm?.coordinator === id ? { coordinator: true } : {}),
 			...(identity?.background === true ? { background: true } : {}),
 			...(worktree === undefined ? {} : { worktree }),
-			...(identity?.sandbox === undefined ? {} : { sandbox: identity.sandbox.name }),
 			...((cache.agent?.model ?? lastAnswer?.model) === undefined ? {} : { model: cache.agent?.model ?? lastAnswer!.model! }),
 			...(cache.agent?.thinking === undefined ? {} : { thinking: cache.agent.thinking }),
 			cost,
@@ -488,7 +486,6 @@ export class TraceModel {
 			if (live.compactions?.[0] !== undefined) return { status: "working", activity: "compacting" };
 			return { status: "working", activity: live.generation !== undefined ? "writing" : "working" };
 		}
-		if (cache.identity?.stopped === true) return { status: "stopped" };
 		if (lastAnswer?.stop === "error" || lastAnswer?.stop === "aborted") {
 			return { status: lastAnswer.stop === "error" ? "failed" : "stopped", ...(lastAnswer.error ? { activity: lastAnswer.error } : {}) };
 		}

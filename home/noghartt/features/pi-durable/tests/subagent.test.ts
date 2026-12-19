@@ -38,7 +38,6 @@ import { createMessaging, replyNote, sendToSession, startInbox } from "./messagi
 import { Profiles } from "./profiles.ts";
 import { createPiPrompt, SUBAGENT_CODEMODE_GUIDELINE } from "./prompt.ts";
 import { PiResources } from "./resources.ts";
-import { Sandboxes } from "./sandbox.ts";
 import { answersToParent, Background, Identity, MESSAGE_KIND, REPORT_KIND } from "./state.ts";
 import { createOrchestration, cutAnswer, fitAnswers, stopSubagentWatchers } from "./subagent.ts";
 import { createWatchExtension, stopWatchers } from "./watch.ts";
@@ -71,7 +70,6 @@ async function session(script: Record<Who, Step[]>, thinkingLevel?: ModelThinkin
 		agents: new Agents(sources, undefined as never),
 		profiles,
 		registry,
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	registry.install(CodingTools);
@@ -563,8 +561,8 @@ test("stopping a branch from another conversation leaves the branch's watchers a
 		await s.ask("stop the branch");
 		const stopped = (await results(s.harness, s.root.id, "conversations")).at(-1)!;
 		assert.match(stopped, new RegExp(`^Stopped the current work of branch #${branchId}; it keeps its transcript and takes new messages\\.$`, "u"), stopped);
-		// The stop left an empty Identity document on the branch; that does not make it a subagent.
-		assert.deepEqual(await s.harness.snapshot(Identity, branch.id, context), {});
+		// A branch has no Identity of its own: it is nobody's subagent.
+		assert.equal(await s.harness.snapshot(Identity, branch.id, context), undefined);
 		assert.equal((await watcherStates(s.harness, branch.id))["branch-tick"], false, "the branch's watcher runs on");
 		assert.equal((await watcherStates(s.harness, s.root.id))["main-tick"], false, "and so does main's");
 		// The helper /stop uses too (with the Harness as reader, as the TUI has no tool call).

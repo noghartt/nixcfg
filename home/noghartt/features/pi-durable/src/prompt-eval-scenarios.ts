@@ -66,10 +66,10 @@ export function flattenCalls(calls: readonly CallRecord[]): CallRecord[] {
 
 const argsText = (call: CallRecord): string => JSON.stringify(call.arguments);
 
-/** Shell text a turn would run: bash commands, watch commands, sandbox commands, and codemode sources. */
+/** Shell text a turn would run: bash commands, watch commands, and codemode sources. */
 export function shellText(turn: Turn): string[] {
 	return turn.calls.flatMap((call) => {
-		if (["bash", "watch", "sandbox_run"].includes(call.name) && typeof call.arguments.command === "string") {
+		if (["bash", "watch"].includes(call.name) && typeof call.arguments.command === "string") {
 			return [call.arguments.command];
 		}
 		if (call.name === "codemode" && typeof call.arguments.code === "string") return [call.arguments.code];

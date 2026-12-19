@@ -10,7 +10,6 @@ import { profileOf } from "./capabilities.ts";
 import { allowsSkill } from "./profiles.ts";
 import type { PiResources } from "./resources.ts";
 import { createRexContext } from "./rex.ts";
-import { SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy } from "./shell-env.ts";
 import { answersToParent, Identity } from "./state.ts";
 
@@ -69,14 +68,6 @@ const CONTRIBUTIONS = {
 			"Use parallel instead of consecutive subagent calls when tasks do not depend on each other. Every task is a full agent run, so group small steps into one task.",
 		],
 	},
-	sandbox_run: {
-		snippet: "Run one command in a fresh sandbox VM (default kind job), optionally seeded with the repo, and download artifacts",
-		guidelines: [],
-	},
-	sandbox_pull: {
-		snippet: "Bring a sandbox's git branches into the local repository as sbx/<sandbox>/<branch>",
-		guidelines: [],
-	},
 	watch: {
 		snippet:
 			"Start a background task or watcher (a command, with exit or output match; file changes; a timer) that wakes you with a message",
@@ -115,11 +106,6 @@ const AGENCY = [
 	"Do not end a turn with an offer like \"Should I ...?\" or \"Want me to ...?\" for work you can do: do it, or end because you are done or blocked on the user, and say which.",
 	"Repository and user rules that restrict actions still apply and outrank asking: a rule that says never means never, even when the user asks for the step.",
 ].join("\n");
-
-/** For conversations whose tools run in a sandbox: what it is, its network, ports, and what comes back. */
-export const SANDBOX_SECTION = section("sandbox", (input) =>
-	input.env instanceof SandboxExecutionEnv ? input.env.describe() : undefined,
-);
 
 /**
  * Said while the scrub is on (`src/shell-env.ts`): a model whose command fails for want of an API key otherwise tends to
@@ -191,13 +177,8 @@ export function createPiPrompt(resources: PiResources) {
 				const piSection = section(key, async (input, context) => (await build(input, context))[key], { tag: false });
 				return key === "rules" ? [piSection, section("agency", () => AGENCY)] : [piSection];
 			}),
-			// In a sandbox (`src/sandbox.ts`): that the tools run on another machine, its network, ports, and what comes back.
-			SANDBOX_SECTION,
-			// Inside a Rex terminal: which Rex session and pane this is, and how to drive Rex (`src/rex.ts`). Not in a
-			// sandbox, whose commands cannot reach the Rex server.
-			...(rex === undefined
-				? []
-				: [section("rex", (input, context) => (input.env instanceof SandboxExecutionEnv ? undefined : rex(input, context)))]),
+			// Inside a Rex terminal: which Rex session and pane this is, and how to drive Rex (`src/rex.ts`).
+			...(rex === undefined ? [] : [section("rex", rex)]),
 		],
 	});
 }

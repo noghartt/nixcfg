@@ -23,8 +23,8 @@ import { type AgyOutcome, DEFAULT_MODEL as AGY_DEFAULT_MODEL, execAgy } from "./
 import { type Host, oneLine } from "./host.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { type AgentDefinition, agySubagentModel } from "./agents.ts";
-import { Identity, MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
-import { Anchor, type ChildSpec, createChild, inherited, parentOf, prepareChild, wrapUp } from "./subagent.ts";
+import { MESSAGE_KIND, Swarm, type SwarmMember, type SwarmPost, type SwarmState, type WorktreeInfo } from "./state.ts";
+import { Anchor, type ChildSpec, createChild, inherited, parentOf, prepareChild } from "./subagent.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
 import { rootOf, TodoDoc, type TodoItem, todoSummary } from "./todo.ts";
 
@@ -253,13 +253,9 @@ async function memberModel(reader: DocumentReader, member: Readonly<SwarmMember>
 }
 
 /** How to reach a member outside the board: its conversation, or its agy conversation. */
-/** A member's own branch, local or in the session's sandbox, and where it is. */
+/** A member's own branch, and where it is. */
 function memberBranch(member: Readonly<SwarmMember>): { branch: string; at: string } | undefined {
-	if (member.worktree !== undefined) return { branch: member.worktree.branch, at: member.worktree.path };
-	if (member.sandboxWorktree !== undefined) {
-		return { branch: member.sandboxWorktree.branch, at: `${member.sandboxWorktree.path} in sandbox ${member.sandboxWorktree.sandbox}` };
-	}
-	return undefined;
+	return member.worktree === undefined ? undefined : { branch: member.worktree.branch, at: member.worktree.path };
 }
 
 function memberWhere(member: Readonly<SwarmMember>): string {
@@ -651,14 +647,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 			const record = swarm.members[member]!;
 			// An Antigravity member's run sees the mark and stops agy.
 			if (record.conversationId !== undefined) await (await api.conversation(record.conversationId, context))?.abort(context);
-			// A member in a sandboxed session works in a worktree inside the sandbox; that one is wrapped up there.
-			const identity = record.conversationId === undefined ? undefined : await api.snapshot(Identity, record.conversationId, context);
-			const worktree =
-				record.worktree !== undefined
-					? await summarizeWorktree(record.worktree, true)
-					: identity?.sandbox !== undefined
-						? await wrapUp(host.sandboxes, identity, true)
-						: undefined;
+			const worktree = record.worktree === undefined ? undefined : await summarizeWorktree(record.worktree, true);
 			lines.push(`Killed ${member}.${worktree === undefined ? "" : ` ${worktree}`}`);
 		}
 		return text(lines.join("\n\n"));
@@ -719,13 +708,7 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 		const profile = host.agents.get(args.agent.trim());
 		const agy = profile.runner === "antigravity";
 		const agyModel = agySubagentModel(profile.model ?? AGY_DEFAULT_MODEL, args.thinking, profile.light);
-		// Members hand work over through local branches the coordinator merges, so a sandbox agent joins in a worktree.
-		const isolation =
-			args.workspace === "worktree" || (args.workspace === undefined && profile.isolation.startsWith("sandbox"))
-				? "worktree"
-				: args.workspace === "inherit"
-					? "none"
-					: undefined;
+		const isolation = args.workspace === "worktree" ? "worktree" : args.workspace === "inherit" ? "none" : undefined;
 		const cwd = (await api.agent(context)).cwd ?? host.cwd;
 		type Prepared = {
 			name: string;
@@ -785,16 +768,6 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 						profile: profile.name,
 						createdBy: api.taskId,
 						...(item.worktree === undefined ? {} : { worktree: item.worktree }),
-						...(item.child?.identity.sandbox?.worktreeOf === undefined
-							? {}
-							: {
-									sandboxWorktree: {
-										path: item.child.identity.sandbox.workdir!,
-										branch: item.child.identity.sandbox.branch!,
-										base: item.child.identity.sandbox.base ?? "",
-										sandbox: item.child.identity.sandbox.name,
-									},
-								}),
 					};
 					if (item.child === undefined) {
 						// Its first run is given the posts after lastRead: the brief onwards.
@@ -832,7 +805,6 @@ export function createSwarm(host: Host, orchestration: Extension): { extension: 
 				for (const item of prepared) {
 					if (known[item.name]?.createdBy === api.taskId) continue;
 					if (item.worktree !== undefined) await summarizeWorktree(item.worktree, true);
-					else if (item.child?.identity.sandbox !== undefined) await wrapUp(host.sandboxes, item.child.identity, true);
 				}
 				throw error;
 			});

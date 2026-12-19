@@ -75,8 +75,6 @@ export const UNLISTED_IN_CODEMODE: ReadonlySet<string> = new Set([
 	"lookup",
 	"research_note",
 	"research_verify",
-	"sandbox_run",
-	"sandbox_pull",
 	AGY_SUBAGENT_TOOL,
 ]);
 

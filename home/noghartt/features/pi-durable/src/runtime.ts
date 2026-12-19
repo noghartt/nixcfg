@@ -102,17 +102,6 @@ import {
 	selectSession,
 	writeMeta,
 } from "./sessions.ts";
-import {
-	failStalePending,
-	markSessionSandboxPending,
-	needsPending,
-	parseSandboxArgument,
-	Sandboxes,
-	sandboxTarget,
-	sessionSandboxProblem,
-	setSessionSandbox,
-} from "./sandbox.ts";
-import { createSandboxTools } from "./sandbox-tools.ts";
 import { parseScheduleCommand } from "./schedule-spec.ts";
 import { createdText, createSchedules, describeSchedules, scheduleStatus, staleSchedules } from "./schedules.ts";
 import {
@@ -126,13 +115,12 @@ import {
 	Queue,
 	type ScheduleRecord,
 	Schedules,
-	SessionSandbox,
 } from "./state.ts";
 import { defaultModelPerProvider, resolveCliModel } from "#pi/core/model-resolver.js";
 import { compareProviders } from "#pi/core/preferred-providers.js";
 import type { AuthSelectorProvider } from "#pi/modes/interactive/components/oauth-selector.js";
 import { loadStatus, type StatusReport, usageSince } from "./status.ts";
-import { closeBackgroundSandboxes, createOrchestration, finishStopped, markStopped, stopSubagentWatchers } from "./subagent.ts";
+import { createOrchestration, stopSubagentWatchers } from "./subagent.ts";
 import { createSwarm, endSwarm, loadSwarmBoard, startSwarm, type SwarmBoardView, swarmActivity, swarmInput } from "./swarm.ts";
 import { createSpillExtension } from "./spill.ts";
 import { envPolicy, gitDefaultsPolicy } from "./shell-env.ts";
@@ -339,13 +327,6 @@ export interface DurableController {
 	login(target: LoginTarget, interaction: AuthInteraction): Promise<void>;
 	/** Delete an extra Claude account and stop falling back to it. */
 	removeAccount(name: string): Promise<void>;
-	/**
-	 * The session's sandbox (`/sandbox`): "" shows it, "off" detaches it, a kind makes (or reattaches) the session's
-	 * sandbox of that kind, `kind:name` one with that name, anything else attaches an existing sandbox by name.
-	 */
-	sandbox(argument: string): Promise<void>;
-	/** sbx kinds, for completion. */
-	sandboxKinds(): readonly string[];
 	/** The URL of this session's trace viewer (/trace), started on first use. */
 	trace(): Promise<string>;
 	/** `/artifacts <slug>`: a slug or ID opens one in the browser, "" the index of every artifact; a notice when off. */
@@ -393,8 +374,6 @@ export type LoginTarget =
 export interface OpenDurableOptions {
 	readonly cwd?: string;
 	readonly target: SessionTarget;
-	/** `--sandbox[=kind[:name]]`: run the session's tools in a sandbox; "" for the default kind. */
-	readonly sandbox?: string;
 	/** `--profile`: the main conversation's profile. */
 	readonly profile?: string;
 	/** `--agent`: the main conversation takes this agent's instructions, model, thinking and profile. */
@@ -545,8 +524,7 @@ export function resolveStartup(options: OpenDurableOptions, agents: Agents, prof
 
 export async function openDurable(options: OpenDurableOptions): Promise<OpenDurableResult> {
 	const location = await selectSession(options.cwd ?? process.cwd(), options.target);
-	const sandboxes = new Sandboxes();
-	const envs = new ExecutionEnvs(location.cwd, sandboxes);
+	const envs = new ExecutionEnvs(location.cwd);
 	let harness: Harness | undefined;
 	let mcp: McpServers | undefined;
 	let sessionCodemode: SessionCodemode | undefined;
@@ -593,7 +571,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			agents,
 			profiles,
 			registry,
-			sandboxes,
 			harness: undefined,
 		};
 		const { orchestration, tasks: agentTasks, spawn } = createOrchestration(host);
@@ -610,7 +587,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		const artifacts: Artifacts | undefined = artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config, { approvals, openUrl: openBrowser });
 		if (artifacts !== undefined) registry.install(artifacts.extension);
 		registry.install(createResearch(location.cwd));
-		registry.install(createSandboxTools(host, approvals));
 		// Code mode for every conversation, with `models.*`, unless pi's `defaultTools` or PI_DURABLE_CODEMODE turns it off
 		// (`src/codemode.ts`); before MCP, which installs it only while it is off and a server needs it.
 		const codemode = new SessionCodemode(registry, () => readCodemodeSetting(settingsManager));
@@ -796,7 +772,7 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			update({ notices: [...state.notices, { id: nextNotice++, level, message }].slice(-20) });
 		};
 		const fail = (error: unknown): void => notice("error", error instanceof Error ? error.message : String(error));
-		// `!` commands run where the conversation's tools run (worktree, sandbox), with the scrubbed environment there.
+		// `!` commands run where the conversation's tools run (its worktree), with the scrubbed environment there.
 		const shells: ShellCommands = new ShellCommands(
 			{
 				env: async (to, signalled) =>
@@ -1407,9 +1383,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			/** A schedule fire's task context: its cancel or the close stops the waits below. */
 			within: Context = context,
 		): Promise<string> => {
-			// Fail closed: with the session's sandbox failed, the prompt is not sent at all (a pending one is waited for).
-			const target = await sandboxTarget(opened, to.id, within);
-			if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
 			// A prompt template or skill command the profile leaves out is refused, also one /queue holds for later.
 			const invoked = checked ? undefined : resources.commandOf(text);
 			if (invoked !== undefined) {
@@ -1638,14 +1611,10 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					let watchers: string | undefined;
 					if (item.taskId !== undefined) await opened.abortTask(item.taskId, context);
 					else if (item.conversationId !== undefined) {
-						// A background subagent in a sandbox is stopped for good, as with conversations stop.
-						const final = await markStopped(opened, item.conversationId, context);
 						await (await opened.conversation(item.conversationId, context))?.abort(context);
 						// Its watchers too, as with conversations stop: left running, each report would wake it to answer again.
 						const identity = await opened.snapshot(Identity, item.conversationId, context);
 						watchers = stoppedWatchersNote(await stopSubagentWatchers(opened, opened, item.conversationId, identity, {}, context));
-						const wrapped = final ? await finishStopped(opened, sandboxes, item.conversationId, context) : undefined;
-						if (wrapped !== undefined) notice("info", wrapped);
 					}
 					notice("info", `Stopped ${item.label}.${watchers === undefined ? "" : ` ${watchers}`}`);
 					requestActivity();
@@ -1712,16 +1681,12 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			btw: async (question, signal, onProgress) => {
 				const agent = agentOf(state.conversation);
 				const { messages } = await current.context(context);
-				// The btw tools run on this machine even when the conversation's tools run in a sandbox; their dialogs say so.
-				const target = await sandboxTarget(opened, current.id, context);
-				const sandbox = target.kind === "sandbox" ? target.ref.name : target.kind === "blocked" ? "(not ready)" : undefined;
 				const tools = createBtwTools({
 					cwd: location.cwd,
 					sessionId: location.id,
 					sessionDirectory: location.directory,
 					rex: inRex(),
 					ask: (request, abort) => approvals.ask(request, abort),
-					...(sandbox === undefined ? {} : { sandbox }),
 				});
 				await runBtw(accounts.models, agentModel(), agent.thinkingLevel, messages, question, signal, onProgress, tools);
 			},
@@ -1816,21 +1781,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					accounts.reload();
 					notice("info", `Removed Claude account "${name}".`);
 				}).then(() => {}),
-			// Queued like other commands, so a prompt sent while a sandbox is being made runs in it.
-			sandbox: (argument) =>
-				command(async () => {
-					notice(
-						"info",
-						await setSessionSandbox(
-							opened,
-							sandboxes,
-							argument.trim(),
-							{ sessionId: location.id, cwd: location.cwd, notice },
-							context,
-						),
-					);
-				}).then(() => {}),
-			sandboxKinds: () => sandboxes.kinds(),
 			setProfile: (name) =>
 				command(async () => {
 					const id = current.id;
@@ -1912,8 +1862,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 						return;
 					}
 					if (await isSubagent(current.id)) throw new Error("A subagent's conversation cannot take a goal; switch to main or a branch");
-					const target = await sandboxTarget(opened, current.id, context);
-					if (target.kind === "blocked" && !target.pending) throw new Error(`Not sent. ${target.reason}`);
 					await servers.beforePrompt();
 					const { message, submission } = await setGoal(current, opened, text, Date.now(), context);
 					notice("info", message);
@@ -1996,28 +1944,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 		}
 		warnResources();
 		warnDefinitions();
-		// --sandbox marks the session's sandbox pending before recovered work resumes, so nothing runs on this machine
-		// while it is being made.
-		let startSandbox: string | undefined;
-		if (options.sandbox !== undefined) {
-			try {
-				startSandbox = options.sandbox || sandboxes.sbx.config.defaultKind;
-				const target = parseSandboxArgument(startSandbox, sandboxes.kinds(), location.id);
-				// Reattaching the healthy current sandbox blocks nothing; anything else waits for it.
-				if (needsPending(await opened.snapshot(SessionSandbox, context), target.name)) {
-					await markSessionSandboxPending(opened, target.name, target.kind, context);
-				}
-			} catch (error) {
-				fail(error);
-				startSandbox = undefined;
-			}
-		}
-		if (startSandbox === undefined) {
-			// Nobody is making a sandbox left pending by a process that died: tools fail instead of waiting for it.
-			await failStalePending(opened, context);
-			const problem = sessionSandboxProblem(await opened.snapshot(SessionSandbox, context));
-			if (problem !== undefined) notice("warning", problem);
-		}
 		// `--agent` and `--profile` (resolved before the session opened) set up main before recovered work resumes, the
 		// profile first, so instructions never run without it; a switch while main is busy waits for its turn.
 		if (startup.agent !== undefined) {
@@ -2064,7 +1990,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 			if (pendingSwitches.has(id)) await promote(id);
 			return expandPrompt(to, text, false, within);
 		});
-		if (startSandbox !== undefined) void controller.sandbox(startSandbox);
 		// Messages from other sessions, also those sent while this one was closed.
 		// Prompts and Esc from `pi-durable follow` panes (a /tree branch opened beside this one in Rex) go to their branch.
 		const stopInbox = startInbox(location.directory, opened, report, {
@@ -2119,15 +2044,6 @@ export async function openDurable(options: OpenDurableOptions): Promise<OpenDura
 					await todoFollow.stop();
 					// The dashboard shows a closed session without live status.
 					await writeMeta(location.directory, { live: undefined }).catch(() => {});
-					// The TUI is gone by now, so anything left behind is said on stderr.
-					for (const line of await closeBackgroundSandboxes(
-						opened,
-						sandboxes,
-						state.conversations.map((summary) => summary.id),
-						context,
-					).catch((error: unknown) => [`Background sandboxes were not cleaned up: ${String(error)}`])) {
-						console.error(`pi-durable: ${line}`);
-					}
 					try {
 						// Close writes no outcome: a running turn resumes with --continue.
 						await opened.close(context);

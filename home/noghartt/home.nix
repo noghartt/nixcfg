@@ -13,7 +13,6 @@
     ./features/pi
     ./features/pi-durable
     ./features/pi-next
-    ./features/sandbox
   ];
 
   home.sessionVariables.NIXCFG = "${config.home.homeDirectory}/www/nixcfg";

@@ -31,8 +31,6 @@ export interface BtwEnv {
 	readonly rex: boolean;
 	/** The session's approval dialog (`Approvals.ask`); without one, everything that must ask is refused. */
 	readonly ask?: (request: ApprovalRequest, signal: AbortSignal) => Promise<boolean>;
-	/** The sbx sandbox the session's tools run in, if any: the btw tools still run on this machine, and the dialog says so. */
-	readonly sandbox?: string;
 }
 
 /** Each of a rex call's stdout and stderr, and a read, stay within this. */
@@ -62,11 +60,6 @@ async function approve(env: BtwEnv, request: ApprovalRequest, signal: AbortSigna
 	const allowed = env.ask === undefined ? false : await env.ask(request, signal);
 	signal.throwIfAborted();
 	if (!allowed) throw new Error(`Not allowed: the user declined (${request.title}).`);
-}
-
-/** What the dialog adds when the session's tools run in a sandbox: this one does not. */
-function sandboxNote(env: BtwEnv, what: string): string {
-	return env.sandbox === undefined ? "" : ` · This session's tools run in sandbox ${env.sandbox}; ${what} runs on this machine, outside it.`;
 }
 
 /** `rex` arguments with `--autostart=false` (never start a server from a side question) before any `--` command. */
@@ -126,7 +119,7 @@ function rexTool(env: BtwEnv): BtwTool {
 		execute: async (args, signal) => {
 			const given = strings(args.args, "args");
 			if (!rexReadOnly(given)) {
-				await approve(env, { title: "/btw wants to run rex", message: `rex ${oneLine(given.join(" "), 300)}${sandboxNote(env, "it")}` }, signal);
+				await approve(env, { title: "/btw wants to run rex", message: `rex ${oneLine(given.join(" "), 300)}` }, signal);
 			}
 			const argv = rexArgv(given);
 			let code = 0;
@@ -209,7 +202,7 @@ function spawnSessionTool(env: BtwEnv): BtwTool {
 				env,
 				{
 					title: "/btw wants to start a new agent session",
-					message: `a Rex ${plan.placement} "${plan.label}" in ${plan.cwd}${args.reference === true ? ", reading this session" : ""}: "${prompt}"${sandboxNote(env, "the new session")}`,
+					message: `a Rex ${plan.placement} "${plan.label}" in ${plan.cwd}${args.reference === true ? ", reading this session" : ""}: "${prompt}"`,
 				},
 				signal,
 			);
@@ -283,7 +276,7 @@ function readTool(env: BtwEnv): BtwTool {
 			// Symlinks resolved on both sides, so a link inside the directory cannot reach outside it unasked.
 			const root = await realpath(env.cwd).catch(() => resolve(env.cwd));
 			if (real !== root && !real.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) {
-				await approve(env, { title: "/btw wants to read a file outside the session's directory", message: `${real}${sandboxNote(env, "the read")}` }, signal);
+				await approve(env, { title: "/btw wants to read a file outside the session's directory", message: real }, signal);
 			}
 			let read: { text: string; truncated: boolean };
 			try {

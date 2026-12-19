@@ -53,7 +53,7 @@ is shown as Pi's collapsed skill card; the expand key opens it, as it does tool 
 Any other `/...` text goes to the model. `!command` and `!!command` run shell commands (Shell commands below).
 
 Commands: `/model`, `/thinking`, `/tree`, `/fork`, `/rewind`, `/clone`, `/switch`, `/stop`, `/agents`, `/profiles`,
-`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/artifacts`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/sandbox`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
+`/dashboard`, `/btw`, `/goal`, `/queue`, `/todo`, `/schedule`, `/status`, `/trace`, `/artifacts`, `/accounts`, `/mcp`, `/swarm`, `/research`, `/hooks`, `/label`, `/tasks`, `/notices`, `/compact`, `/new`, `/resume`, `/name`, `/session`, `/copy`,
 `/reload`, `/trust`, `/quit`. Enter prompts when idle and steers when busy; the follow-up key
 queues a follow-up (see Goals and the queue for how `/queue` differs); Esc aborts; Shift+Tab cycles thinking. Ctrl+G (pi's `app.editor.external`) hands the
 terminal to the external editor on the prompt (pi's `externalEditor` setting, else `$VISUAL`, else
@@ -128,8 +128,7 @@ It has a small tool loop of its own (`src/btw-tools.ts`), run in this process wi
 request offers no tools: the calls so far and their results go in serialized (as text, since some
 providers refuse tool blocks without definitions) with a note to answer now, so every call made
 has its result seen. The tools:
-`read` (a local file, read-only; the host's files even when the session's tools run in a
-sandbox), and inside Rex only `rex` (the Rex CLI with an argv array, no shell, `--autostart=false`
+`read` (a local file, read-only), and inside Rex only `rex` (the Rex CLI with an argv array, no shell, `--autostart=false`
 inserted before any `--`, 30 s timeout, exit code and bounded stdout/stderr: open tabs and splits,
 run a command in a new tab, read other panes, list sessions) and `spawn_session` (a new
 pi-durable session in a Rex tab or split, `placement`, in `cwd` (default this session's), tab
@@ -160,10 +159,6 @@ no dialog up, everything that must ask is refused):
   stats first and reads only regular files (a FIFO or a device never blocks it), at most 512 KiB
   through one file handle in chunks, honouring the abort; the text shown stays within 40,000
   characters.
-- When the session's tools run in an sbx sandbox, each dialog says so: the btw tools run on this
-  machine, outside it. spawn_session's new session runs locally too: `--sandbox=<name>` would
-  attach a second session to the same VM and checkout (seeded from this session's cwd, owned and
-  reaped by this session), so it is not passed.
 
 Once answered, Shift+S / Shift+W in the panel (listed in its footer inside Rex) fork the btw into
 a new session in a Rex split / tab: `pi-durable --draft <file>` in this session's cwd, its editor
@@ -210,18 +205,17 @@ both back to how they were before an earlier message.
 **Shell commands.** As in pi, `!command` runs a command and adds its output to the conversation's context for the
 next model request without starting a run, and `!!command` runs it without adding it (`src/shell.ts`); a bare `!` is a
 prompt. pi's `shellCommandPrefix` setting is joined to the command with a newline (the entry keeps the command as
-typed). It runs through the shown conversation's `ExecutionEnv`, as the model's bash does: in its worktree, in its own
-or the session's sandbox (one still being made is waited for, a failed one runs nothing), else locally with the
-scrubbed environment, without the git defaults (Secrets in commands, under Tools). It is the user's own command, so profiles do not filter it;
+typed). It runs through the shown conversation's `ExecutionEnv`, as the model's bash does: in its worktree, else in the session's
+directory, with the scrubbed environment, without the git defaults (Secrets in commands, under Tools). It is the user's own command, so profiles do not filter it;
 pi's `PI_*` session variables are not set for it, as in pi.
 
 - Display: a prompt starting with `!` gets pi's bash-mode border. The output streams into pi's bash card
   (`BashExecutionComponent`, dim for `!!`) below the transcript, which shows a non-zero exit code, `(cancelled)`, and the
   full-output path when the output was cut; the expand key toggles it like tool output. Output is bounded as pi bounds
   it: ANSI and binary garbage stripped, the tail kept within 2000 lines / 50 KB, and past those the environment keeps
-  the complete output in a temp file, as for bash (in a sandbox, on the sandbox).
-- Esc follows pi: while the agent works it aborts the agent; otherwise it kills a running command (its process group,
-  or in a sandbox the remote one); with nothing running it clears a `!` prompt. One command at a time: another `!`
+  the complete output in a temp file, as for bash.
+- Esc follows pi: while the agent works it aborts the agent; otherwise it kills a running command (its process group);
+  with nothing running it clears a `!` prompt. One command at a time: another `!`
   while one runs is refused with a warning and stays in the editor. A command that cannot start (no environment, a
   missing directory) is an error notice and is recorded nowhere, as in pi. The follow-up key treats a `!`/`!!` prompt
   as Enter does (pi, while the agent works, queues it for the model as text, so a private `!!` would reach the
@@ -369,7 +363,7 @@ a goal set during evaluation holding the queue, a queued prompt kept apart from 
 drain (sending a missed prompt, nothing while busy or after an abort), a drop that survives the head leaving, and
 the todo list in the evaluator's request (open and done apart, capped at a quarter of a small window's budget) and in a continuation (the open items); plus the
 verdict parser. `tests/btw.test.ts` covers the btw loop (no tools on its last request), `rexReadOnly`,
-the approvals of `rex`, `spawn_session` and `read` (refused without a dialog, sandbox named), label
+the approvals of `rex`, `spawn_session` and `read` (refused without a dialog), label
 normalising, `read`'s bounds, handoff modes and removal, and `takeHandoff` leaving user files alone.
 
 ## Todo list
@@ -379,7 +373,7 @@ extension), after Claude Code's todo tool, with one difference: several agents e
 has granular actions instead of replacing the whole list, and each action is one Durable commit.
 
 **Scope.** One list per root conversation: main, and each `/tree` branch (a fork, also `/fork` and `/clone`), has
-its own. Every subagent (foreground, background, `parallel` children, worktree- or sandbox-isolated, `/agents
+its own. Every subagent (foreground, background, `parallel` children, worktree-isolated, `/agents
 spawn`), every swarm member and the coordinator use the list of the root they descend from, found by following
 `pi-durable.identity` parents up to a conversation that has none (a swarm member's parent is the coordinator, which
 is main or a branch). A branch of a subagent has no Identity (forks start without it), so it is a root of its own,
@@ -515,7 +509,7 @@ prompt to a conversation at a time or on a recurrence, after Claude Code's `/loo
   `pi.user`, it does not resume a paused goal.
 - **Expansion.** The prompt is expanded when it fires, by the `expandPrompt` a typed prompt goes through: skills,
   prompt templates and `@session:`/`@agent:`/`@label:` references, so references are fresh, with the profile's command
-  check and a failed session sandbox refusing it. As for a typed prompt, it waits for the open's SessionStart hooks to
+  check. As for a typed prompt, it waits for the open's SessionStart hooks to
   write their context first (a fire past due at reopen wakes with `resume()`, before them; the expander is only resolved
   after they start), and a profile switch left waiting by a run that stopped before its after-run step is applied first
   (`promote`), so the fire runs under it. The fire task's context goes through, so a cancel or close stops a fire
@@ -753,8 +747,7 @@ matches everything. Claude Code tools without a counterpart here (`Glob`, `Grep`
 stdin and the conversation's cwd (a subagent's worktree; the session's cwd when that directory does not exist
 here). Hooks are the user's configuration, so they get pi-durable's whole environment, not the scrubbed one
 model commands get, plus `PI_DURABLE_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` (the session's cwd) and
-`PI_DURABLE_SESSION_DIR`; and they run locally also when the session's tools run in an sbx sandbox, as MCP
-servers do, so paths in `tool_input` are the local ones the model wrote. The matching hooks of one event run side
+`PI_DURABLE_SESSION_DIR`. The matching hooks of one event run side
 by side. Past its timeout, or when the run is aborted (Esc), the whole group is killed. Exit 0 means go on, with
 stdout read as JSON when it is an object; exit 2 blocks with stderr, where the event can block; any other exit,
 a timeout, or a command that cannot start is a warning notice and does not block, as in Claude Code (so a hook
@@ -827,7 +820,7 @@ refuses, parks or is stopped in.
 
 - `beforeTool` resolves the call's `path` as the tool will (then canonically, as Durable's file mutation queue keys
   files, so one file reached through a symlinked directory has one history), reads the file through the conversation's
-  `ExecutionEnv` (`ExecutionEnvs.env`: this machine, a worktree, or an sbx sandbox), stores the content as a blob, and
+  `ExecutionEnv` (`ExecutionEnvs.env`: the session's directory or a worktree), stores the content as a blob, and
   records the pre-image against the call's task in the conversation document `pi-durable.file-captures`. Durable hooks
   have no commit of their own, so the hook commits through the Harness; it runs before the call's intent is committed,
   so a rerun after a crash records what is there then, and it never runs once the tool may have written.
@@ -841,7 +834,7 @@ refuses, parks or is stopped in.
   whatever was done to the file while the session was down. If the file is as the call found it, nothing is recorded;
   if it holds exactly what a `write` was to write, that is recorded; anything else is recorded as a change whose
   result is unknown (`current: "unknown"`, `UNKNOWN`), so a rewind takes the file as changed outside and asks. The
-  same when the file's environment is gone (a sandbox removed since): that one change is unread, the file stays
+  same when the file's environment is gone: that one change is unread, the file stays
   tracked.
 - A capture that fails (an unreadable environment, a commit refused while closing) is a warning notice and removes the
   call's capture, so none of an earlier pass stands in; the edit is not refused because its checkpoint failed.
@@ -850,7 +843,7 @@ refuses, parks or is stopped in.
   pre-image, so the state between their writes is in no history; a rewind to before both still restores the right
   content.
 
-**Blobs.** Contents live on this machine in `<session dir>/file-history/<sha256>`, also for files in a sandbox:
+**Blobs.** Contents live on this machine in `<session dir>/file-history/<sha256>`:
 content-addressed, so a version is stored once however often it recurs, mode 0600 in a 0700 directory since edited
 files can hold secrets. A blob is written to a temp file, flushed (`fsync`), renamed into place, and the directory
 flushed, all before the commit that names it, so a power loss cannot leave a capture without its content. A blob
@@ -862,7 +855,7 @@ version of every edited file, pre-image and post-image, so about the sum of the 
 produced, plus each file's original; `du -sh <session dir>/file-history` shows it.
 
 **The model.** `pi-durable.files` is a rewindable conversation document with `fork: "asOf"`. It maps each tracked
-file, keyed by environment and path (`ExecutionEnv.id`, `node:local` or `sbx:<provider>:<id>`, and the canonical
+file, keyed by environment and path (`ExecutionEnv.id`, `node:local`, and the canonical
 absolute path there), to `before`, the list of its pre-images, one per change, oldest first, and `current`, its content
 after the latest change; a hash names a blob and `null` means the file does not exist.
 
@@ -887,11 +880,11 @@ after the latest change; a hash names a blob and `null` means the file does not 
   changes, 100 MB at 40,000). Hence few bases; a document per file would make it linear and is not done.
 
 **Subagents.** A subagent without isolation works in its parent's directory, so each of its changes is written into its
-own document and, in the same commit, into every ancestor's up to the first conversation with its own worktree or
-sandbox (`sharers`, by `pi-durable.identity`'s `parent`, `worktree` and `sandbox`; swarm members follow the same rule).
+own document and, in the same commit, into every ancestor's up to the first conversation with its own worktree
+(`sharers`, by `pi-durable.identity`'s `parent` and `worktree`; swarm members follow the same rule).
 The changes land in the parent's history in commit order with its own, so rewinding main to a message before a
 `subagent` or `parallel` call restores what the children wrote, background ones included. A subagent isolated in a
-worktree or a sandbox changes its own checkout and is outside its parent's rewind: its work comes back as a git branch.
+worktree changes its own checkout and is outside its parent's rewind: its work comes back as a git branch.
 
 **`/rewind`** is a session command. It opens pi's tree selector under the `/fork` header (`branchTree`) on a chain of
 the shown conversation's user messages (`pi.user` entries of its visible history, inherited ones included; a Stop
@@ -914,11 +907,11 @@ onto a branch, has a history that no longer matches the disk; rewinding there fi
 and asks.
 
 **Nobody at work.** Files are not restored under a working agent. A restore is refused, with nothing changed, while
-any conversation whose tools work in the same place has a run (`workingInCheckout`: the same sandbox or this machine,
-and the same working directory, read from `pi-durable.identity`, the sandbox documents and `pi.agent`'s `cwd`), or
+any conversation whose tools work in the same place has a run (`workingInCheckout`: the same working directory,
+read from `pi.agent`'s `cwd`), or
 while a `!` command runs. That covers the conversation itself, main while a branch is rewound, sibling branches, swarm
-members on the shared checkout, and a background subagent's children; a subagent or member in its own worktree or
-sandbox works elsewhere and does not count. It is asked three times (`CheckpointOptions.working`): before a restore
+members on the shared checkout, and a background subagent's children; a subagent or member in its own worktree
+works elsewhere and does not count. It is asked three times (`CheckpointOptions.working`): before a restore
 is planned, after the dialog below (which waits for the user while prompts queue, schedules fire and subagents
 report), and once more after the branch of a code-and-conversation rewind was made (the refusal then names that
 branch). A run that starts in the moment between the last check and a write is covered by the next paragraph's
@@ -935,7 +928,7 @@ conversation, a call a crash cut off). Those are listed in a dialog (`Approvals.
 as approvals are): overwrite them, keep them and restore the rest, or cancel. Without a dialog (no TUI) the restore is
 refused and nothing is touched; dismissing the dialog cancels. Restoring a file that did not exist deletes it
 (directories the agent's write created stay). Files tracked in another environment than the conversation's current
-one (the session's sandbox was attached or detached since) are listed as not restored.
+one are listed as not restored.
 
 Each file is read again right before its write, however long ago the plan was made, and that read is stored as a blob
 too. A file that is by then neither as planned nor as wanted was saved meanwhile (the user fixing it while the dialog
@@ -971,7 +964,7 @@ rewind (and `sharers` stopping at a worktree), a file too large to keep, a resto
 finished on reopen with a file changed meanwhile reported, a call cut off after its write recorded by its `interrupted`
 result on reopen (and with its result unknown when the file was edited before the reopen), a leftover capture and one
 whose environment is gone settled as unknown and asked about, the capture seeing arguments an
-earlier hook rewrote, capture and restore inside an sbx sandbox (the fake provider), files saved while the dialog was
+earlier hook rewrote, files saved while the dialog was
 open kept and stored, a write cut short rewritten on reopen, a damaged blob refused for its file alone and repaired by
 the next `put`, a run starting during the dialog refusing the restore while one in another directory does not, a
 crashed attempt's capture not becoming history when the rerun is stopped in an earlier hook, refused, or fails to
@@ -1164,7 +1157,7 @@ and renders with the same transcript component (`src/transcript.ts`) and TUI as 
 What it sends goes through the session inbox as `prompt` and `abort` commands, which the
 holding process expands (skills, templates, references) and submits to that branch, so the
 branch runs there and keeps running when the pane closes. A prompt the holding process
-cannot send (a failed sandbox, a bad reference) comes back through `inbox-failures/` and shows
+cannot send (a refused command, a bad reference) comes back through `inbox-failures/` and shows
 in the pane. Its footer says so; the model, thinking level and session commands (`/tree`,
 `/model`, ...) stay in the main pane and are refused here (skills and templates pass, `/quit`
 closes), and a closed session is reported (prompts wait in the inbox until it reopens). A draft
@@ -1334,9 +1327,8 @@ local commands start from a scrubbed environment instead: the model's `bash` (th
 the call's own `env` on top; a caller that already asks for `inheritEnv: false` built its own and is left alone),
 `watch` command watchers, the user's `!` commands (Shell commands, under TUI), MCP stdio servers (MCP; their
 configured `env` on top), and the programs pi-durable starts itself for a conversation (`helperEnv`): git and `git twig`
-for isolated subagents' worktrees and for sandbox seeding and pull-back (git runs the repository's hooks and filters,
-which the model can write: `post-checkout`, `reference-transaction`, `core.fsmonitor`, ...; sbx's helpers take it as
-their `env` option), headless Chrome for `web_fetch`, `gh` for `lookup`, and the Rex CLI for `/btw`'s `rex`. A helper
+for isolated subagents' worktrees (git runs the repository's hooks and filters,
+which the model can write: `post-checkout`, `reference-transaction`, `core.fsmonitor`, ...), headless Chrome for `web_fetch`, `gh` for `lookup`, and the Rex CLI for `/btw`'s `rex`. A helper
 that authenticates through the environment gets its own credentials back by name and nothing else: `gh` its
 `GH_TOKEN`/`GITHUB_TOKEN` when set (it normally signs in from its keyring). It is computed at each call, so a variable
 set at runtime counts.
@@ -1357,13 +1349,10 @@ set at runtime counts.
 - While it is on, the bash tool's guidelines in the prompt say such variables are left out on purpose and to ask the
   user when a command needs one: a model whose command fails for want of a key otherwise goes looking in dotfiles and
   keychains, the leak the scrub is there to stop.
-- Not scrubbed: pi-durable's own process (the research tools read `EXA_API_KEY` in process, providers their keys, sbx
-  its `EXE_TOKEN`); user hooks (the user's own configuration, Hooks); the panes pi-durable opens in Rex itself
+- Not scrubbed: pi-durable's own process (the research tools read `EXA_API_KEY` in process, providers their keys);
+  user hooks (the user's own configuration, Hooks); the panes pi-durable opens in Rex itself
   (`/tree` branches, `/btw`'s `spawn_session`), which start pi-durable and need its keys; and `which bash`, which
   Durable would spawn to find the shell on a host without /bin/bash, is not run at all (Shell commands).
-- sbx sandboxes get no local variable at all: `SandboxExecutionEnv` sends only a call's own `env` (the bash tool and
-  `!` pass none), the VM's environment is its own plus the kind's `env` from the sbx config, and the provider uses its
-  credentials here, for its API calls.
 
 **Git defaults in agents' commands** (`src/shell-env.ts`, `withGitDefaults`): the commands pi-durable runs for agents
 start with `gc.auto=0` and `maintenance.auto=false` and with `GIT_PAGER`, `PAGER` and `MANPAGER` set to `cat`. Subagent
@@ -1376,10 +1365,9 @@ nearly every task. Nobody reads these commands live, so the pagers replace the u
   `watch` command watchers, hidden (`helperEnv`) and in a Rex pane (with the scrub on, the pane's `env -i` list is
   `helperEnv`'s; with it off the pane runs in Rex's login shell, so the command starts with a one-line bash prelude,
   `gitDefaultsPrelude`, that appends to that shell's own count); and `helperEnv` itself, which is git and `git twig`
-  for subagent worktrees, sandbox seeding and pull-back, and the other helpers (Chrome, `gh`, Rex), where it does no harm.
+  for subagent worktrees, and the other helpers (Chrome, `gh`, Rex), where it does no harm.
   Not: the user's `!` commands (`ShellCommands` marks its options with `userCommand`; they keep the user's pager and git
-  config), user hooks, MCP stdio servers, pi-durable's own process, and sbx sandboxes (a VM's environment is its
-  own; the local variables do not reach it). `agy` keeps pi-durable's whole environment (it signs in from it) with the
+  config), user hooks, MCP stdio servers and pi-durable's own process. `agy` keeps pi-durable's whole environment (it signs in from it) with the
   same git defaults on top, since it works in the same shared-object worktrees.
 - How: config goes through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, which needs no file and which
   a repository's own config cannot undo (`git -c` still can). The entries append after the ones the environment already
@@ -1402,16 +1390,14 @@ defaults (`withGitDefaults` and its knob; through the model's bash in a reposito
 `false`; an existing counted entry kept with the new ones after it; counts like `+1`, `01` and `" 1"` read and `"1 "`,
 `-1` left alone, as git itself decides; the call's own `env` counted and its pager kept; `userCommand` and
 `inheritEnv: false` left alone; `helperEnv`, a `watch` command and, in `tests/watch.test.ts`, a Rex pane with the scrub
-on and off; the bash prelude; `tests/shell.test.ts` for `!`), and the shell resolver. `tests/sandbox.test.ts` checks a hook and `core.fsmonitor` during sandbox seeding and pull-back,
-`tests/mcp.test.ts` a stdio server's environment (no secret, a kept one, a configured `${VAR}`).
+on and off; the bash prelude; `tests/shell.test.ts` for `!`), and the shell resolver. `tests/mcp.test.ts` checks a stdio server's environment (no secret, a kept one, a configured `${VAR}`).
 
 **Long results** (`src/spill.ts`): the Harness cuts every tool result to 2000 lines / 50 KB and
 keeps no copy; only bash writes its complete output to a file. An `afterTool` hook, installed
 last, gives every other model-issued result the same treatment: text over the limits is written
 to a temp file (`pi-tool-output-*.txt`) and the result gains `[info] Full output: <path> (read
 with offset/limit)` next to the Harness's truncation warning. The file is made through the
-conversation's `ExecutionEnv`, not `node:fs`, so with a remote environment (a sandbox, see
-Sandboxes) it lands where the model's `read` looks. Files live in the OS temp dir, as bash's do, and are never
+conversation's `ExecutionEnv`, not `node:fs`, so it lands where the model's `read` looks. Files live in the OS temp dir, as bash's do, and are never
 cleaned up by pi-durable. Output a tool streams with `api.output()` is already bounded before
 the hook runs, so such a tool must write its own file, as bash does.
 
@@ -1445,12 +1431,12 @@ another report to the parent), and reviewers acknowledging every FYI. What chang
   mode rule ends with a bare "Never poll in a script." (see Code mode). Its Rex section (`SUBAGENT_REX`, `src/rex.ts`)
   keeps to Rex: read panes, a server it may show in a tab through `watch`'s `pane`, nothing else opened in Rex; swarm
   members get `MEMBER_REX`. `pane` is suggested only in the Rex sections (`USE_REX` for main), never in watch's
-  guidelines, so a conversation in a sandbox, which gets no Rex section, never hears of it.
+  guidelines, so a conversation outside Rex, which gets no Rex section, never hears of it.
   The `watch` description, the same for everyone, says to keep working or, "unless you are a subagent", to end the turn
   and act on the report (so branches and swarm members are covered too, not only main), and that in a subagent ending
   the turn is the answer.
 - **Watchers stop when a subagent answers** (`stopWatchers`, `src/watch.ts`): a foreground call's settling (`finish`,
-  also without an answer, and `cancel`) and a background subagent's answer, failure or stop for good being reported (the
+  also without an answer, and `cancel`) and a background subagent's answer or failure being reported (the
   Reporter; not an Esc in its conversation or a withdrawn message) stop the watchers its conversation still has running,
   timers and file watchers included, as `conversations stop` does (a command's log stays readable with `conversations
   read`; a pane watcher's tab closes), before its workspace is wrapped up. What the parent gets ends with "Stopped its
@@ -1458,7 +1444,7 @@ another report to the parent), and reviewers acknowledging every FYI. What chang
   messages later may start new watchers; they are stopped again at its next answer, and never by the reporter of an
   earlier one: record IDs (entries, tasks, conversations) come from one increasing sequence, so a reporter stops only
   watchers whose task ID is below its answer's entry ID (`endOfWork`; for a failed run, below the next input placed
-  after the message, or all while there is none; a stop for good takes all), and a reporter that runs late, after a
+  after the message, or all while there is none), and a reporter that runs late, after a
   later message started more work, leaves that work's watchers running. The foreground call passes the same bound.
   The names are a memo of the call or reporter, so a rerun names the same ones. The reporter stops them through the
   session's Harness; one that runs before the Harness is set (a resumed reporter) sleeps a second and looks again (up
@@ -1523,7 +1509,7 @@ a subagent writing to its parent, `expectReply: false`, and another session's me
   in another Rex session would scope them wrongly), and the next open waits on the same pane again
   instead of reporting it stopped. Stopping the watcher closes the pane (the task's abort handler;
   a pane opened just as the watcher stopped is closed too); the pane of a finished job stays open.
-  Outside Rex or in a sandbox the watcher runs hidden and its result says so. The prompt's Rex
+  Outside Rex the watcher runs hidden and its result says so. The prompt's Rex
   section suggests `pane` (`USE_REX`; to a subagent, `SUBAGENT_REX`, only for a server beside its work), and the
   parameter's description says a rerun under the same name replaces the finished tab. `tests/watch.test.ts` covers it with a stand-in `rex`.
   A command watcher is also pi-durable's background task, as Claude Code's background shells are: a dev or app server
@@ -1588,12 +1574,12 @@ agents, read from `<agent dir>/agents/`, `~/.agents/agents/`, and, in trusted pr
 `.agents/agents/` and `.pi/agents/` from the repository root down; a later file replaces an agent
 of the same name. Fields: `name`, `description`, `model` (`provider/model` or an ID, resolved like
 `pi --model`), `thinking`, `profile` (a capability profile, below; default: its parent's),
-`isolation` (`worktree`, `none`, `sandbox` or `sandbox:<kind>`, see Sandboxes), `keepSandbox`,
+`isolation` (`worktree` or `none`),
 `maxTurns`, and the narrowing fields `skills`, `mcp`, `commands` and `tools`, which take a profile's
 syntax and only ever remove from its profile; the body becomes the subagent's instructions. As before
 profiles, an agent whose `tools` is a list and that has no `mcp` field gets no MCP (an empty `tools:` key is
 every tool, as it was). Fields are checked strictly: a list member that is not a string (`{ name: write }`),
-a string field given a list, `keepSandbox`/`allowWrites` other than true or false, or a `maxTurns` that is
+a string field given a list, `light`/`allowWrites` other than true or false, or a `maxTurns` that is
 not a positive integer leave the file out with a warning. Built
 in: `general`, `explore` and `reviewer` (read-only: tools `read, bash, codemode, tool_search`, `mcp:
 readonly`), `worker` (own worktree). The prompt's `agents` section lists them for the `agent` parameter of `subagent`,
@@ -1763,7 +1749,7 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   process checks). Session commands are never filtered: `/model`, `/thinking`, `/profiles`,
   `/agents`, `/switch`, `/tree`, `/fork`, `/clone`, `/stop`, `/reload`, `/trust`, `/quit`, `/new`,
   `/resume`, `/name`, `/session`, `/copy`, `/compact`, `/label`, `/notices`, `/tasks`, `/status`,
-  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/artifacts`, `/sandbox`, `/goal`, `/queue`, `/todo`, `/schedule`, `/hooks`,
+  `/accounts`, `/mcp`, `/dashboard`, `/trace`, `/artifacts`, `/goal`, `/queue`, `/todo`, `/schedule`, `/hooks`,
   `/rewind` (a prompt `/queue` holds is checked like a typed one, when it is queued; a schedule's when it is made and at each
   fire). Tools: the conversation's Durable
   `tools` filter (`{ remove: [...] }`) leaves out what the profile denies, so the model is never
@@ -1779,8 +1765,8 @@ coerced into a glob. A key without a value (`tools:`) is as if absent.
   caller, whatever the profile, so a code mode script never runs agy (which would write without the
   approval `antigravity` asks for). A tools-only tool nobody owns follows the `tools` rule. A
   `beforeTool` hook refuses every call the profile denies, a model's or a nested one (a code mode
-  script's), so a tool the filter does not leave out yet (a server that connected a moment ago,
-  `sandbox_run` after `/sandbox`) is refused until the filter catches up.
+  script's), so a tool the filter does not leave out yet (a server that connected a moment ago)
+  is refused until the filter catches up.
 - **Agents only narrow.** A subagent whose agent names no profile gets its parent's current one;
   one with `profile:` gets that profile inside the parent's; the agent's own fields narrow either.
   A resolved profile is a list of layers that must all allow a thing, so an intersection stays
@@ -1861,8 +1847,7 @@ once reached the model as the command line followed by 3.8 KB of progress, with 
 space left on device" at the very end. The raw `stderr`, `stdout` and `code` stay on the error (the twig-missing
 fallback reads `stderr`); a failure with no output says "exit N, no output" or "killed by SIGNAL", and git missing says
 `spawn git ENOENT`. The same helper serves the worktree's other git calls (status, rev-list, `worktree remove`, the
-summary's "Could not inspect worktree ..."). The sandbox module's own git helper (`src/sandbox.ts`, for cheap queries) is
-unchanged. A creation that fails undoes what it made, and only that: the path did not exist before (an existing one is
+summary's "Could not inspect worktree ..."). A creation that fails undoes what it made, and only that: the path did not exist before (an existing one is
 returned as finished), so the directory and its registration are the attempt's. It runs `git worktree remove --force
 <path>`; when git refuses (a half-made directory without a valid `.git` file), it deletes only the admin dir under
 `<git-common-dir>/worktrees/` whose `gitdir` names `<path>/.git` (as given or resolved), never a repository-wide
@@ -1877,14 +1862,14 @@ succeeds; a registered leftover with no `.git` file cleared while a missing unre
 branch with commits surviving).
 
 State lives in Durable documents (`src/state.ts`): `pi-durable.identity` per child (name,
-agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree or
-sandbox), `pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
+agent (stored as `profile`, the name it had before profiles meant capability sets), parent, worktree),
+`pi-durable.capability-profile` per conversation (its resolved profile and agent, and a switch
 waiting for its turn to end; rewindable), `pi-durable.background` per conversation (background
 subagents by name, watchers), `pi-durable.goal` and `pi-durable.queue` per conversation (Goals and the queue),
 `pi-durable.todo` per root conversation (defined in `src/todo.ts`; rewindable, see Todo list), `pi-durable.schedules` per conversation (Schedules; its timers are background tasks of the conversation), `pi-durable.hook-loop` per conversation (how many answers in a row its Stop hooks blocked, see Hooks),
 `pi-durable.files` (rewindable) and `pi-durable.file-captures` per conversation (Checkpoints and rewind, defined in
 `src/checkpoints.ts`), and the session-wide `pi-durable.restore` (the same), `pi-durable.labels`, `pi-durable.swarm` and
-`pi-durable.sandbox` (the session's sandbox), and `pi-durable.artifacts` (artifacts this session published, defined in
+`pi-durable.artifacts` (artifacts this session published, defined in
 `src/artifacts.ts`, see Artifacts).
 
 ## Artifacts
@@ -1935,8 +1920,8 @@ browser, and it reaches the session that published it as a message; the agent an
   and authors are replaced so they cannot end the header. An artifact a subagent published names it in main. The TUI
   shows the entry as a collapsed card, like inbox messages.
 - **Tool `artifact`** (everywhere; profiles' `tools` rule decides, it is not always offered):
-  - `publish` reads through the conversation's `ExecutionEnv`, so a worktree or sandbox works. Paths stay inside its
-    working directory (worktree, sandbox checkout), after symbolic links resolve; one outside goes only with the
+  - `publish` reads through the conversation's `ExecutionEnv`, so a worktree works. Paths stay inside its
+    working directory (its worktree), after symbolic links resolve; one outside goes only with the
     user's approval (`src/approvals.ts`; with no TUI it is refused). `~` paths, hidden files or directories (given,
     or reached through a link) and the token file are always refused. `.md` → doc as `index.md`, `.mmd`/`.mermaid`
     → diagram as `diagram.mmd`, `.vl.json` → chart as `chart.vl.json`, `kind` overrides, default doc. A directory
@@ -2024,7 +2009,7 @@ from its journal, and its nested calls are ordinary Durable tool calls that neve
   `SessionCodemode` wraps that section (`listedInCodemode`): it leaves out the tools this request declares to the
   model, except those a script gets something other than text back from (`structuredOutputSchema`: `read`'s image
   block, `bash`'s output object), and the occasional ones in `UNLISTED_IN_CODEMODE` (`lookup`, `research_note`,
-  `research_verify`, `sandbox_run`, `sandbox_pull`, and `antigravity-subagent`, which runs only under `subagent`),
+  `research_verify`, and `antigravity-subagent`, which runs only under `subagent`),
   and says under its first line that directly declared tools are callable with the same arguments and resolve to
   their text. Only the listing changes: `ALL_TOOLS`, `searchTools()` and `describeTool()` read every callable tool,
   so scripts still call and find them all. It is decided per request from `agent.tools`, so a tool the request does not
@@ -2122,12 +2107,11 @@ and exposure maps onto Durable's own:
   neither that nor tool search installed, a warning says the tools cannot be reached.
 - `hidden`: not registered. `toolExposure` overrides per tool, as in pi.
 
-Results are pi's: text over 20 KB keeps its start and end and saves the whole to a temp file (on this machine,
-also in a sandboxed session), and scripts get the whole `CallToolResult` as `structuredOutput` when Durable can
+Results are pi's: text over 20 KB keeps its start and end and saves the whole to a temp file (on this machine),
+and scripts get the whole `CallToolResult` as `structuredOutput` when Durable can
 compile its schema (else its text); a `structuredContent` that breaks the server's own output schema is left
 out rather than failing the call, since pi never checks it. Calls with `readOnlyHint` replay safely after a crash; others are reported
-interrupted. Servers run on this machine, like the research tools, also when the session's tools are in a
-sandbox. Which servers and tools a conversation gets is its profile's `mcp` (see Profiles), never its `tools`;
+interrupted. Servers run on this machine, like the research tools. Which servers and tools a conversation gets is its profile's `mcp` (see Profiles), never its `tools`;
 the read-only agents get only tools marked `readOnlyHint` or listed in the server's `readOnlyTools` (`mcp:
 readonly`), or every tool of a server that annotates none and lists none (see Profiles).
 
@@ -2156,160 +2140,6 @@ removed server; `readOnlyTools` (a partly annotated and a fully unannotated serv
 values warned and ignored, an edit applied by `/reload`); with the session's code mode on, the same turn through it, which MCP neither replaces nor removes
 when no server needs it; with it off, MCP's own (no `models`) while a server needs it, replaced by the session's
 when it is turned on again.
-
-## Sandboxes
-
-pi-durable runs tools in `sbx` sandboxes (`docs/sandbox.md`): VMs made through the sbx library
-and its provider interface, never a particular provider, with kinds and providers from
-`$XDG_CONFIG_HOME/sbx/config.json` as for the `sbx` CLI. Code: `src/sandbox-env.ts` (the
-environment), `src/sandbox.ts` (lifecycle), `src/sandbox-tools.ts` (tools).
-
-**The environment.** `SandboxExecutionEnv` implements Durable's `ExecutionEnv` on
-`Sandbox.exec`, `readFile` and `writeFile`, so read, write, edit, bash, spill files and
-everything else built on the environment land in the VM:
-
-- Every operation is one round trip: stat, listings, renames, appends and the like are one
-  POSIX sh script (GNU or BSD tools) that classifies its own errors (`sbx-err:<code>` on stderr,
-  mapped to Durable's `FileError` codes); a failed `readFile`/`writeFile` costs a second one to
-  say why. Paths are resolved locally against the environment's cwd (POSIX, `~` is the sandbox's
-  home), so scripts only see absolute paths.
-- A binary reader's open returns files up to 1 MiB inline (one round trip for most `read`s);
-  larger ones are hard-linked (else copied) to a snapshot, read in 4 MiB base64 chunks with a
-  small cache, and the snapshot is removed on close, so the reader keeps reading the file it
-  opened, as a descriptor would. Text line readers sit on the binary reader.
-- `exec` runs strings through bash (sh where there is none) and argv without a shell, reports a
-  missing cwd or program as `spawn_error` (a marker line the caller never sees), maps the
-  context's abort to sbx's cancellation (which kills the remote process group), and tells a
-  timeout (sbx's 124/137 with the clock past the limit) from the command's own exit code. Output
-  streams to the caller; past the spill thresholds it is appended to a temp file on the sandbox
-  in 1 MiB batches, returned to sbx as backpressure. The spill writes use their own bounded
-  context, so an aborted or timed-out command's file is still complete; it holds decoded text
-  (sbx streams strings), so invalid UTF-8 is U+FFFD there. `renameFile` behaves like rename(2):
-  a symbolic link at the destination is replaced, never followed. A throwing output callback is a
-  `callback_error` and stops the command.
-- `watch` is `not_supported` (nothing here watches its environment; resources load from the
-  local checkout) and the optional `listFiles` is absent. Durable's own `ExecutionEnv`
-  conformance suite runs against it (watch cases aside) in the tests.
-
-`ExecutionEnvs` picks the environment per call: a conversation's own sandbox (a
-sandbox-isolated subagent), none for a worktree-isolated one, else the session's sandbox, else
-the local directory. The agent's `cwd` stays local; the environment maps a directory below the
-seeding repository to the same place in the sandbox's checkout (else the checkout, else its
-home), so detaching needs no change to the conversation. Tools that run local programs (`watch`,
-`antigravity`, the research tools) use the local cwd. While a conversation works in a sandbox,
-pi-durable records use (`touch`) at most hourly, since sbx's reaper does not count commands.
-
-**Prompt.** A `sandbox` section tells such a conversation that its tools run on another machine,
-the kind's network policy (`all`: internet; `integrations`: only the provider's services and
-attached integrations), the checkout path, branch and seed commit (and that uncommitted local
-changes did not travel), how ports are reachable (`Sandbox.url(port)` when the provider has the
-`httpsUrl` capability, otherwise that they are not), that only committed work comes back, and
-which tools still run locally.
-
-**Sandbox-isolated subagents.** `isolation: "sandbox"` or `"sandbox:<kind>"` on `subagent`,
-`parallel` tasks or an agent (`keepSandbox: true` to keep it; the shipped agents keep
-`worktree` and say in a comment how to opt in) gives the child its own sandbox:
-
-- Named `pd-<session hash, 10 hex>-<key>` from the session and the call (`t<task>`, `bg<task>`),
-  made with sbx's `createSandbox` from the parent's repository (its committed HEAD; local commits
-  travel as a bundle), on a new branch `pi-durable/<key>`, with the local git identity set in the
-  checkout and a marker file (`~/.pi-durable/seeded`) written last. Outside a git repository it is
-  refused (its work could not come back). Seeding warnings (uncommitted local changes that stay
-  behind) are in the result.
-- A rerun after a crash first looks for the child it already made and reuses it as it is; only
-  before that does it look the name up, and only a sandbox of ours without the marker (a crash
-  mid-seed) is replaced. A sandbox a saved reference (a child's identity, the session) points at
-  is never replaced. Anything failing after a sandbox was created removes it, and a failed
-  creating commit wraps up the workspace no child holds.
-- Every ending wraps up the workspace: an answer, an ending without one (stopped, failed), and an
-  abort of the call while it waits (the tool's `cancel`, so also an aborted `parallel`).
-  Uncommitted changes are committed in the sandbox, and every branch of its checkout is pulled
-  with `pullBranches` into the parent's repository as `sbx/<sandbox>/<branch>` (only commits after
-  the seed travel): the subagent's own `pi-durable/<key>`, which the result names with a diff stat
-  and how to merge it, and any other it made (listed); commits on a detached HEAD get a
-  `pi-durable/detached-<sha>` branch first. Then the sandbox is removed unless kept. Leftover files
-  over 10 MB are not committed; they are named, and the sandbox is kept for them. A rerun after the
-  removal reports the branch already pulled. A failed pull keeps the sandbox and says how to
-  inspect it (`sbx shell`), pull again (`sandbox_pull`) and remove it (`sbx rm`). Wrap-ups and
-  worktree changes are serialized per sandbox, so concurrent ones never race on a checkout.
-- A background subagent's branch is pulled again with each answer and its sandbox is kept, since
-  it may get more messages; Esc in its conversation or a withdrawn message changes nothing. A stop
-  for good (`conversations stop`, `/stop`) marks it stopped, and its work comes back and its sandbox goes
-  at once (it takes no more work); so does its reporter task being aborted. When the session
-  closes, idle background subagents' sandboxes go the same way, all at once within 60 s, skipping
-  those already wrapped up (one still at work keeps it, as its run resumes on the next open); any
-  that could not be removed are named on stderr.
-- Antigravity agents cannot use sandbox isolation (agy runs locally). Isolation strings are
-  checked before anything starts, for `subagent` and for each `parallel` task.
-- The sandbox is also in `pi-durable.sandbox-binding`, a conversation document that forks keep
-  (Identity does not), so a `/tree` branch of a sandbox subagent keeps working in its sandbox.
-
-**In a sandboxed session**, isolated children stay in the parent's sandbox: `worktree` and
-`sandbox[:kind]` isolation, and swarm members (whose sandbox agents join with a worktree), get a
-git worktree of the sandbox's checkout at `~/.pi-durable/worktrees/<session hash>-<key>` on branch
-`pi-durable/<session hash>-<key>`, started from the parent's HEAD (its own worktree's, when the
-parent works in one). The start commit is recorded before the worktree is added, so a rerun after
-a crash completes it. Their commits are commits of the repository the parent works in, so nothing
-travels between VMs or through this machine (the alternative, bundling from the parent VM to a
-child VM through the local repository, needs two transfers per child and a second VM for no
-gain). When the child ends, its leftovers are committed and the worktree is removed; the branch
-stays in the sandbox's checkout for the parent to merge there, and is deleted only when it surely
-holds nothing new (an unknown start or a failed count keeps it). Sandbox isolation turned into
-such a worktree is noted in the result as a warning, with the kind asked for: the session chose
-its machine. Its prompt says it works in a worktree inside the sandbox the main agent works in,
-and the swarm board, status and end report name members' branches there.
-
-**Session sandbox.** `pi-durable --sandbox[=kind[:name]]` or `/sandbox` puts the whole session's
-tools in a sandbox. `/sandbox <kind>` makes (or reattaches) the session's sandbox of that kind,
-named `pd-<session hash>-session-<kind>` and seeded from the session directory's repository;
-`<kind>:<name>` uses that name; any other word attaches an existing sandbox by name (`sbx ls`);
-bare `/sandbox` shows it and `/sandbox off` detaches it (the sandbox is kept). Attaching one
-seeded from another repository is refused, since paths map into its checkout and pulls land here.
-The choice is the session document `pi-durable.sandbox`, so `--continue` and `/resume` reattach
-by name. Every conversation without its own sandbox or worktree uses it: main, branches,
-non-isolated subagents. The saved sandbox is never replaced, only reattached.
-
-It fails closed. The argument is checked first (the kind exists, the sandbox to attach exists), so
-a typo changes nothing. While a new sandbox is being made the document is `pending`: tools wait
-for it (up to 15 minutes), never running on this machine meanwhile. If making it fails, the
-session stays in its current sandbox when it had another; otherwise the failure is recorded as
-`failed`, and tools return errors and prompts are not sent until `/sandbox <kind>` succeeds or
-`/sandbox off`. `--sandbox` writes `pending` before interrupted work resumes, unless it names the
-healthy current sandbox (`--continue --sandbox` with the same kind blocks nothing). A `pending`
-left by a process that died becomes `failed` on the next open, so tools do not wait for nobody.
-
-**Tools.** `sandbox_run` runs one command in a fresh sandbox (kind `job` by default), optionally
-seeded with the repository, streams its output, downloads `artifacts` (relative paths inside the
-checkout only; they land under `out`, default `$TMPDIR/sbx-artifacts/<sandbox>/`), and removes
-the sandbox unless `keep`, also when the command fails. Its name derives from the call, so a rerun
-after a crash reuses the sandbox and runs the command again. `sandbox_pull` fetches a sandbox's
-branches (the conversation's own by default, or any by name) into the local repository as
-`sbx/<sandbox>/<branch>`; a rerun after the sandbox is gone reports the branches an earlier pull
-left. With `remove: true` it removes the sandbox afterwards. The session's own sandbox, one this
-session did not make, or one marked to keep goes only when the user approves (through
-`src/approvals.ts`); after the session's own goes, the session is `failed` (blocked), not quietly
-back on this machine. A subagent's own goes when the subagent finishes. Both are offered
-everywhere.
-
-**Deadlines.** sbx enforces a command's timeout on the sandbox; locally, a command with a timeout
-gives up 30 s past it (a sandbox that stopped answering is a timeout, said as such), and each file
-script after 5 minutes. A bash call without a timeout has no local deadline, as on this machine:
-Esc stops it (and sbx kills its remote process group). Closing the environment aborts running
-commands and waits up to 5 s for those kills.
-
-Tests (`tests/sandbox.test.ts`) run on sbx's fake provider: the conformance suite, cancellation
-that stops the remote command, spill files on the sandbox (complete after an abort), rename over a
-link and onto itself, the subagent lifecycle (made once, reused, pulled back, removed or kept,
-failures kept, big leftovers keeping the sandbox, other branches and detached commits pulled), a
-half-seeded sandbox replaced and an unmarked one not ours reused, removal after a failure past
-creation, refusal outside a repository and of another repository's sandbox, artifact containment,
-nested worktrees and an uncertain base, a pending session sandbox waited for and a stale one
-failed, a failed or mistyped `/sandbox` keeping the current one, a fork keeping its sandbox,
-`sandbox_run`, a session sandbox across a Harness reopen, and Harness runs with a scripted faux
-model: a `sandbox:dev` subagent whose bash commits in the VM, one stopped before answering, an
-aborted `parallel` whose child is cancelled, a background subagent kept through Esc and removed by
-a stop, a worktree subagent in a sandboxed session, and `sandbox_run` plus `sandbox_pull` (an
-unapproved removal refused, the session left blocked). What only exe.dev can show is in TASK.md.
 
 ## Rex
 
@@ -2394,7 +2224,7 @@ unchanged; overall percentages, mean input tokens per run, system and tool chara
 changed (its hash), and the sections whose size changed. It warns when the model, thinking or Rex section
 differs. To measure a branch before it is switched to, run its source with the installed Pi:
 `home/noghartt/features/pi-durable/scripts/run-checkout.sh evals run ...` (or `prompt-stats`) copies that
-checkout's `src/` to a temp dir linked to the installed pi-durable's Node, Pi and sbx, as the build does,
+checkout's `src/` to a temp dir linked to the installed pi-durable's Node and Pi, as the build does,
 and records the checkout and commit as the run's source. Run it before and after a change, with the same
 `--model`, `--reps` and directory, then `compare`.
 
@@ -2437,8 +2267,7 @@ better than an improvement; harder scenarios are the way to climb.
 
 `package.nix` runs the source against the nixpkgs Pi package: Node 24 strips the
 TypeScript, bare imports resolve through Pi's `node_modules`, `#pi/*` (package.json
-`imports`) through Pi's `dist` and `#sbx/*` through the sbx package's `lib/sbx` (its vendored SDK
-included), all by symlink. There is no npm build, and Durable is always
+`imports`) through Pi's `dist`, both by symlink. There is no npm build, and Durable is always
 the copy shipped with `pi`. Besides `src/*.ts`, the install copies `src/*.html` (the trace page, read
 next to `trace-server.ts`). The install check runs `--version` and imports every module,
 which links each import against Pi's exports, then runs `tests/*.test.ts` with `node --test` beside

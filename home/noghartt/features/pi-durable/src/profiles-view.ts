@@ -129,7 +129,7 @@ export function agentLines(agent: AgentDefinition): string[] {
 		`runner: ${agy ? "Antigravity (agy; profiles do not apply)" : "pi"}`,
 		`model: ${agent.model ?? "the parent's"}${agent.thinking === undefined ? "" : `, thinking ${agent.thinking}`}`,
 		...(agy ? [] : [`profile: ${agent.profile ?? "the parent's"}`, `narrows: ${narrowing.length === 0 ? "nothing" : narrowing.join("; ")}`]),
-		`isolation: ${agent.isolation}${agent.keepSandbox === true ? " (sandbox kept)" : ""}${agent.allowWrites === true ? ", may write" : ""}`,
+		`isolation: ${agent.isolation}${agent.allowWrites === true ? ", may write" : ""}`,
 		...(agent.maxTurns === undefined ? [] : [`maxTurns: ${agent.maxTurns}`]),
 		"",
 		agent.instructions || "(no instructions: a copy of the parent)",

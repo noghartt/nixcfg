@@ -29,7 +29,6 @@ import { createCapabilities } from "./capabilities.ts";
 import type { Host } from "./host.ts";
 import { allowsCommand, allowsTool, deniedTools, parseCapabilities, Profiles } from "./profiles.ts";
 import { openDurable } from "./runtime.ts";
-import { Sandboxes } from "./sandbox.ts";
 import { readMeta } from "./sessions.ts";
 import { Identity } from "./state.ts";
 import { createOrchestration } from "./subagent.ts";
@@ -103,7 +102,6 @@ async function session(script: Partial<Record<Who, Step[]>>, options: { director
 		agents: new Agents(sources, undefined as never),
 		profiles,
 		registry,
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	registry.install(createCapabilities(registry, profiles));

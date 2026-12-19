@@ -47,7 +47,6 @@ import { ExecutionEnvs } from "./harness-setup.ts";
 import type { Host } from "./host.ts";
 import { allowsTool, Profiles, type ResolvedProfile } from "./profiles.ts";
 import { openDurable } from "./runtime.ts";
-import { Sandboxes } from "./sandbox.ts";
 import { writeMeta } from "./sessions.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -267,7 +266,6 @@ function makeHost(directory: string): Host {
 		cwd: directory,
 		agents: { get: () => profile, resolveModel: () => ({}), describe: () => "", all: [profile] } as unknown as Agents,
 		profiles: new Profiles({ agentDir: tmpdir(), cwd: tmpdir(), trusted: false }),
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 }

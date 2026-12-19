@@ -7,35 +7,6 @@ import type { ScheduleSpec } from "./schedule-spec.ts";
 export type WorktreeInfo = { path: string; branch: string; base: string };
 
 /**
- * An sbx sandbox a conversation's tools run in (`src/sandbox.ts`). Found again by `name` on `provider` (a provider id from
- * the sbx config), so a reopened session reattaches to it.
- */
-export type SandboxRef = {
-	name: string;
-	provider: string;
-	kind: string;
-	/** Absolute home directory on the sandbox. */
-	home: string;
-	/** Absolute path of the checkout on the sandbox; absent without one. */
-	workdir?: string;
-	/** The local repository it was seeded from: local paths below it map into `workdir`, and pulls land in it. */
-	localRoot?: string;
-	/** The commit it was seeded at. */
-	base?: string;
-	/** The branch the agent works on there. */
-	branch?: string;
-	/** Whose it is: the whole session's, a subagent's (pulled back when it answers), or one the user attached by name. */
-	purpose: "session" | "subagent";
-	/** Kept after its work is pulled back. */
-	keep?: boolean;
-	/**
-	 * A git worktree inside another conversation's sandbox (a subagent of a sandboxed session): the main checkout it
-	 * belongs to there. The sandbox is not this conversation's to remove; its branch stays in that checkout.
-	 */
-	worktreeOf?: string;
-};
-
-/**
  * Who a conversation is, written by the commit that creates it. Absent for main and for branches (forks start from the
  * initial value, so a branch of a subagent is not that subagent).
  */
@@ -49,12 +20,6 @@ export type IdentityState = {
 	worktree?: WorktreeInfo;
 	/** Notes from making its workspace (uncommitted local changes left behind, a kind not honoured), for its result. */
 	warnings?: string[];
-	/** A background subagent stopped for good (conversations stop, /stop): its reporter wraps up its sandbox. */
-	stopped?: boolean;
-	/** Its sandbox (or worktree in one) was wrapped up and removed; nothing is left to clean up. */
-	wrappedUp?: boolean;
-	/** Its own sandbox (isolation `sandbox[:kind]`): its tools run there. */
-	sandbox?: SandboxRef;
 	/** A swarm member: it talks through the board, and its answers go nowhere. */
 	swarm?: boolean;
 };
@@ -124,41 +89,6 @@ export const Background = defineDoc<BackgroundState>({
 });
 
 /**
- * Which sandbox a conversation's tools run in, when it has its own. Unlike Identity, forks keep it, so a /tree branch
- * of a sandbox subagent keeps working where the subagent did instead of falling back to the session or this machine.
- */
-export type SandboxBindingState = { ref?: SandboxRef };
-
-export const SandboxBinding = defineDoc<SandboxBindingState>({
-	kind: "pi-durable.sandbox-binding",
-	version: 1,
-	scope: "conversation",
-	history: "latest",
-	fork: "current",
-	initial: () => ({}),
-	checkpointWhen: () => false,
-});
-
-/** The whole session's sandbox (`--sandbox`, `/sandbox`): every conversation without its own runs its tools there. */
-export type SessionSandboxState = {
-	ref?: SandboxRef;
-	/**
-	 * A sandbox being made or attached. While set (also after a crash cut it short) or after it `failed`, tools refuse to
-	 * run rather than run on this machine, and prompts are not sent.
-	 */
-	pending?: { name: string; kind?: string; since: number };
-	failed?: string;
-};
-
-export const SessionSandbox = defineDoc<SessionSandboxState>({
-	kind: "pi-durable.sandbox",
-	version: 1,
-	scope: "session",
-	initial: () => ({}),
-	checkpointWhen: () => false,
-});
-
-/**
  * A conversation's capability profile (`src/profiles.ts`), resolved when it was set: a subagent's at its spawn, the
  * main session's by `/profiles use` or `--profile`. A snapshot, so `/reload` and edits to profile files reach only new
  * conversations, and a replay sees what the run saw. Absent `current` is the session's `main` profile as it is now
@@ -224,8 +154,6 @@ export type SwarmMember = {
 	/** The newest post it has read (or was woken with). */
 	lastRead: number;
 	worktree?: WorktreeInfo;
-	/** Its git worktree inside the session's sandbox, in a sandboxed session. */
-	sandboxWorktree?: WorktreeInfo & { sandbox: string };
 	killed?: boolean;
 };
 

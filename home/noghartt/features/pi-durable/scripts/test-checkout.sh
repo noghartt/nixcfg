@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run this checkout's tests/*.test.ts beside its src/ on the installed pi-durable's Node, Pi and sbx, as package.nix's
+# Run this checkout's tests/*.test.ts beside its src/ on the installed pi-durable's Node and Pi, as package.nix's
 # install check does, without a rebuild (docs/pi-durable.md, "How it is built").
 #   home/noghartt/features/pi-durable/scripts/test-checkout.sh [test-file-glob]   (default: every test)
 set -euo pipefail
@@ -30,12 +30,12 @@ trap 'rm -rf "$scratch"' EXIT
 cp "$feature"/src/*.ts "$feature"/src/*.html "$feature"/src/package.json "$scratch/"
 cp "$feature/../pi/extensions/statusline/limits.ts" "$scratch/limits.ts"
 rm -f "$scratch"/*.d.ts
-for link in node_modules pi sbx; do ln -s "$(readlink -f "$lib/$link")" "$scratch/$link"; done
+for link in node_modules pi; do ln -s "$(readlink -f "$lib/$link")" "$scratch/$link"; done
 # shellcheck disable=SC2086 # the glob picks the test files
 cp "$feature"/tests/$glob "$scratch/"
 ln -s "$feature/agents" "$scratch/agents"
 ln -s "$feature/skills" "$scratch/skills"
-# Sessions, config and sbx state stay in the scratch dir, out of the real agent dir.
+# Sessions and config stay in the scratch dir, out of the real agent dir.
 export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" PI_CODING_AGENT_DIR="$scratch/agent"
 mkdir -p "$HOME"
 cd "$scratch"

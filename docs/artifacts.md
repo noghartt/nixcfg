@@ -374,7 +374,7 @@ docs/artifacts.md                     this file
 ## Decisions
 
 1. Own server; artifact-server is a source of ideas only.
-2. The code lives in this flake (`home/noghartt/features/artifacts/`), like pi-durable and sbx.
+2. The code lives in this flake (`home/noghartt/features/artifacts/`), like pi-durable.
    The web UI is the first npm-built bundle here (`buildNpmPackage`, a pinned `npmDepsHash`).
 3. Stack: Effect everywhere it runs on the web side.
    - **Server**: Node 24 (native type stripping, no server build step) with `effect` 4.x and

@@ -12,7 +12,7 @@ import { REX_BOARD_USAGE, runRexBoard } from "./rex-board-view.ts";
 import { runTrace } from "./trace-cli.ts";
 import { runDashboard, runDurableTui } from "./tui.ts";
 
-const USAGE = `Usage: pi-durable [--continue | --session <dir>] [--sandbox[=kind[:name]]]
+const USAGE = `Usage: pi-durable [--continue | --session <dir>]
                   [--profile <name>] [--agent <name>] [--draft <file> | --prompt-file <file>]
        pi-durable agents
        pi-durable rex
@@ -30,9 +30,6 @@ prompt templates); Pi extensions are not loaded.
 
   -c, --continue        Reopen the newest session for the current directory
   -s, --session <dir>   Open the session in <dir> (as /resume lists them)
-  --sandbox[=kind[:name]]
-                        Run the session's tools in an sbx sandbox (default kind; reattached
-                        on resume); /sandbox changes it
   --profile <name>      The main conversation's profile: which skills, MCP servers, commands and
                         tools it has (/profiles changes it)
   --agent <name>        Make the main conversation that agent: its instructions, model, thinking
@@ -56,8 +53,7 @@ prompt templates); Pi extensions are not loaded.
   -h, --help            Show this help
   -v, --version         Show the Pi/Durable version`;
 
-/** `--sandbox[=kind[:name]]`, `--profile` and `--agent`, for the first session opened. */
-let sandbox: string | undefined;
+/** `--profile` and `--agent`, for the first session opened. */
 let profile: string | undefined;
 let agent: string | undefined;
 /** `--draft` and `--prompt-file`, for the first session opened. */
@@ -84,7 +80,6 @@ function parseArgs(argv: readonly string[]): SessionTarget | "agents" | "rex" {
 			console.error(`${args.message}\n\n${USAGE}`);
 			return process.exit(2);
 	}
-	sandbox = args.sandbox;
 	profile = args.profile;
 	agent = args.agent;
 	startup = { ...(args.draft === undefined ? {} : { draft: args.draft }), ...(args.prompt === undefined ? {} : { prompt: args.prompt }) };
@@ -121,7 +116,6 @@ while (target !== undefined) {
 		durable = await openDurable({
 			target,
 			...(cleared ? { startSource: "clear" as const } : {}),
-			...(sandbox === undefined ? {} : { sandbox }),
 			...(profile === undefined ? {} : { profile }),
 			...(agent === undefined ? {} : { agent }),
 		});
@@ -130,8 +124,7 @@ while (target !== undefined) {
 		console.error(`pi-durable: ${error instanceof Error ? error.message : String(error)}`);
 		process.exit(1);
 	}
-	// /new and /resume open sessions as they are; /sandbox and /profiles change them.
-	sandbox = undefined;
+	// /new and /resume open sessions as they are; /profiles changes them.
 	profile = undefined;
 	agent = undefined;
 	// What SessionEnd hooks hear; `other` when the TUI ended some other way.

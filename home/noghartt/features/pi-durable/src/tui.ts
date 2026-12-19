@@ -1701,16 +1701,6 @@ export async function runDurableTui(
 					{ value: "--steer", label: "--steer", description: "Pause after each synthesis to pick the threads" },
 				].filter((item) => item.value.startsWith(prefix)),
 		},
-		{
-			name: "sandbox",
-			description: "Run this session's tools in an sbx sandbox VM: a kind makes one, a name attaches one, off detaches",
-			argumentHint: "[kind | kind:name | name | off]",
-			getArgumentCompletions: (prefix) =>
-				[
-					...controller.sandboxKinds().map((kind) => ({ value: kind, label: kind, description: "sbx kind" })),
-					{ value: "off", label: "off", description: "Run tools on this machine again (the sandbox is kept)" },
-				].filter((item) => item.value.startsWith(prefix)),
-		},
 		{ name: "hooks", description: "Show the configured hooks (hooks.json) and their recent runs" },
 		{ name: "label", description: "Label the newest entry (refer to it with @label:<text>)", argumentHint: "<text>" },
 		{ name: "tasks", description: "Show or hide the live task graph" },
@@ -1829,8 +1819,6 @@ export async function runDurableTui(
 					return controller.notify("error", "The research skill is not installed or is disabled (pi/agent/skills/research); /reload after fixing it");
 				}
 				return void controller.research(args);
-			case "sandbox":
-				return void controller.sandbox(args);
 			case "hooks":
 				return controller.hooks();
 			case "label":

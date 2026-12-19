@@ -1,7 +1,6 @@
 import type { Harness, RegistryReader } from "@earendil-works/pi-durable";
 import type { Agents } from "./agents.ts";
 import type { Profiles } from "./profiles.ts";
-import type { Sandboxes } from "./sandbox.ts";
 
 /** Fan-out bounds: the default number of subagents one `parallel` call runs at once, and the most it may ask for. */
 export const DEFAULT_PARALLEL = 4;
@@ -29,8 +28,6 @@ export interface Host {
 	readonly profiles: Profiles;
 	/** What is installed, so a new subagent's tools filter matches its profile; absent in tests that need none. */
 	readonly registry?: RegistryReader;
-	/** sbx sandboxes: sandbox-isolated subagents, the session's sandbox, sandbox_run. */
-	readonly sandboxes: Sandboxes;
 	harness: Harness | undefined;
 }
 

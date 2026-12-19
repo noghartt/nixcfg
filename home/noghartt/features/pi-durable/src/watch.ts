@@ -20,7 +20,6 @@ import {
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { oneLine } from "./host.ts";
 import { inRex, rexBinary, rexSessionScope } from "./rex.ts";
-import { localEnvCwd, SandboxExecutionEnv } from "./sandbox-env.ts";
 import { envPolicy, gitDefaultsPrelude, helperEnv } from "./shell-env.ts";
 import { Background, REPORT_KIND } from "./state.ts";
 
@@ -654,7 +653,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 		// The keyed task makes a rerun find the watcher it started.
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const cwd = localEnvCwd(api.env) ?? (await api.agent(context)).cwd ?? defaultCwd;
+			const cwd = api.env?.cwd ?? (await api.agent(context)).cwd ?? defaultCwd;
 			if (args.kind === "command" && !args.command) throw new Error("kind command needs command");
 			if (args.kind === "file" && !args.path) throw new Error("kind file needs path");
 			if (args.kind === "timer" && !(args.seconds !== undefined && args.seconds > 0)) {
@@ -672,7 +671,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 			const name = args.name?.trim() || `${args.kind}-${api.taskId}`;
 			// A pane needs a Rex server this process can reach and a command that runs on this machine.
 			const wantsPane = args.kind === "command" && args.pane === true;
-			const pane = wantsPane && inRex() && !(api.env instanceof SandboxExecutionEnv);
+			const pane = wantsPane && inRex();
 			const input: WatchInput = {
 				name,
 				kind: args.kind,
@@ -707,7 +706,7 @@ export function createWatchExtension(defaultCwd: string): Extension {
 			const where = pane
 				? ` in a Rex tab named ${name} (a later pane watcher with this name replaces it once it has finished)`
 				: wantsPane
-					? " in the background (pane: needs a Rex terminal and no sandbox)"
+					? " in the background (pane: needs a Rex terminal)"
 					: "";
 			const output =
 				args.kind !== "command"

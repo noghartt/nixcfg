@@ -50,7 +50,6 @@ const { HOOK_KIND, Queue, SCHEDULE_KIND, Schedules } = await import("./state.ts"
 const { Agents } = await import("./agents.ts");
 const { allowsCommand, parseCapabilities, Profiles } = await import("./profiles.ts");
 const { createOrchestration } = await import("./subagent.ts");
-const { Sandboxes } = await import("./sandbox.ts");
 const { openDurable } = await import("./runtime.ts");
 type Host = import("./host.ts").Host;
 type ScheduleNoteData = import("./state.ts").ScheduleNoteData;
@@ -677,7 +676,6 @@ test("the schedule tool: main makes one, a subagent is not offered it and is ref
 		agents: new Agents(sources, undefined as never),
 		profiles: new Profiles(sources),
 		registry,
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	const { orchestration, tasks } = createOrchestration(host);

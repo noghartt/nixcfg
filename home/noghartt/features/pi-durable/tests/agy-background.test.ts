@@ -21,7 +21,6 @@ import { backgroundBusy, createGoals, enqueue } from "./goals.ts";
 import type { Host } from "./host.ts";
 import { createMessaging } from "./messaging.ts";
 import { Profiles } from "./profiles.ts";
-import { Sandboxes } from "./sandbox.ts";
 import { Background, REPORT_KIND } from "./state.ts";
 import { createOrchestration } from "./subagent.ts";
 
@@ -118,7 +117,6 @@ async function session(fx: Fixture, script: FauxResponseStep[]) {
 		agents: new Agents(sources, undefined as never),
 		profiles: new Profiles(sources),
 		registry,
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	const { orchestration, tasks, spawn } = createOrchestration(host);
@@ -361,12 +359,11 @@ import { Agents } from ${local("agents.ts")};
 import { createGoals } from ${local("goals.ts")};
 import { createMessaging } from ${local("messaging.ts")};
 import { Profiles } from ${local("profiles.ts")};
-import { Sandboxes } from ${local("sandbox.ts")};
 import { createOrchestration } from ${local("subagent.ts")};
 const [sessionDir, repo, agentDir] = process.argv.slice(2);
 const registry = createRegistry();
 const sources = { agentDir, cwd: repo, trusted: false };
-const host = { sessionId: "1797000000000-agybg", sessionDir, cwd: repo, agents: new Agents(sources, undefined), profiles: new Profiles(sources), registry, sandboxes: new Sandboxes(), harness: undefined };
+const host = { sessionId: "1797000000000-agybg", sessionDir, cwd: repo, agents: new Agents(sources, undefined), profiles: new Profiles(sources), registry, harness: undefined };
 const { orchestration, tasks, spawn } = createOrchestration(host);
 registry.install(tasks);
 registry.install(orchestration);

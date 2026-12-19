@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run this checkout's pi-durable (src/) on the installed pi-durable's Node, Pi and sbx, without a rebuild: how
+# Run this checkout's pi-durable (src/) on the installed pi-durable's Node and Pi, without a rebuild: how
 # `prompt-stats` and `evals` measure a branch's prompt before it is switched to (docs/pi-durable.md, "Prompt evals").
 #   home/noghartt/features/pi-durable/scripts/run-checkout.sh prompt-stats --cwd ~/www/nixcfg
 set -euo pipefail
@@ -30,7 +30,7 @@ trap 'rm -rf "$scratch"' EXIT
 cp "$feature"/src/*.ts "$feature"/src/*.html "$feature"/src/package.json "$scratch/"
 cp "$feature/../pi/extensions/statusline/limits.ts" "$scratch/limits.ts"
 rm -f "$scratch"/*.d.ts
-for link in node_modules pi sbx; do ln -s "$(readlink -f "$lib/$link")" "$scratch/$link"; done
+for link in node_modules pi; do ln -s "$(readlink -f "$lib/$link")" "$scratch/$link"; done
 
 export PI_DURABLE_SOURCE="$feature"
 export PI_SKIP_VERSION_CHECK="${PI_SKIP_VERSION_CHECK:-1}" PI_TELEMETRY="${PI_TELEMETRY:-0}"

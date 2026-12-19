@@ -13,8 +13,6 @@ export type MainArgs =
 	| {
 			readonly kind: "open";
 			readonly target: SessionTarget;
-			/** `--sandbox[=kind[:name]]`, for the first session opened. */
-			readonly sandbox?: string;
 			/** `--draft <file>`: the file's text goes in the first session's editor, not sent; deleted when it is our handoff. */
 			readonly draft?: string;
 			/** `--prompt-file <file>`: the file's text is submitted to the first session at once; deleted when it is our handoff. */
@@ -34,7 +32,6 @@ export function parseMainArgs(argv: readonly string[]): MainArgs {
 		return { kind: "rex" };
 	}
 	let target: SessionTarget = { kind: "new" };
-	let sandbox: string | undefined;
 	let draft: string | undefined;
 	let prompt: string | undefined;
 	let profile: string | undefined;
@@ -42,7 +39,6 @@ export function parseMainArgs(argv: readonly string[]): MainArgs {
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index]!;
 		if (arg === "--continue" || arg === "-c") target = { kind: "continue" };
-		else if (arg === "--sandbox" || arg.startsWith("--sandbox=")) sandbox = arg.slice("--sandbox=".length);
 		else if (arg === "--profile" || arg === "--agent" || arg.startsWith("--profile=") || arg.startsWith("--agent=")) {
 			const [flag, value] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, argv[++index]];
 			if (!value) return { kind: "error", message: `${flag} needs a name` };
@@ -61,7 +57,6 @@ export function parseMainArgs(argv: readonly string[]): MainArgs {
 	return {
 		kind: "open",
 		target,
-		...(sandbox === undefined ? {} : { sandbox }),
 		...(draft === undefined ? {} : { draft }),
 		...(prompt === undefined ? {} : { prompt }),
 		...(profile === undefined ? {} : { profile }),

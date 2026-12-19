@@ -38,7 +38,6 @@ import type { SessionEntry, SessionTreeNode } from "#pi/index.js";
 import type { Approvals } from "./approvals.ts";
 import { isStopContinuation, PROMPT_CONTEXT } from "./hooks.ts";
 import { oneLine } from "./host.ts";
-import { sandboxTarget } from "./sandbox.ts";
 import type { EnvBuilder } from "./spill.ts";
 import { Identity } from "./state.ts";
 
@@ -65,7 +64,7 @@ const TRACKED: ReadonlyMap<string, typeof pathArgument> = new Map([
 
 /**
  * One file a conversation's history changed. `env` and `path` say where it is (the execution environment's file
- * namespace, `ExecutionEnv.id`: this machine, or one sandbox; the canonical absolute path there), hashes name blobs in
+ * namespace, `ExecutionEnv.id`; the canonical absolute path there), hashes name blobs in
  * the session's `file-history/`, and `null` means the file does not exist.
  */
 export type TrackedFile = {
@@ -327,14 +326,14 @@ const typed = (text: string): string => text.replace(PROMPT_CONTEXT, "");
 /**
  * The conversations whose checkout a conversation's edits change: itself, then each parent up to the first one it does
  * not share a checkout with. A subagent without isolation works in its parent's directory, so its edits belong to the
- * parent's history as well; one in its own worktree or sandbox does not (its work comes back as a git branch).
+ * parent's history as well; one in its own worktree does not (its work comes back as a git branch).
  */
 export async function sharers(read: DocumentReader, id: ConversationId, context: Context): Promise<ConversationId[]> {
 	const chain = [id];
 	let at = id;
 	while (chain.length < 16) {
 		const identity = await read.snapshot(Identity, at, context);
-		if (identity?.parent === undefined || identity.worktree !== undefined || identity.sandbox !== undefined) break;
+		if (identity?.parent === undefined || identity.worktree !== undefined) break;
 		at = identity.parent as ConversationId;
 		if (chain.includes(at)) break;
 		chain.push(at);
@@ -342,20 +341,16 @@ export async function sharers(read: DocumentReader, id: ConversationId, context:
 	return chain;
 }
 
-/** Where a conversation's tools change files: this machine or a sandbox, and the directory there. */
-async function checkoutOf(read: DocumentReader, id: ConversationId, context: Context): Promise<{ where: string; cwd: string | undefined }> {
-	const target = await sandboxTarget(read, id, context);
-	return {
-		where: target.kind === "sandbox" ? `sbx:${target.ref.provider}:${target.ref.name}` : target.kind,
-		cwd: (await read.snapshot(AgentDoc, id, context))?.cwd,
-	};
+/** The directory a conversation's tools change files in; undefined: the session's. */
+async function checkoutOf(read: DocumentReader, id: ConversationId, context: Context): Promise<string | undefined> {
+	return (await read.snapshot(AgentDoc, id, context))?.cwd;
 }
 
 /**
  * Who is at work on the files a restore for `source` would write, if anyone: a conversation with a run whose tools
  * work in the same place, whoever started it. That is more than `source` and its subagents: main while a branch is
  * rewound, a sibling branch, a swarm member sharing the checkout, a background subagent's child. One in its own
- * worktree or sandbox works elsewhere and does not count.
+ * worktree works elsewhere and does not count.
  */
 export async function workingInCheckout(harness: Harness, source: ConversationId, context: Context): Promise<string | undefined> {
 	const ours = await checkoutOf(harness, source, context);
@@ -367,8 +362,8 @@ export async function workingInCheckout(harness: Harness, source: ConversationId
 			if (record.id === source) return "this conversation's turn is still running (Esc stops it)";
 			const theirs = await checkoutOf(harness, record.id, context);
 			// One without a directory of its own works in the session's, which is anybody's.
-			const together = theirs.cwd === undefined || ours.cwd === undefined || theirs.cwd === ours.cwd;
-			if (theirs.where === ours.where && together) return `conversation #${record.id} is working in the same checkout (/stop it or wait)`;
+			const together = theirs === undefined || ours === undefined || theirs === ours;
+			if (together) return `conversation #${record.id} is working in the same checkout (/stop it or wait)`;
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
@@ -450,7 +445,7 @@ export function pointsTree(points: readonly RewindPoint[]): RewindTree {
 export interface CheckpointOptions {
 	/** The session directory; blobs go to its `file-history/`. */
 	readonly directory: string;
-	/** The conversations' execution environments (`ExecutionEnvs.env`): local, a worktree, or a sandbox. */
+	/** The conversations' execution environments (`ExecutionEnvs.env`): the session's directory or a worktree. */
 	readonly env: EnvBuilder;
 	/** The open Harness; hooks have no commit of their own, so the capture commits through it. */
 	readonly harness: () => Harness;
@@ -668,7 +663,7 @@ export class Checkpoints {
 		ending: Ending,
 		context: Context,
 	): Promise<void> {
-		// An environment that cannot be had any more (a sandbox that is gone) leaves this one change unread, not the file
+		// An environment that cannot be had any more leaves this one change unread, not the file
 		// untracked: its history before it still restores.
 		const env = await this.#envOf(read, conversationId, context).catch((error: unknown) => {
 			if (aborted(context)) throw error;
@@ -975,7 +970,7 @@ export class Checkpoints {
 	 */
 	async recover(context: Context): Promise<string | undefined> {
 		const harness = this.#harness();
-		// A session sandbox still being made would hold the reopen for minutes: environments get a bounded wait.
+		// An environment that does not answer would hold the reopen: environments get a bounded wait.
 		const bounded = (): Context => withAbortSignal(AbortSignal.timeout(RECOVER_ENV_MS), context);
 		await this.#settleLeftovers(bounded).catch((error) => this.notice("warning", `Checkpoint: ${message(error)}`));
 		const plan = (await harness.snapshot(Restore, context))?.pending;

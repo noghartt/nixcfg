@@ -43,7 +43,6 @@ const { createOrchestration } = await import("./subagent.ts");
 const { createMessaging } = await import("./messaging.ts");
 const { createPiPrompt } = await import("./prompt.ts");
 const { PiResources } = await import("./resources.ts");
-const { Sandboxes } = await import("./sandbox.ts");
 const { openDurable } = await import("./runtime.ts");
 const { SessionCodemode } = await import("./codemode.ts");
 type Host = import("./host.ts").Host;
@@ -113,7 +112,7 @@ test("profiles: globs, filters, MCP rules and the session command exemption", ()
 	assert.ok(!allowsSkill(profile, "git-push"));
 	assert.ok(!allowsSkill(profile, "research"));
 	// Session commands are never filtered; feature commands, templates and skill commands are.
-	for (const name of ["model", "profiles", "agents", "switch", "tree", "quit", "mcp", "sandbox", "goal", "queue"]) assert.ok(allowsCommand(profile, name), name);
+	for (const name of ["model", "profiles", "agents", "switch", "tree", "quit", "mcp", "goal", "queue"]) assert.ok(allowsCommand(profile, name), name);
 	assert.ok(allowsCommand(profile, "btw"));
 	assert.ok(!allowsCommand(profile, "swarm"));
 	assert.ok(!allowsCommand(profile, "review-template"));
@@ -284,7 +283,6 @@ async function session(
 		agents: new Agents(sources, undefined as never),
 		profiles: new Profiles(sources),
 		registry,
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	registry.install(CodingTools);
@@ -580,7 +578,7 @@ test("parsing is strict: non-string list members and wrong field types are diagn
 			"agents/skills.md": "---\nname: skills\nskills: [alpha, { name: beta }]\n---\n",
 			"agents/commands.md": "---\nname: commands\ncommands: { deny: [7] }\n---\n",
 			"agents/mcp.md": "---\nname: mcp\nmcp: { github: [{ tool: x }] }\n---\n",
-			"agents/keep.md": "---\nname: keep\nkeepSandbox: yes please\n---\n",
+			"agents/keep.md": "---\nname: keep\nlight: yes please\n---\n",
 			"agents/turns.md": "---\nname: turns\nmaxTurns: lots\n---\n",
 			"agents/empty.md": "---\nname: empty\ntools:\n---\nAll tools.\n",
 			"agents/listed.md": "---\nname: listed\ntools: read, bash\n---\n",
@@ -594,7 +592,7 @@ test("parsing is strict: non-string list members and wrong field types are diagn
 	assert.match(agentProblems, /skills\.md: skills\[1\] must be a name or glob/u);
 	assert.match(agentProblems, /commands\.md: commands\.deny\[0\] must be a name or glob/u);
 	assert.match(agentProblems, /mcp\.md: mcp\.github\[0\] must be a name or glob/u);
-	assert.match(agentProblems, /keep\.md: keepSandbox must be true or false/u);
+	assert.match(agentProblems, /keep\.md: light must be true or false/u);
 	assert.match(agentProblems, /turns\.md: maxTurns must be a positive integer/u);
 	for (const name of ["objects", "skills", "commands", "mcp", "keep", "turns"]) assert.equal(agents.find(name), undefined, name);
 	assert.match(agents.failure("objects") ?? "", /tools\[0\]/u, "--agent can tell a broken file from a missing one");
@@ -697,11 +695,12 @@ test("the hook: a tools-only tool runs only under its owner, and nested calls fo
 	// A script's nested calls follow the tools rule like the model's own.
 	assert.match((await beforeTool({ name: "write", parent: 10 }, { live, profile: reader }))?.block ?? "", /not in this conversation's profile \(reader\)/u);
 	assert.equal(await beforeTool({ name: "read", parent: 10 }, { live, profile: reader }), undefined);
-	// A tool installed after the filter was computed (sandbox_run after /sandbox) is refused before reconcile catches up.
-	registry.install(tools("sandbox-tools", [{ name: "sandbox_run" }]));
-	assert.ok((await beforeTool({ name: "sandbox_run" }, { live, profile: reader }))?.block);
-	assert.ok((await beforeTool({ name: "sandbox_run", parent: 10 }, { live, profile: reader }))?.block);
-	assert.equal(await beforeTool({ name: "sandbox_run" }, { live }), undefined, "main still has everything");
+	// A tool installed after the filter was computed (an MCP server that just connected) is refused before reconcile
+	// catches up.
+	registry.install(tools("late-tools", [{ name: "late_tool" }]));
+	assert.ok((await beforeTool({ name: "late_tool" }, { live, profile: reader }))?.block);
+	assert.ok((await beforeTool({ name: "late_tool", parent: 10 }, { live, profile: reader }))?.block);
+	assert.equal(await beforeTool({ name: "late_tool" }, { live }), undefined, "main still has everything");
 });
 
 test("a switch asked for while the final answer streams applies before a queued follow-up starts its run", async () => {

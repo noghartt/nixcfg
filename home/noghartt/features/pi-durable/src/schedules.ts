@@ -61,7 +61,7 @@ const COMPLETED = { status: "terminal", outcome: { status: "completed", result: 
 
 export interface ScheduleOptions {
 	/**
-	 * A fire's prompt as a typed prompt is sent (skills, templates, references; the profile's and sandbox's checks), at
+	 * A fire's prompt as a typed prompt is sent (skills, templates, references; the profile's checks), at
 	 * fire time; as written without one. A throw fails that fire. `context` is the fire task's: a cancel or the close
 	 * aborts it, and the expansion should stop waiting then.
 	 */

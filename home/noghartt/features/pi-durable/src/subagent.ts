@@ -7,7 +7,6 @@ import {
 	type ConversationId,
 	type DocumentReader,
 	type Harness,
-	LiveDoc,
 	configure,
 	type Cursor,
 	defineExtension,
@@ -29,7 +28,15 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { AgyBackground, type AgyBackgroundInput } from "./agy-background.ts";
 import { AGY_SUBAGENT_TOOL, DEFAULT_MODEL as AGY_DEFAULT_MODEL } from "./antigravity.ts";
-import { type AgentDefinition, agentProfile, agySubagentModel, DEFAULT_AGENT, parseThinking } from "./agents.ts";
+import {
+	type AgentDefinition,
+	agentProfile,
+	agySubagentModel,
+	DEFAULT_AGENT,
+	type Isolation,
+	parseIsolation,
+	parseThinking,
+} from "./agents.ts";
 import { deniedNow, profileOf } from "./capabilities.ts";
 import type { ResolvedProfile } from "./profiles.ts";
 import {
@@ -48,10 +55,8 @@ import {
 	MESSAGE_KIND,
 	ProfileDoc,
 	REPORT_KIND,
-	SandboxBinding,
 	type WorktreeInfo,
 } from "./state.ts";
-import { type Isolation, parseIsolation, type SandboxSummary, type Sandboxes, sandboxName, sandboxOf } from "./sandbox.ts";
 import { SCHEDULES_EXTENSION } from "./schedules.ts";
 import { stoppedWatchersNote, stopWatchers, type WatcherCaller } from "./watch.ts";
 import { ensureWorktree, summarizeWorktree } from "./worktrees.ts";
@@ -93,8 +98,6 @@ export interface ChildSpec {
 	readonly name: string;
 	readonly agent?: string;
 	readonly isolation?: Isolation;
-	/** Sandbox isolation: keep the sandbox after its work is pulled back (default: the agent's choice). */
-	readonly keepSandbox?: boolean;
 	readonly background: boolean;
 	/** A swarm member: it works through the board, so its instructions say so and its answers go nowhere. */
 	readonly swarm?: boolean;
@@ -165,39 +168,9 @@ export async function prepareChild(
 	const isolation = parseIsolation(spec.isolation ?? agent.isolation);
 	let cwd = parent.cwd ?? host.cwd;
 	let worktree: IdentityState["worktree"];
-	let sandbox: IdentityState["sandbox"];
 	const warnings: string[] = [];
-	// Where the parent's tools run decides where an isolated child's do: a parent in a sandbox keeps its children in
-	// it, as git worktrees of its checkout, so their branches land where the parent works and no work has to travel
-	// through this machine. (A different kind asked for is noted, not honoured: the session chose its machine.)
-	const parentSandbox = await sandboxOf(parent.read, parent.conversationId, context);
-	if (isolation.mode !== "none" && parentSandbox !== undefined) {
-		sandbox = await host.sandboxes.worktreeIn(parentSandbox, host.sessionId, key);
-		if (isolation.mode === "sandbox") {
-			warnings.push(
-				`isolation ${isolation.kind === undefined ? "sandbox" : `sandbox:${isolation.kind}`} ran in a git worktree of the ` +
-					`session's sandbox ${parentSandbox.name} (kind ${parentSandbox.kind}), not in a VM of its own`,
-			);
-		}
-	} else if (isolation.mode === "worktree") {
+	if (isolation === "worktree") {
 		({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, key));
-	} else if (isolation.mode === "sandbox") {
-		// Seeded from the local repository's commits; the conversation keeps the local cwd, which the environment maps
-		// into the sandbox's checkout.
-		const keep = spec.keepSandbox ?? agent.keepSandbox;
-		const made = await host.sandboxes.ensure({
-			name: sandboxName(host.sessionId, key),
-			...(isolation.kind === undefined ? {} : { kind: isolation.kind }),
-			repo: cwd,
-			requireRepo: true,
-			branch: `pi-durable/${key}`,
-			purpose: "subagent",
-			owned: true,
-			...(keep === true ? { keep } : {}),
-			...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
-		});
-		sandbox = made.ref;
-		warnings.push(...made.warnings);
 	}
 	const extra = spec.extraTools ?? [];
 	// The profile decides the tools (MCP ones too); the copied parent filter is replaced, never widened past it.
@@ -222,18 +195,6 @@ export async function prepareChild(
 				(spec.swarm === true
 					? "commit your work on your branch before you report it done: the coordinator reviews and merges the branch."
 					: "commit your work on your branch before you answer: the main agent reviews and merges the branch."),
-		sandbox === undefined
-			? undefined
-			: sandbox.worktreeOf !== undefined
-				? `You work in your own git worktree at ${sandbox.workdir}, on branch ${sandbox.branch}, inside the sandbox VM ` +
-					`${sandbox.name} that ${spec.swarm === true ? "the coordinator" : "the main agent"} works in; others work in its checkout ` +
-					`${sandbox.worktreeOf} and their own worktrees at the same time. Change files only inside your worktree, and commit ` +
-					`your work on your branch before you ${spec.swarm === true ? "report it done" : "answer"}: the branch stays in that ` +
-					"checkout, where it is reviewed and merged. The sandbox section of your instructions says what the VM can reach."
-				: `You work in your own sandbox VM ${sandbox.name}` +
-					(sandbox.workdir === undefined ? "" : `, in its checkout ${sandbox.workdir} on branch ${sandbox.branch}`) +
-					"; the sandbox section of your instructions says what it can reach. Commit your work on your branch before you " +
-					`answer: it comes back to the main agent as branch sbx/${sandbox.name}/${sandbox.branch}, which it reviews and merges.`,
 		agent.instructions || undefined,
 	]
 		.filter(Boolean)
@@ -255,7 +216,6 @@ export async function prepareChild(
 		parent: parent.conversationId,
 		background: spec.background,
 		...(worktree === undefined ? {} : { worktree }),
-		...(sandbox === undefined ? {} : { sandbox }),
 		...(spec.swarm === true ? { swarm: true } : {}),
 	};
 	return { change, identity, profile, warnings };
@@ -272,7 +232,6 @@ export async function createChild(
 	await configure(tx, created.id, change);
 	Object.assign(await tx.doc(Identity, created.id), identity);
 	if (profile !== undefined) (await tx.doc(ProfileDoc, created.id)).current = profile;
-	if (identity.sandbox !== undefined) (await tx.doc(SandboxBinding, created.id)).ref = identity.sandbox;
 	return created.id;
 }
 
@@ -290,69 +249,25 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 });
 
 /**
- * Wrap up a subagent's workspace: a local worktree that changed nothing goes (with `remove`), a sandbox's work is
- * committed and brought back and, with `remove`, the sandbox (or its worktree in the parent's sandbox) goes unless
- * kept. Replay-safe, as both steps are.
+ * Wrap up a subagent's workspace: a worktree that changed nothing goes (with `remove`); one with changes stays for the
+ * parent. Replay-safe.
  */
-export async function wrapUp(sandboxes: Sandboxes | undefined, identity: IdentityState, remove: boolean): Promise<string | undefined> {
-	if (identity.worktree !== undefined) return summarizeWorktree(identity.worktree, remove);
-	if (identity.sandbox !== undefined && sandboxes !== undefined) {
-		const summary: SandboxSummary = await sandboxes.bringBack(identity.sandbox, { remove });
-		return summary.text;
-	}
-	return undefined;
+export async function wrapUp(identity: IdentityState, remove: boolean): Promise<string | undefined> {
+	return identity.worktree === undefined ? undefined : summarizeWorktree(identity.worktree, remove);
 }
 
 /**
- * Marks a background subagent as stopped for good, before its work is aborted, so its reporter wraps up its sandbox.
- * Only for one with a sandbox: a stop otherwise keeps it taking messages, as it always did.
+ * The Harness of the open session, for the Reporter: task definitions are module-level, and one process holds one
+ * session at a time (`createOrchestration` sets this for each). The Harness stops the subagent's watchers, which are its
+ * conversation's tasks, not the Reporter's.
  */
-export async function markStopped(
-	committer: { commit<T>(operation: (tx: Tx) => Promise<T>, context: Context): Promise<T> },
-	conversationId: ConversationId,
-	context: Context,
-): Promise<boolean> {
-	return committer.commit(async (tx) => {
-		const identity = await tx.doc(Identity, conversationId);
-		if (identity.sandbox === undefined || identity.background !== true) return false;
-		identity.stopped = true;
-		return true;
-	}, context);
-}
-
-/**
- * After a stop for good (`markStopped`, then the abort): its work comes back and its sandbox goes now, also when it was
- * idle and no reporter is waiting on it. A reporter that sees the same stop finds it wrapped up. Returns what happened.
- */
-export async function finishStopped(
-	harness: { commit<T>(operation: (tx: Tx) => Promise<T>, context: Context): Promise<T> } & DocumentReader,
-	sandboxes: Sandboxes,
-	conversationId: ConversationId,
-	context: Context,
-): Promise<string | undefined> {
-	const identity = await harness.snapshot(Identity, conversationId, context);
-	if (identity?.stopped !== true || identity.sandbox === undefined || identity.wrappedUp === true) return undefined;
-	const summary = await sandboxes.bringBack(identity.sandbox, { remove: true });
-	if (summary.removed) {
-		await harness.commit(async (tx) => {
-			(await tx.doc(Identity, conversationId)).wrappedUp = true;
-		}, context);
-	}
-	return summary.text;
-}
-
-/**
- * The sandboxes and Harness of the open session, for the Reporter: task definitions are module-level, and one process
- * holds one session at a time (`createOrchestration` sets this for each). The Harness stops the subagent's watchers,
- * which are its conversation's tasks, not the Reporter's.
- */
-const reporterHost: { sandboxes?: Sandboxes; harness?: () => Harness | undefined } = {};
+const reporterHost: { harness?: () => Harness | undefined } = {};
 
 /**
  * Stop the watchers a subagent still has running when its work ends (an answer, a failure, a stop): their names, for the
  * note to its parent. Only for a subagent that answers to its parent (`answersToParent`): a swarm member's answers go
- * nowhere, it waits on the board and its watchers may be what wakes it, and main and branches are nobody's subagents (a
- * stop can leave an empty Identity document on them, so its mere presence says nothing). `options` as `stopWatchers`.
+ * nowhere, it waits on the board and its watchers may be what wakes it, and main and branches are nobody's subagents (an
+ * older session's stop may have left an empty Identity document on them, so its mere presence says nothing). `options` as `stopWatchers`.
  */
 export function stopSubagentWatchers(
 	caller: WatcherCaller,
@@ -462,14 +377,10 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 			const state = await runtime.readSignal(SubmissionSettled, "answered", context);
 			const settled = state !== undefined && "value" in state ? state.value : undefined;
 			const identity = await runtime.snapshot(Identity, conversationId, context);
-			// A background subagent may get more messages, so its sandbox stays and each answer pulls its branch again. Only
-			// an explicit stop (conversations stop, /stop: `markStopped`) ends it: its work comes back and its sandbox goes. Esc in
-			// its conversation or a withdrawn message also ends a submission as aborted, and leaves everything as it was.
-			const stopped = settled?.status === "unanswered" && settled.reason === "aborted" && identity?.stopped === true;
-			// An answer, a failure or a stop for good ends this piece of its work, and its watchers with it: their reports would
-			// wake it to answer again, and each answer is another report here. A later message starts it again, and the
-			// watchers it starts then are stopped at that answer. Esc in its conversation or a withdrawn message leave them.
-			const ended = settled !== undefined && (settled.status === "done" || settled.reason !== "aborted" || stopped);
+			// An answer or a failure ends this piece of its work, and its watchers with it: their reports would wake it to
+			// answer again, and each answer is another report here. A later message starts it again, and the watchers it starts
+			// then are stopped at that answer. Esc in its conversation or a withdrawn message leave them.
+			const ended = settled !== undefined && (settled.status === "done" || settled.reason !== "aborted");
 			const harness = reporterHost.harness?.();
 			const waits = task.state.checkpoint.phase === "answered" ? (task.state.checkpoint.waits ?? 0) : 0;
 			if (ended && harness === undefined && waits < HARNESS_WAITS) {
@@ -480,22 +391,15 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 				// `HARNESS_WAITS` it reports anyway, as the answer matters more than its watchers.
 				return runtime.sleepUntil(runtime.now() + HARNESS_WAIT_MS, { phase: "answered", waits: waits + 1 }, context);
 			}
-			// A stop for good ends all its work; an answer or a failure only the work up to it (`endOfWork`), so a Reporter
-			// running late leaves the watchers of a message the subagent took up since.
-			const before = !ended || harness === undefined || stopped ? undefined : await endOfWork(harness, conversationId, settled!, context);
+			// An answer or a failure ends only the work up to it (`endOfWork`), so a Reporter running late leaves the watchers
+			// of a message the subagent took up since.
+			const before = !ended || harness === undefined ? undefined : await endOfWork(harness, conversationId, settled!, context);
 			const watchers = ended
 				? await stopSubagentWatchers(runtime, harness, conversationId, identity, { key: "stopped-watchers", before }, context)
 				: [];
 			const note = stoppedWatchersNote(watchers);
-			const done = identity?.wrappedUp === true;
-			const worktree =
-				identity === undefined || done
-					? undefined
-					: identity.sandbox !== undefined
-						? await wrapUp(reporterHost.sandboxes, identity, stopped)
-						: await wrapUp(reporterHost.sandboxes, identity, false);
+			const worktree = identity === undefined ? undefined : await wrapUp(identity, false);
 			await runtime.commit(async (tx) => {
-				if (stopped && identity?.sandbox !== undefined) (await tx.doc(Identity, conversationId)).wrappedUp = true;
 				const next = (report?: string) =>
 					({
 						status: "running",
@@ -504,8 +408,7 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 				if (settled === undefined) return next(`[subagent ${name} never answered]`);
 				// Stopped, or withdrawn while queued: nothing to report.
 				if (settled.status === "unanswered") {
-					// Stopped: nothing to report but where its work went.
-					if (settled.reason === "aborted") return next(stopped && worktree !== undefined ? `[subagent ${name} stopped]\n${worktree}` : undefined);
+					if (settled.reason === "aborted") return next();
 					return next(`[subagent ${name} failed: ${settled.reason}]${worktree === undefined ? "" : `\n\n${worktree}`}`);
 				}
 				if (settled.type !== "input") return next();
@@ -543,18 +446,8 @@ export const Reporter = defineTask<ReporterInput, ReporterState, null>({
 			await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
 		},
 	},
-	// Aborted (its conversation ended or was stopped for good): the subagent's sandbox goes, after its work comes back.
-	abort: async (task, runtime, context) => {
-		const identity = await runtime.snapshot(Identity, task.input.conversationId, context);
-		const removed =
-			identity?.sandbox !== undefined && identity.wrappedUp !== true
-				? await reporterHost.sandboxes?.bringBack(identity.sandbox, { remove: true }).catch(() => undefined)
-				: undefined;
-		await runtime.commit(async (tx) => {
-			if (removed?.removed === true) (await tx.doc(Identity, task.input.conversationId)).wrappedUp = true;
-			return { status: "terminal", outcome: { status: "aborted" } };
-		}, context);
-	},
+	abort: (_task, runtime, context) =>
+		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
 const SubagentParameters = obj({
@@ -564,11 +457,9 @@ const SubagentParameters = obj({
 	isolation: opt(
 		str({
 			description:
-				"none | worktree (own git worktree and branch) | sandbox or sandbox:<kind> (own sbx sandbox VM; its commits " +
-				"come back as branch sbx/<sandbox>/<branch>). Default: the agent's choice",
+				"none | worktree (own git worktree and branch). Default: the agent's choice",
 		}),
 	),
-	keepSandbox: opt(bool({ description: "Sandbox isolation: keep the sandbox after its work is pulled back" })),
 	thinking: opt(str({ description: THINKING_DESCRIPTION })),
 	background: opt(
 		bool({
@@ -585,8 +476,7 @@ const ParallelParameters = obj({
 			task: str({ description: "The complete task for this subagent" }),
 			agent: opt(str({ description: "Agent name; default general" })),
 			name: opt(str({ description: "A short name for it" })),
-			isolation: opt(str({ description: "none | worktree | sandbox | sandbox:<kind>" })),
-			keepSandbox: opt(bool()),
+			isolation: opt(str({ description: "none | worktree" })),
 			thinking: opt(str({ description: "medium | high | xhigh for this task; default the agent's level" })),
 		}),
 		{ description: "The independent tasks, one subagent each" },
@@ -616,7 +506,6 @@ export type SpawnAgent = (from: ConversationId, agent: string, task: string, con
 export function createOrchestration(host: Host): { orchestration: Extension; tasks: Extension; spawn: SpawnAgent } {
 	// eslint-disable-next-line prefer-const -- the tools refer to their own extension, defined below them.
 	let orchestration: Extension;
-	reporterHost.sandboxes = host.sandboxes;
 	reporterHost.harness = () => host.harness;
 
 	const subagent = defineTool({
@@ -628,7 +517,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		parameters: SubagentParameters,
 		// A rerun after a crash finds the child, worktree, and submission it already made.
 		replay: "safe",
-		// Aborted while parked on its child: the child's work still comes back, and its sandbox or worktree goes.
+		// Aborted while parked on its child: the child's work still comes back, and its worktree goes if unchanged.
 		cancel: async (_args, api, context) => {
 			const child = await api.commit(
 				async (tx) => (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0]?.id,
@@ -636,7 +525,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 			);
 			const identity = child === undefined ? undefined : await api.snapshot(Identity, child, context);
 			if (child !== undefined) await stopSubagentWatchers(api, host.harness, child, identity, {}, context);
-			if (identity !== undefined) await wrapUp(host.sandboxes, identity, true);
+			if (identity !== undefined) await wrapUp(identity, true);
 		},
 		execute: async (args, api, context) => {
 			const state = await api.readSignal(SubmissionSettled, "answered", context);
@@ -655,13 +544,12 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				name,
 				agent: agent.name,
 				...(args.isolation === undefined ? {} : { isolation: args.isolation as Isolation }),
-				...(args.keepSandbox === undefined ? {} : { keepSandbox: args.keepSandbox }),
 				...(thinking === undefined ? {} : { thinking }),
 				background: args.background === true,
 			};
 			if (args.background === true) return startBackground(api, spec, args.task, context);
 
-			// A rerun after the child exists reuses it as it is: its worktree or sandbox is never made (or replaced) again.
+			// A rerun after the child exists reuses it as it is: its worktree is never made (or replaced) again.
 			const scan = () =>
 				api.commit(async (tx) => (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0]?.id, context);
 			let child = await scan();
@@ -676,7 +564,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					}, context);
 				} catch (error) {
 					// No child holds the workspace just made, so nothing would ever clean it up.
-					if ((await scan()) === undefined) await wrapUp(host.sandboxes, identity, true);
+					if ((await scan()) === undefined) await wrapUp(identity, true);
 					throw error;
 				}
 			}
@@ -709,10 +597,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		key: string,
 	): Promise<{ prompt: string; cwd: string; allowWrites: boolean; worktree?: WorktreeInfo }> {
 		const isolation = isolationArg ?? agent.isolation;
-		// agy runs on this machine; it has no way into a sandbox.
-		if (parseIsolation(isolation).mode === "sandbox") {
-			throw new Error(`Agent ${agent.name} runs on Antigravity, which cannot use sandbox isolation; use worktree.`);
-		}
+		parseIsolation(isolation);
 		let cwd = base;
 		let worktree: WorktreeInfo | undefined;
 		if (isolation === "worktree") ({ worktree, cwd } = await ensureWorktree(cwd, host.sessionDir, host.sessionId, key));
@@ -901,9 +786,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 		const identity = child === undefined ? undefined : await api.snapshot(Identity, child, context);
 		const label = `subagent ${identity?.name ?? "?"} (conversation #${child ?? "?"})`;
 		// Every ending stops the watchers it left running, since nobody waits on their reports any more (first, as they may
-		// run in its worktree), and wraps up the workspace, answered or not: a worktree that changed nothing goes, a
-		// sandbox's work is committed and brought back, and the sandbox goes unless kept. Only the watchers of the work up to
-		// its answer (`endOfWork`): a message someone sent it meanwhile may have started more.
+		// run in its worktree), and wraps up the workspace, answered or not: a worktree that changed nothing goes. Only the
+		// watchers of the work up to its answer (`endOfWork`): a message someone sent it meanwhile may have started more.
 		const harness = host.harness;
 		const before =
 			child === undefined || harness === undefined || settled === undefined ? undefined : await endOfWork(harness, child, settled, context);
@@ -912,7 +796,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				? []
 				: await stopSubagentWatchers(api, harness, child, identity, { key: "stopped-watchers", before }, context);
 		const stopped = stoppedWatchersNote(watchers);
-		const workspace = identity === undefined ? undefined : await wrapUp(host.sandboxes, identity, true);
+		const workspace = identity === undefined ? undefined : await wrapUp(identity, true);
 		const warnings = identity?.warnings?.length ? `Warnings: ${identity.warnings.join("; ")}` : undefined;
 		if (settled === undefined || settled.status !== "done" || settled.type !== "input") {
 			const reason = settled === undefined ? "no answer" : settled.status === "unanswered" ? settled.reason : "no answer";
@@ -1009,7 +893,7 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 				// another subagent's: nothing reruns there.)
 				const record = (await parent.read.snapshot(Background, parent.conversationId, context))?.agents[spec.name];
 				if (record === undefined || createdBy === undefined) {
-					await wrapUp(host.sandboxes, made, true);
+					await wrapUp(made, true);
 				}
 				throw error;
 			});
@@ -1068,7 +952,6 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 						agent,
 						name: item.name?.trim() || `${agent}-${index + 1}`,
 						...(item.isolation === undefined ? {} : { isolation: item.isolation }),
-						...(item.keepSandbox === undefined ? {} : { keepSandbox: item.keepSandbox }),
 						...(item.thinking === undefined ? {} : { thinking: item.thinking }),
 					} as JsonObject,
 				};
@@ -1167,10 +1050,8 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 					"Subagents have no orchestration tools: they cannot start subagents, parallel runs or swarms, so fan out " +
 					"from here and never ask a subagent to. A subagent's answer comes back to you on its own (the call's result, or a report in the " +
 					"background); send a message that needs no answer (an FYI) with expectReply: false. Subagents that " +
-					"change files at the same time need isolation worktree (or sandbox[:kind], for work that needs its own " +
-					"machine: installs, services, long builds, or untrusted code); an isolated subagent's work comes back as a " +
-					"branch for you to review and merge (an agent marked own git worktree or own sandbox VM above is isolated by " +
-					"default). " +
+					"change files at the same time need isolation worktree; an isolated subagent's work comes back as a " +
+					"branch for you to review and merge (an agent marked own git worktree above is isolated by default). " +
 					"Each subagent runs at its own thinking level " +
 					"(the agent's, shown above, else yours; never below medium): set thinking per task when the agent's level " +
 					"does not fit it, medium for lookups and mechanical edits, high for design, debugging and reviews, xhigh " +
@@ -1184,56 +1065,3 @@ export function createOrchestration(host: Host): { orchestration: Extension; tas
 	const tasks = defineExtension({ name: "pi-durable-tasks", tasks: [Anchor, Reporter, AgyBackground] });
 	return { orchestration, tasks, spawn };
 }
-
-
-/**
- * When the session closes, idle background subagents' sandboxes go, after their work comes back: their answers were
- * reported, and a VM nobody is using would only wait for the reaper. One still at work keeps its sandbox, since its run
- * resumes on the next open; one already wrapped up is skipped. All at once, within one overall bound. Returns a line for
- * each sandbox it could not remove, naming it.
- */
-export async function closeBackgroundSandboxes(
-	harness: Harness,
-	sandboxes: Sandboxes,
-	conversations: readonly ConversationId[],
-	context: Context,
-): Promise<string[]> {
-	const work: { name: string; conversationId: ConversationId; identity: IdentityState }[] = [];
-	for (const id of conversations) {
-		const background = await harness.snapshot(Background, id, context);
-		for (const [name, agent] of Object.entries(background?.agents ?? {})) {
-			if (agent.conversationId === undefined) continue;
-			const identity = await harness.snapshot(Identity, agent.conversationId, context);
-			if (identity?.sandbox === undefined || identity.wrappedUp === true) continue;
-			if ((await harness.snapshot(LiveDoc, agent.conversationId, context))?.run !== undefined) continue;
-			work.push({ name, conversationId: agent.conversationId, identity });
-		}
-	}
-	const problems: string[] = [];
-	const where = (identity: IdentityState) =>
-		identity.sandbox!.worktreeOf === undefined
-			? `sandbox ${identity.sandbox!.name}`
-			: `worktree ${identity.sandbox!.workdir} in sandbox ${identity.sandbox!.name}`;
-	const finished = new Set<ConversationId>();
-	const all = Promise.all(
-		work.map(async ({ name, conversationId, identity }) => {
-			const summary = await sandboxes.bringBack(identity.sandbox!, { remove: true });
-			finished.add(conversationId);
-			if (summary.removed) {
-				await harness.commit(async (tx) => {
-					(await tx.doc(Identity, conversationId)).wrappedUp = true;
-				}, context);
-			} else problems.push(`The ${where(identity)} of background subagent ${name} was kept: ${summary.text}`);
-		}),
-	);
-	await Promise.race([all, new Promise((resolve) => void setTimeout(resolve, CLOSE_WAIT_MS).unref())]);
-	for (const { name, conversationId, identity } of work) {
-		if (!finished.has(conversationId)) {
-			problems.push(`The ${where(identity)} of background subagent ${name} did not answer; remove it with sbx rm ${identity.sandbox!.name}.`);
-		}
-	}
-	return problems;
-}
-
-/** How long closing the session waits, in all, for background sandboxes to be wrapped up. */
-const CLOSE_WAIT_MS = 60_000;

@@ -27,7 +27,7 @@ export type ShellData = {
 	exitCode?: number;
 	cancelled: boolean;
 	truncated: boolean;
-	/** The complete output, where the conversation's tools look (in a sandbox, on the sandbox). */
+	/** The complete output, where the conversation's tools look. */
 	fullOutputPath?: string;
 	/** `!!`: shown, never in the model's context. */
 	excludeFromContext?: boolean;
@@ -144,7 +144,7 @@ type Run = {
 
 /** What a command needs from the session. */
 export interface ShellHost {
-	/** The conversation's environment, as its tools get it: its worktree, its or the session's sandbox, else local. */
+	/** The conversation's environment, as its tools get it: its worktree, else the session's directory. */
 	env(conversation: Conversation, context: Context): Promise<ExecutionEnv>;
 	/** pi's `shellCommandPrefix`, joined to the command with a newline. */
 	prefix(): string | undefined;
@@ -264,7 +264,7 @@ export class ShellCommands {
 		try {
 			env = await this.#host.env(conversation, context);
 		} catch (error) {
-			// A session sandbox still being made is waited for; Esc meanwhile, or a failed one, runs nothing.
+			// An environment that cannot be had runs nothing; neither does Esc meanwhile.
 			const reason = error instanceof Error ? error.message : String(error);
 			this.#host.notify(signal.aborted ? "info" : "error", signal.aborted ? "Shell command cancelled before it started." : `Shell command not run: ${reason}`);
 			this.#remove(run);

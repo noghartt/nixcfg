@@ -15,7 +15,6 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { Host } from "./host.ts";
 import type { Agents } from "./agents.ts";
 import { Profiles } from "./profiles.ts";
-import { Sandboxes } from "./sandbox.ts";
 import { createOrchestration } from "./subagent.ts";
 import { TraceModel, type TraceSnapshot } from "./trace.ts";
 import { formatArgs } from "./trace-entries.ts";
@@ -40,7 +39,6 @@ async function session(script: { main: Step[]; child: Step[] }) {
 		cwd: directory,
 		agents: { get: () => profile, resolveModel: () => ({}), subagentModel: () => ({ thinkingLevel: "medium" }), describe: () => "", all: [profile] } as unknown as Agents,
 		profiles: new Profiles({ agentDir: tmpdir(), cwd: tmpdir(), trusted: false }),
-		sandboxes: new Sandboxes(),
 		harness: undefined,
 	};
 	const registry = createRegistry();

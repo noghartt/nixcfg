@@ -54,14 +54,14 @@ test("a prompt the holding process cannot send comes back to its pane", async ()
 	await sendToSession(directory, { kind: "prompt", conversation: 4, text: "hi", whenBusy: "steer" });
 	const stop = startInbox(directory, {} as Harness, (error) => reported.push(error), {
 		prompt: async () => {
-			throw new Error("Not sent. sandbox failed");
+			throw new Error("Not sent: /x is not in profile reader");
 		},
 		abort: async () => {},
 	});
 	try {
 		await until(() => reported.length === 1, "the failure");
 		assert.deepEqual(await readInboxFailures(directory, 5), []);
-		assert.deepEqual(await readInboxFailures(directory, 4), ["Not sent. sandbox failed"]);
+		assert.deepEqual(await readInboxFailures(directory, 4), ["Not sent: /x is not in profile reader"]);
 		assert.deepEqual(await readInboxFailures(directory, 4), []);
 	} finally {
 		stop();

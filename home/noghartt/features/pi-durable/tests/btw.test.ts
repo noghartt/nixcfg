@@ -127,7 +127,6 @@ test("the rex tool runs reads at once, asks before anything else, and passes --a
 		sessionId: "s1",
 		sessionDirectory: dir,
 		rex: true,
-		sandbox: "pi-s1-session-job",
 		ask: async (request: ApprovalRequest) => (asked.push(request), answer),
 	};
 	await withEnv({ PI_DURABLE_REX: bin }, async () => {
@@ -139,7 +138,6 @@ test("the rex tool runs reads at once, asks before anything else, and passes --a
 		assert.match(result, /^exit code 0\nstdout:\nrex ok/u);
 		assert.equal(asked.length, 1);
 		assert.match(asked[0]!.message, /^rex window new logs -- tail -f app\.log/u);
-		assert.match(asked[0]!.message, /sandbox pi-s1-session-job; it runs on this machine/u);
 		assert.equal(readFileSync(log, "utf-8"), "ls\n--autostart=false\n\nwindow\nnew\nlogs\n--autostart=false\n--\ntail\n-f\napp.log\n\n");
 		answer = false;
 		await assert.rejects(rex.execute({ args: ["send", "blk", "rm -rf ~\n"] }, new AbortController().signal), /declined/u);
@@ -205,10 +203,6 @@ test("spawn_session asks first, then opens pi-durable --prompt-file in a Rex tab
 		assert.equal(tabLabel("--server=evil host", "x"), "server-evil-host");
 		assert.equal(tabLabel("-", "Deploy the app"), "deploy-the-app");
 		assert.equal(tabLabel(undefined, "!!!"), "side-task");
-		// The sandbox the session runs in is named: the new session does not run there.
-		const sandboxed = createBtwTools({ ...env, sandbox: "pi-x-session-job" }).find((tool) => tool.definition.name === "spawn_session")!;
-		await sandboxed.execute({ prompt: "x" }, new AbortController().signal);
-		assert.match(asked.at(-1)!.message, /sandbox pi-x-session-job; the new session runs on this machine, outside it/u);
 	});
 	// Rex failing to open the pane: the handoff is removed.
 	const failing = join(dir, "rex-fail");
@@ -302,7 +296,7 @@ test("the main command parses --draft and --prompt-file", () => {
 		target: { kind: "continue" },
 		prompt: "/tmp/p.txt",
 	});
-	assert.deepEqual(parseMainArgs(["-s", "/x", "--sandbox=job"]), { kind: "open", target: { kind: "open", directory: "/x" }, sandbox: "job" });
+	assert.deepEqual(parseMainArgs(["-s", "/x"]), { kind: "open", target: { kind: "open", directory: "/x" } });
 	assert.equal(parseMainArgs(["--draft"]).kind, "error");
 	assert.deepEqual(parseMainArgs(["--bogus"]), { kind: "error", message: "Unknown argument: --bogus" });
 	assert.deepEqual(parseMainArgs(["agents"]), { kind: "agents" });

@@ -16,11 +16,7 @@ import type { ModelRuntime } from "#pi/core/model-runtime.js";
 import type { SettingsManager } from "#pi/core/settings-manager.js";
 import { createPiPrompt } from "./prompt.ts";
 import type { PiResources } from "./resources.ts";
-import { type Sandboxes, sandboxTarget } from "./sandbox.ts";
 import { resolveShell, ScrubbedExecutionEnv } from "./shell-env.ts";
-
-/** How long a tool waits for the session's sandbox while it is being made. */
-const PENDING_WAIT_MS = 15 * 60 * 1000;
 
 /** pi's HTTP setup: proxy, idle timeouts, and one undici for fetch. Without it, some provider streams break off. */
 export function configureHarnessHttp(settingsManager: SettingsManager): void {
@@ -64,38 +60,20 @@ export function createCodingRegistry(resources: PiResources): Registry {
 }
 
 /**
- * One execution environment per directory, shared by every conversation in it. A conversation in a sandbox (its own, or
- * the session's) gets the sandbox's environment instead, at the place its local directory maps to there
- * (`src/sandbox.ts`); its agent `cwd` stays local, so detaching the sandbox needs no change to the conversation. Local
- * commands start without the variables that look like secrets (`src/shell-env.ts`).
+ * One execution environment per directory, shared by every conversation in it. Commands start without the variables
+ * that look like secrets (`src/shell-env.ts`).
  */
 export class ExecutionEnvs {
 	readonly #defaultCwd: string;
 	readonly #envs = new Map<string, NodeExecutionEnv>();
-	readonly #sandboxes: Sandboxes | undefined;
 	/** pi's `shellPath` setting, read when a directory's environment is made (the settings load after this). */
 	shellSetting: () => string | undefined = () => undefined;
 
-	constructor(defaultCwd: string, sandboxes?: Sandboxes) {
+	constructor(defaultCwd: string) {
 		this.#defaultCwd = defaultCwd;
-		this.#sandboxes = sandboxes;
 	}
 
-	readonly env = async (target: EnvTarget, context: Context): Promise<ExecutionEnv> => {
-		const cwd = target.cwd ?? this.#defaultCwd;
-		if (this.#sandboxes !== undefined) {
-			// While the session's sandbox is being made, tools wait for it (bounded); a failed one fails them. Never local.
-			const deadline = Date.now() + PENDING_WAIT_MS;
-			for (;;) {
-				const found = await sandboxTarget(target.read, target.conversationId, context);
-				if (found.kind === "sandbox") return this.#sandboxes.env(found.ref, cwd);
-				if (found.kind === "local") break;
-				if (!found.pending || Date.now() > deadline || context.abortSignal?.aborted === true) throw new Error(found.reason);
-				await new Promise((resolve) => setTimeout(resolve, 1000));
-			}
-		}
-		return this.local(cwd);
-	};
+	readonly env = async (target: EnvTarget, _context: Context): Promise<ExecutionEnv> => this.local(target.cwd ?? this.#defaultCwd);
 
 	local(cwd: string): NodeExecutionEnv {
 		let env = this.#envs.get(cwd);
@@ -111,7 +89,6 @@ export class ExecutionEnvs {
 		const envs = [...this.#envs.values()];
 		this.#envs.clear();
 		for (const env of envs) await env.cleanup(context);
-		await this.#sandboxes?.cleanup(context);
 	}
 }
 

@@ -18,7 +18,18 @@ import {
 	type ProfileSources,
 	type ResolvedProfile,
 } from "./profiles.ts";
-import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
+
+/** `none` or `worktree`, as profiles and the subagent tools take it. */
+export type Isolation = "none" | "worktree";
+
+export function isIsolation(value: string): value is Isolation {
+	return value === "none" || value === "worktree";
+}
+
+export function parseIsolation(value: string): Isolation {
+	if (!isIsolation(value)) throw new Error(`isolation must be none or worktree, not "${value}"`);
+	return value;
+}
 
 /**
  * An agent is a persona: instructions, a model, how it is isolated. What it may use is its profile's (`src/profiles.ts`)
@@ -34,7 +45,6 @@ import { type Isolation, isIsolation, parseIsolation } from "./sandbox.ts";
  *   tools: read, bash                    # narrowing, as in profiles: skills, mcp, commands, tools
  *   mcp: readonly                        # only MCP tools marked readOnlyHint (or in a server's readOnlyTools)
  *   isolation: worktree                  # its own git worktree and branch; default none
- *                                        # sandbox[:kind]: its own sbx sandbox VM; keepSandbox: true keeps it
  *   maxTurns: 40
  *   light: true                          # simple lookups and decisions: may run below the model floor
  *   ---
@@ -54,8 +64,6 @@ export interface AgentDefinition {
 	/** What it gives up from that profile; never adds. */
 	readonly narrowing: Capabilities;
 	readonly isolation: Isolation;
-	/** Sandbox isolation: keep the sandbox after its work is pulled back. */
-	readonly keepSandbox?: boolean;
 	readonly maxTurns?: number;
 	/** Where the task runs: a Pi conversation, or an `agy` run. */
 	readonly runner: "pi" | "antigravity";
@@ -212,18 +220,13 @@ function readAgent(path: string): AgentDefinition | string {
 	const thinking = stringField(meta, "thinking");
 	if (thinking !== undefined && !THINKING.has(thinking)) return `${path}: unknown thinking level "${thinking}"`;
 	const isolation = stringField(meta, "isolation") ?? "none";
-	if (!isIsolation(isolation)) return `${path}: isolation must be worktree, none, sandbox or sandbox:<kind>`;
-	const keepSandbox = booleanField(meta, "keepSandbox");
+	if (!isIsolation(isolation)) return `${path}: isolation must be none or worktree`;
 	const maxTurns = meta.maxTurns === undefined || meta.maxTurns === null ? undefined : meta.maxTurns;
 	if (maxTurns !== undefined && !(typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns >= 1)) {
 		return `${path}: maxTurns must be a positive integer`;
 	}
 	const runner = stringField(meta, "runner") ?? "pi";
 	if (runner !== "pi" && runner !== "antigravity") return `${path}: runner must be pi or antigravity`;
-	// agy runs on this machine; it has no way into a sandbox.
-	if (runner === "antigravity" && parseIsolation(isolation).mode === "sandbox") {
-		return `${path}: runner antigravity cannot use sandbox isolation`;
-	}
 	const light = booleanField(meta, "light");
 	const allowWrites = booleanField(meta, "allowWrites");
 	if (allowWrites === true && (runner !== "antigravity" || isolation !== "worktree")) {
@@ -246,7 +249,6 @@ function readAgent(path: string): AgentDefinition | string {
 		...(profile ? { profile } : {}),
 		narrowing,
 		isolation,
-		...(keepSandbox === undefined ? {} : { keepSandbox }),
 		...(maxTurns === undefined ? {} : { maxTurns: maxTurns as number }),
 		runner,
 		...(allowWrites === undefined ? {} : { allowWrites }),
@@ -415,9 +417,6 @@ export class Agents {
 					agent.light === true ? "light: simple tasks only" : undefined,
 					agy ? "runs agy once, foreground or background, and takes no messages; joins swarms" : undefined,
 					agent.isolation === "worktree" ? "own git worktree" : undefined,
-					agent.isolation.startsWith("sandbox")
-						? `own sandbox VM${agent.isolation.includes(":") ? ` (kind ${agent.isolation.slice(8)})` : ""}`
-						: undefined,
 				].filter(Boolean);
 				return `- ${agent.name}: ${agent.description}${traits.length > 0 ? ` (${traits.join("; ")})` : ""}`;
 			})

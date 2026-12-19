@@ -754,7 +754,7 @@ export class Hooks {
 	async #who(reader: DocumentReader, id: ConversationId, context: Context): Promise<Who> {
 		const agent = await reader.snapshot(AgentDoc, id, context);
 		const identity = await reader.snapshot(Identity, id, context);
-		// A sandboxed conversation's directory may exist only there; hooks run on this machine.
+		// A conversation's directory may be gone (a removed worktree): hooks run in the session's then.
 		const cwd = agent?.cwd !== undefined && existsSync(agent.cwd) ? agent.cwd : this.#options.cwd;
 		return {
 			conversationId: id,

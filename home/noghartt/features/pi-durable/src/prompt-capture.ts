@@ -39,8 +39,6 @@ import { createMessaging } from "./messaging.ts";
 import { Profiles } from "./profiles.ts";
 import { createResearch } from "./research.ts";
 import { PiResources } from "./resources.ts";
-import { Sandboxes } from "./sandbox.ts";
-import { createSandboxTools } from "./sandbox-tools.ts";
 import { createSchedules } from "./schedules.ts";
 import { createOrchestration } from "./subagent.ts";
 import { createSwarm } from "./swarm.ts";
@@ -206,7 +204,6 @@ export async function capturePrompts(options: CaptureOptions): Promise<Captured>
 		const agents = new Agents(resources, modelRuntime);
 		registry.install(createCapabilities(registry, profiles));
 		const approvals = new Approvals();
-		const sandboxes = new Sandboxes();
 		const host: Host = {
 			sessionId: `0000000000000-prompt-capture`,
 			sessionDir: directory,
@@ -214,7 +211,6 @@ export async function capturePrompts(options: CaptureOptions): Promise<Captured>
 			agents,
 			profiles,
 			registry,
-			sandboxes,
 			harness: undefined,
 		};
 		const { orchestration, tasks } = createOrchestration(host);
@@ -228,7 +224,6 @@ export async function capturePrompts(options: CaptureOptions): Promise<Captured>
 			artifactsSetup.config === undefined ? undefined : createArtifacts(host, artifactsSetup.config, { approvals });
 		if (artifacts !== undefined) registry.install(artifacts.extension);
 		registry.install(createResearch(options.cwd));
-		registry.install(createSandboxTools(host, approvals));
 		const codemode = new SessionCodemode(registry, () => readCodemodeSetting(resources.settings));
 		codemode.apply();
 		cleanups.push(() => codemode.close());

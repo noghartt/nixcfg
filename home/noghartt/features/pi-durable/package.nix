@@ -1,8 +1,7 @@
 # pi-durable runs against the installed Pi package itself: Node 24 strips the
 # TypeScript, bare imports resolve through Pi's node_modules and `#pi/*`
 # (package.json `imports`) through Pi's dist, both by symlink, so there is no
-# npm build and Durable is always the copy shipped with `pi`. The sbx library
-# (`features/sandbox`) is linked the same way, as `#sbx/*`.
+# npm build and Durable is always the copy shipped with `pi`.
 {
   lib,
   stdenvNoCC,
@@ -12,7 +11,6 @@
   ripgrep,
   fd,
   git-twig,
-  sbx,
   git,
   openssh,
 }:
@@ -70,9 +68,6 @@ let
     "accounts"
     "accounts-view"
     "accounts-cli"
-    "sandbox"
-    "sandbox-env"
-    "sandbox-tools"
     "trace"
     "trace-entries"
     "trace-server"
@@ -107,8 +102,6 @@ stdenvNoCC.mkDerivation {
     # Symlinks, so Node's realpath module cache shares one copy of every module with pi.
     ln -s ${pi}/node_modules "$lib/node_modules"
     ln -s ${pi}/dist "$lib/pi"
-    # sbx's own tree, vendored SDK included; a symlink, so its modules resolve their imports there.
-    ln -s ${sbx}/lib/sbx "$lib/sbx"
 
     makeWrapper ${lib.getExe nodejs_24} "$out/bin/pi-durable" \
       --add-flags "--disable-warning=ExperimentalWarning $lib/main.ts" \
@@ -152,7 +145,7 @@ stdenvNoCC.mkDerivation {
     ln -s ${./agents} "$check/agents"
     # The shipped skills, which a test checks for their frontmatter.
     ln -s ${./skills} "$check/skills"
-    # The sandbox tests seed and pull real git repositories through sbx's fake provider.
+    # The worktree and checkpoint tests drive real git repositories.
     export PATH="$PATH:${lib.makeBinPath [ git ]}" XDG_CONFIG_HOME="$TMPDIR/config"
     PI_CODING_AGENT_DIR="$TMPDIR/agent" ${lib.getExe nodejs_24} --disable-warning=ExperimentalWarning \
       --test "$check"/*.test.ts

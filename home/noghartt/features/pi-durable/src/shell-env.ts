@@ -172,7 +172,7 @@ export function gitDefaultsPrelude(policy: GitDefaultsPolicy = gitDefaultsPolicy
 }
 
 /**
- * The whole environment of a program pi-durable starts itself for a conversation (git for worktrees and sandboxes,
+ * The whole environment of a program pi-durable starts itself for a conversation (git for worktrees,
  * Chrome, `gh`, Rex): the scrubbed one, plus the `credentials` that program authenticates with, by name, from this
  * process, and the git defaults. Git in particular runs the repository's hooks, which the model can write.
  */
